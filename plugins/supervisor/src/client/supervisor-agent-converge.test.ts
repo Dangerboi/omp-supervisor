@@ -34,7 +34,7 @@ function writeConnection(value) {
 
 const mcpText = (id, value) => Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(value) }] } });
 
-function harness({ nativeRemote = true, settings = {}, jobs = [], healthy = true } = {}) {
+function harness({ nativeRemote = true, existingCron = false, settings = {}, jobs = [], healthy = true } = {}) {
   const hooks = new Map(), timers = new Map(), calls = [], tools = [], commands = new Map(), notifications = [], widgets = [], entriesRead = [];
   let next = 0;
   const ctx = {
@@ -53,7 +53,7 @@ function harness({ nativeRemote = true, settings = {}, jobs = [], healthy = true
     registerCommand: (name, spec) => commands.set(name, spec),
     registerTool: tool => tools.push(tool.name),
     typebox: { Type: new Proxy({}, { get: () => (...args) => ({ args }) }) },
-    getAllTools: () => (nativeRemote ? [{ name: "read" }, { name: "remote" }] : [{ name: "read" }]),
+    getAllTools: () => [{ name: "read" }, ...(nativeRemote ? [{ name: "remote" }] : []), ...(existingCron ? [{ name: "cron" }] : [])],
     pi: { settings: { getGlobalSettings: () => settings, getProjectSettings: () => ({}) } },
     sendUserMessage() {}, sendMessage: message => sent.push(message), appendEntry() {},
   };
@@ -203,6 +203,28 @@ test("without a native remote the plugin registers its own tool", async () => {
     await h.start();
     expect(h.tools).toEqual(["cron", "remote"]);
     expect(await h.run("status")).toContain("remote tool: registered by this plugin");
+  } finally { await h.stop(); }
+});
+
+test("an existing cron tool keeps the plugin cron off without affecting remote", async () => {
+  writeConnection({ url: "https://hub.example.test", token: "conn-token" });
+  const h = harness({ nativeRemote: false, existingCron: true });
+  try {
+    await h.start();
+    expect(h.tools).toEqual(["remote"]);
+    expect(await h.run("status")).toContain("cron tool: provided by omp or another extension");
+  } finally { await h.stop(); }
+});
+
+test("without an existing cron the plugin registers its own once, even beside a native remote", async () => {
+  writeConnection({ url: "https://hub.example.test", token: "conn-token" });
+  const h = harness();
+  try {
+    expect(h.tools).toEqual([]);
+    await h.start();
+    await h.start();
+    expect(h.tools).toEqual(["cron"]);
+    expect(await h.run("status")).toContain("cron tool: registered by this plugin");
   } finally { await h.stop(); }
 });
 
