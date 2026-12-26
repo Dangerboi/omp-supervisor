@@ -520,3 +520,22 @@ func TestReviewFixesCloseBypasses(t *testing.T) {
 		t.Fatalf("a removed caller's stored launch ran: %v", err)
 	}
 }
+
+func TestPolicyAllowsSubagentActionsOneByOne(t *testing.T) {
+	viewer := &callerRule{Ops: []string{"subagents:list", "subagents:read"}}
+	for action, want := range map[string]bool{"": true, "list": true, "read": true, "steer": false, "cancel": false, "CANCEL": false} {
+		args := map[string]any{}
+		if action != "" {
+			args["action"] = action
+		}
+		if got := viewer.allowsOp("subagents", args); got != want {
+			t.Errorf("a viewer's subagents %q allowed = %v", action, got)
+		}
+	}
+	if !viewer.listsOp("subagents") || viewer.listsOp("cron") || viewer.allowsOp("cancel", nil) {
+		t.Error("subagents:<action> must list the subagents tool and nothing else")
+	}
+	if !knownOp("subagents") || !knownOp("subagents:cancel") || knownOp("subagents:kill") || knownOp("status:list") {
+		t.Error("policy validation knows the wrong subagents ops")
+	}
+}

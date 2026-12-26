@@ -138,6 +138,7 @@ type rpcFrame struct {
 
 	MessageCount  int             `json:"messageCount"`
 	Data          json.RawMessage `json:"data"`
+	Payload       json.RawMessage `json:"payload"`
 	Resolved      string          `json:"resolved"`
 	ThinkingLevel string          `json:"thinkingLevel"`
 
@@ -325,6 +326,7 @@ func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.Re
 		}, rpcAckTimeout, false); err != nil {
 			log.Printf("job %s: set_event_filter delta unsupported, continuing in full mode: %v", job.ID, err)
 		}
+		c.subscribeSubagents()
 		if _, err := c.command(c.promptCommand(prompt, job.Source), rpcAckTimeout, true); err != nil {
 			log.Printf("job %s: initial RPC prompt failed: %v", job.ID, err)
 			c.close()
@@ -531,17 +533,24 @@ func (c *rpcChild) readLoop(stdout io.ReadCloser) {
 	var capture *captureWriter
 	if c.logFile != nil {
 
-		if window := captureCoalesceWindow(); window > 0 {
-			capture = newCaptureWriter(c.logFile, window)
-			input = io.TeeReader(stdout, capture)
-		} else {
-			input = io.TeeReader(stdout, c.logFile)
-		}
+		capture = newCaptureWriter(c.logFile, captureCoalesceWindow())
+		input = io.TeeReader(stdout, capture)
 	}
 
+	var chunks chunkAssembler
 	scanner := newRPCLogScanner(input)
 	for scanner.Scan() {
 		line := scanner.Bytes()
+		if isChunkLine(line) {
+			whole, err := chunks.add(line)
+			if err != nil {
+				log.Printf("job %s: %v", c.job.ID, err)
+			}
+			if whole == nil {
+				continue
+			}
+			line = whole
+		}
 		frame, err := decodeFrame(line)
 		if err != nil {
 			log.Printf("job %s: dropping unparsable RPC frame (%d bytes): %v", c.job.ID, len(line), err)
@@ -582,6 +591,10 @@ func (c *rpcChild) readLoop(stdout io.ReadCloser) {
 }
 
 func (c *rpcChild) handleFrame(frame rpcFrame) {
+	if frame.Type == "subagent_lifecycle" || frame.Type == "subagent_progress" {
+		c.noteSubagentFrame(frame)
+		return
+	}
 	c.job.mu.Lock()
 	metadataChanged := c.job.observeExecutionLocked(frame)
 	guard := ""

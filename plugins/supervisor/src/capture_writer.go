@@ -35,6 +35,7 @@ type captureWriter struct {
 	now      func() time.Time
 	schedule func(time.Duration, func()) *time.Timer
 
+	chunks  chunkAssembler
 	partial []byte
 	held    map[string]*heldFrame
 	order   []string
@@ -64,6 +65,21 @@ func newCaptureWriter(out io.Writer, window time.Duration) *captureWriter {
 type captureFrame struct {
 	Type       string `json:"type"`
 	ToolCallID string `json:"toolCallId"`
+	Command    string `json:"command"`
+}
+
+// subagentOnly reports frames the Supervisor asked for itself; the capture stays the job's own output.
+func (f captureFrame) subagentOnly() bool {
+	switch f.Type {
+	case "subagent_lifecycle", "subagent_progress":
+		return true
+	case "response":
+		switch f.Command {
+		case "set_subagent_subscription", "get_subagents", "get_subagent_messages", "steer_subagent", "cancel_subagent", "negotiate_protocol":
+			return true
+		}
+	}
+	return false
 }
 
 func progressKey(kind, toolCallID string) string { return kind + "\x00" + toolCallID }
@@ -99,6 +115,19 @@ func (w *captureWriter) frameLocked(line []byte, now time.Time) {
 	var frame captureFrame
 	if json.Unmarshal(line, &frame) != nil {
 		w.writeLocked(line)
+		return
+	}
+	if frame.subagentOnly() {
+		return
+	}
+	if frame.Type == "rpc_chunk" {
+		whole, err := w.chunks.add(line)
+		if err != nil || whole == nil || json.Unmarshal(whole, &frame) != nil || frame.subagentOnly() {
+			return
+		}
+		if whole = shrinkFrame(whole); whole != nil {
+			w.frameLocked(whole, now)
+		}
 		return
 	}
 	switch frame.Type {

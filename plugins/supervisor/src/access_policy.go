@@ -121,17 +121,28 @@ func (m *machinePolicy) UnmarshalJSON(data []byte) error {
 
 var supervisorToolNames = []string{
 	"run", "capabilities", "machines", "status", "events", "jobs", "result", "cancel", "extend", "models", "sessions", "session",
-	"steer", "message", "schedule", "cron", "agents", "agent", "prompt", "ack_capture", "restore_capture", "link",
+	"steer", "message", "schedule", "cron", "agents", "agent", "prompt", "ack_capture", "restore_capture", "link", "subagents",
 }
 
-var cronActions = []string{"create", "list", "get", "update", "pause", "resume", "run", "delete", "history"}
+// opActions are the tools whose actions policy.json can allow one by one, as <tool>:<action>. Without an action each lists.
+var opActions = map[string][]string{
+	"cron":      {"create", "list", "get", "update", "pause", "resume", "run", "delete", "history"},
+	"subagents": subagentActions,
+}
+
+func opAction(tool string, args map[string]any) string {
+	if opActions[tool] == nil {
+		return tool
+	}
+	return tool + ":" + strings.ToLower(getStringArg(args, "action", "list"))
+}
 
 func knownOp(op string) bool {
 	if op == "spawn" {
 		return true
 	}
-	if action, ok := strings.CutPrefix(op, "cron:"); ok {
-		return containsString(cronActions, action)
+	if tool, action, ok := strings.Cut(op, ":"); ok {
+		return containsString(opActions[tool], action)
 	}
 	return containsString(supervisorToolNames, op)
 }
@@ -221,7 +232,7 @@ func (r *callerRule) validate() error {
 	}
 	for _, op := range r.Ops {
 		if !knownOp(op) {
-			return fmt.Errorf("unknown op %q (tools: %s, spawn, cron:<action>)", op, strings.Join(supervisorToolNames, ", "))
+			return fmt.Errorf("unknown op %q (tools: %s, spawn, cron:<action>, subagents:<action>)", op, strings.Join(supervisorToolNames, ", "))
 		}
 	}
 	if err := validatePatterns("options", r.Options); err != nil {
@@ -329,10 +340,7 @@ func (r *callerRule) allowsOp(tool string, args map[string]any) bool {
 		return true
 	}
 	for _, op := range r.Ops {
-		if op == tool || (op == "spawn" && tool == "run") {
-			return true
-		}
-		if tool == "cron" && op == "cron:"+strings.ToLower(getStringArg(args, "action", "list")) {
+		if op == tool || (op == "spawn" && tool == "run") || op == opAction(tool, args) {
 			return true
 		}
 	}
@@ -347,7 +355,7 @@ func (r *callerRule) listsOp(tool string) bool {
 		return true
 	}
 	for _, op := range r.Ops {
-		if op == tool || (op == "spawn" && tool == "run") || (tool == "cron" && strings.HasPrefix(op, "cron:")) {
+		if op == tool || (op == "spawn" && tool == "run") || strings.HasPrefix(op, tool+":") {
 			return true
 		}
 	}
@@ -363,10 +371,7 @@ func accessToolMiddleware(next server.ToolHandlerFunc) server.ToolHandlerFunc {
 		if policy != nil {
 			caller := policy.resolve(callerFrom(ctx))
 			if !policy.ruleFor(caller).allowsOp(request.Params.Name, request.GetArguments()) {
-				name := request.Params.Name
-				if name == "cron" {
-					name = "cron:" + strings.ToLower(getStringArg(request.GetArguments(), "action", "list"))
-				}
+				name := opAction(request.Params.Name, request.GetArguments())
 				return mcp.NewToolResultError(fmt.Sprintf("caller %s may not use %s (policy.json ops)", caller.label(), name)), nil
 			}
 		}
@@ -395,6 +400,7 @@ func accessToolFilter(ctx context.Context, tools []mcp.Tool) []mcp.Tool {
 func newSupervisorMCPServer() *server.MCPServer {
 	s := server.NewMCPServer("Supervisor", "1.0.0",
 		server.WithToolHandlerMiddleware(accessToolMiddleware),
+		server.WithToolHandlerMiddleware(subagentIDMiddleware),
 		server.WithToolFilter(accessToolFilter),
 	)
 	registerTools(s)

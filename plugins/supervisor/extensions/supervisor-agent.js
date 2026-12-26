@@ -1272,6 +1272,7 @@ const REMOTE_DESCRIPTION = [
     "- `spawn`: `message` is the task. Optional `name` (display only), `machine`, `cwd`, `model`, `thinking`, `fallback`, `maxTime` (default 6h), `sessionId` to resume. Returns the `sub_` job id. A concrete `model` runs only that model unless `fallback` says otherwise (`chain` = destination chains, or a comma-separated selector list); a job that switches to any other model is stopped with termination_reason model_guard.",
     "- Spawn a wave's jobs back to back with the same `wave` name; their results then arrive as one follow-up.",
     "- `status` / `result` / `events`: `to` is the exact `sub_` id; `events` takes `after` and `limit`. `cancel`: `to` kills a running job; `scheduleId` instead drops a queued follow-up.",
+    "- `subagents`: the subagents a job started itself, nested ones included. `to` + `action` list (default; still works after the job ended) | read (`subagentId`; pass `next` back as `after` for the next page) | steer (`subagentId` + `message`) | cancel (`subagentId`; stops that subagent, the job goes on). Look only when you need to.",
     "- `extend`: `to` + exactly one of `maxTime` (new total limit from job start, e.g. 6h) or `add` (added to the current deadline, e.g. 2h); raises or lowers a running job's time limit.",
     "- `steer` / `message`: `to` + `message` into a RUNNING job; `mode` steer (default) interrupts, aside lands without aborting, follow_up waits for the turn. `schedule`: queue a prompt after a job finishes; canceling the job drops queued follow-ups.",
     "- spawn/schedule `idempotencyKey`: unique per launch or follow-up; repeating the call with the same key and arguments returns the first job or schedule instead of creating another, and different arguments under the same key are refused. `notifyOnCompletion` + `parentAgentId`: one durable completion callback to a configured webhook id or the exact id of a live registered agent. Both are withheld unless the Supervisor confirms support.",
@@ -1291,15 +1292,17 @@ const TRACKED_REPLY_MAX_WAIT_SECONDS = 300;
 
 function createRemoteTool(pi, tracker, identity) {
     const { Type } = pi.typebox;
-    const ops = ["spawn", "status", "result", "cancel", "steer", "message", "schedule", "extend", "events", "jobs", "machines", "models", "list", "agent", "prompt", "sessions", "session", "link"];
+    const ops = ["spawn", "status", "result", "cancel", "steer", "message", "schedule", "extend", "events", "jobs", "machines", "models", "list", "agent", "prompt", "sessions", "session", "link", "subagents"];
     const str = description => Type.Optional(Type.String({ description }));
     const num = description => Type.Optional(Type.Number({ description }));
     const bool = description => Type.Optional(Type.Boolean({ description }));
     const parameters = Type.Object({
         op: Type.Union(ops.map(op => Type.Literal(op)), { description: "Supervisor operation" }),
-        message: str("spawn/steer/message/prompt/schedule: the task, input text, or queued prompt"),
+        message: str("spawn/steer/message/prompt/schedule/subagents steer: the task, input text, or queued prompt"),
         name: str("spawn: display name. An identifier is kept; a phrase is turned into one. Not a job address."),
-        to: str("status/result/cancel/steer/message/schedule/events: exact sub_ job id; agent/prompt: registered agent id from list"),
+        to: str("status/result/cancel/steer/message/schedule/events/subagents: exact sub_ job id; agent/prompt: registered agent id from list"),
+        action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("read"), Type.Literal("steer"), Type.Literal("cancel")], { description: "subagents: what to do (default list)" })),
+        subagentId: str("subagents: id from action list; required for read, steer and cancel"),
         scheduleId: str("cancel: drop a queued follow-up instead of killing a running job"),
         mode: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("aside"), Type.Literal("follow_up")], { description: "steer/message/prompt: steer interrupts now, aside lands without aborting, follow_up waits for the current turn" })),
         waitFor: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("delivered"), Type.Literal("ack"), Type.Literal("reply")], { description: "prompt: none returns at once, delivered waits for pickup (default), ack waits until the agent acknowledged the message (no answer), reply waits for the agent's answer" })),
@@ -1310,7 +1313,7 @@ function createRemoteTool(pi, tracker, identity) {
         includeHistory: bool("agent: include acknowledged deliveries"),
         machineFilter: str("list: restrict registered agent sessions to one machine alias"),
         includeGrok: bool("list: explicitly include configured Grok webhook peers"),
-        after: num("events: resume the durable log after this sequence number"),
+        after: num("events: resume the durable log after this sequence number; subagents read: next from the previous page"),
         offset: num("jobs: page offset; continue with the returned next_offset"),
         limit: num("events/jobs/list/models/sessions: max rows; session: max messages"),
         query: str("models: substring of provider, id or selector; list/sessions: substring match"),
@@ -1363,7 +1366,7 @@ function createRemoteTool(pi, tracker, identity) {
     const call = async (name, args, params, signal, jobId) => {
         const details = { op: params.op, ...(jobId ? { jobId } : {}) };
         const waitMs = typeof args.wait_seconds === "number" ? args.wait_seconds * 1000 : 0;
-        const res = await callSupervisorTool(resolveEndpoint(), name, args, { signal, timeoutMs: name === "models" ? 120000 : 30000 + waitMs });
+        const res = await callSupervisorTool(resolveEndpoint(), name, args, { signal, timeoutMs: name === "models" ? 120000 : name === "subagents" ? 150000 : 30000 + waitMs });
         if (!res.ok) return fail(`Supervisor ${name} failed: ${res.error}.`, details);
         if (!res.text) return fail("Supervisor returned no result.", details);
         const payload = parseRecord(res.text);
@@ -1389,6 +1392,7 @@ function createRemoteTool(pi, tracker, identity) {
         loadMode: "essential",
         async execute(toolCallId, params, signal, _onUpdate, ctx) {
             const op = params.op;
+            if (op !== "subagents" && params.subagentId?.trim()) return fail(`subagentId only works with op subagents; ${op} would act on the whole job. Use op subagents with action read, steer or cancel. Nothing was sent.`, { op });
             const pick = (pairs) => {
                 const args = {};
                 for (const [key, value] of pairs) if (value !== undefined && value !== "") args[key] = value;
@@ -1494,6 +1498,17 @@ function createRemoteTool(pi, tracker, identity) {
                 if (!text) return fail(`${op} requires the text to deliver in message.`, { op, jobId });
                 const { source } = callerSource(ctx);
                 return call(op, pick([["job_id", jobId], ["text", text], ["source", source], ["mode", params.mode], ["sender_session_id", callerSid], ...callerProof]), params, signal, jobId);
+            }
+            if (op === "subagents") {
+                const action = params.action ?? "list";
+                const subagentId = params.subagentId?.trim();
+                const text = params.message?.trim();
+                if (action !== "list" && !subagentId) return fail(`subagents ${action} requires subagentId; action list shows the ids.`, { op, jobId });
+                if (action === "steer" && !text) return fail("subagents steer requires the text to deliver in message.", { op, jobId });
+                return call("subagents", pick([
+                    ["job_id", jobId], ["action", action], ["subagent_id", action === "list" ? undefined : subagentId], ["after", action === "read" ? params.after : undefined],
+                    ...(action === "steer" ? [["text", text], ["source", callerSource(ctx).source]] : []), ...callerProof,
+                ]), params, signal, jobId);
             }
             if (op === "extend") {
                 const maxTime = params.maxTime?.trim();

@@ -112,17 +112,31 @@ The tool returns a receipt with a `sub_...` job ID. Do not poll `status` or `res
 
 ### The `remote` tool
 
-The plugin registers a `remote` tool with 18 operations mapped to the Supervisor MCP server:
+The plugin registers a `remote` tool with 19 operations mapped to the Supervisor MCP server:
 
 | Category | Operations | Notes |
 | --- | --- | --- |
 | Discovery | `machines`, `models`, `jobs` | `machines` lists launch targets or backend inventories. `models` queries roles, fallback chains, and model IDs on a host. `jobs` pages retained jobs newest first. |
 | Job lifecycle | `spawn`, `status`, `result`, `events`, `cancel`, `extend`, `link` | Job ops take an exact `sub_` ID in `to`. `cancel` also accepts `scheduleId` to drop a pending follow-up. |
 | Mid-run and follow-up | `steer`, `message`, `schedule` | `steer` and `message` send input into a running job or continue a finished one. `schedule` queues a new job to run after `to` finishes. |
+| Subagents of a job | `subagents` | Lists, reads, messages, or stops the subagents that a job started itself. See [Subagents of a job](#subagents-of-a-job). |
 | Live sessions | `list`, `agent`, `prompt` | `list` lists registered `agt_` sessions and running steerable jobs. `agent` inspects one session, or one earlier prompt with `requestId`. `prompt` sends a message to an `agt_` agent. |
 | Saved transcripts | `sessions`, `session` | `sessions` searches saved local `omp` sessions. `session` reads one conversation by `sessionId`. |
 
 If your `omp` build already provides a native `remote` tool, the plugin leaves it in place and disables its own job tracker so jobs are not tracked twice. In that case, `/supervisor jobs` reads this session's jobs directly from the hub.
+
+### Subagents of a job
+
+A remote `omp` job can start subagents of its own. They never show up in the agent list or the job tracker; look at them when you need to with op `subagents` and the job's `sub_` ID in `to`:
+
+- **`action: "list"`** (default) shows each subagent's ID, task, model, status, and times, including finished ones. Subagents started by other subagents are listed too, with IDs such as `Worker.Nested`.
+- **`action: "read"`** with `subagentId` returns the transcript page by page. Pass `next` back as `after` while `more` is true. A single message longer than a page is cut and marked `truncated`.
+- **`action: "steer"`** with `subagentId` and `message` sends a message to a running subagent, with your agent ID in front of it.
+- **`action: "cancel"`** with `subagentId` stops that subagent. The job keeps running. `cancelled: false` means nothing was stopped.
+
+Only the job's own and linked parents can use these actions. After the job ends, `list` still works from the Supervisor's own record of up to 200 subagents per job; `live` is then `false`, and a subagent shown as `running` was cut off by the end of the job. The other actions need the job to be running. `omp` may refuse to steer or cancel a subagent that is between two turns; try again a moment later.
+
+This needs v0.13.0 or later on the hub and a job that started after the hub was updated. Agent backends such as Devin and print-mode jobs return an error.
 
 ### Asking another agent for an answer
 
@@ -472,7 +486,7 @@ Example machine `policy` block in `machines.json` (works on an SSH host, a backe
 | --- | --- | --- |
 | Machine access | Machine `policy.callers` (names, `*` for any named caller, `anonymous`) and caller `machines` (IDs or `*`/`?` globs) | Both must allow the launch. `machines` hides inaccessible targets, and `models`, `sessions`/`session`, and backend inventories on disallowed machines are refused. |
 | Models | Machine `policy.models` and caller `models[<machine>]` (falling back to `models["*"]`) | Every applicable list must match. `@role` entries allow the role as configured on the destination; `provider/model` globs match the concrete model behind any route prefix. Explicit `fallback` entries must match concrete patterns even when a role is allowed. Unresolved roles run under the model guard. |
-| Supervisor tools | Caller `ops` (tool names, `spawn` for `run`, `cron:<action>`) | `tools/list` hides unlisted tools and calls to them are refused. |
+| Supervisor tools | Caller `ops` (tool names, `spawn` for `run`, `cron:<action>`, `subagents:<action>`) | `tools/list` hides unlisted tools and calls to them are refused. |
 | Job tools | Machine `policy.tools` and caller `tools` | Acts as a cap. Requested `tools` must stay within every cap; omitting `tools` applies the intersection of all caps as `omp --tools`. |
 | Backend options | Machine `policy.options` and caller `options` | Allowlist of spawn `options` keys. Omit `secret_env` and `github_token_env` to prevent callers from forwarding hub host variables to vendors. |
 | Backend model IDs | Machine `policy.model_ids` | Maps a vendor model ID (or `default` for the vendor's default pick) to a `provider/model` policy ID. |

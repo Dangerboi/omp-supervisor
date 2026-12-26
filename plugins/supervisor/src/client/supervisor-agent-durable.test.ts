@@ -209,3 +209,27 @@ test("the client deadline for a tracked reply outlasts the hub's wait", async ()
     expect(Math.max(...timeout.mock.calls.map(([ms]) => ms))).toBeGreaterThan(120000);
   } finally { timeout.mockRestore(); }
 });
+
+test("subagents maps its actions, proves the caller and names the sender", async () => {
+  const h = await harness(() => ({ job_id: "sub_a", live: true, subagents: [] }));
+  const sent = () => h.calls.filter(call => call.name === "subagents").map(call => call.args);
+  await h.run({ op: "subagents", to: "sub_a" });
+  await h.run({ op: "subagents", to: "sub_a", action: "read", subagentId: "Alpha", after: 120 });
+  await h.run({ op: "subagents", to: "sub_a", action: "steer", subagentId: "Alpha", message: "hurry" });
+  await h.run({ op: "subagents", to: "sub_a", action: "cancel", subagentId: "Alpha" });
+  const caller = { caller_session_id: "sess-durable", caller_root_session_id: "sess-durable" };
+  expect(sent()).toEqual([
+    { job_id: "sub_a", action: "list", ...caller },
+    { job_id: "sub_a", action: "read", subagent_id: "Alpha", after: 120, ...caller },
+    { job_id: "sub_a", action: "steer", subagent_id: "Alpha", text: "hurry", source: { kind: "agent", from: expect.any(String), route: "omp" }, ...caller },
+    { job_id: "sub_a", action: "cancel", subagent_id: "Alpha", ...caller },
+  ]);
+  for (const bad of [{ action: "read" }, { action: "cancel" }, { action: "steer", subagentId: "Alpha" }])
+    expect((await h.run({ op: "subagents", to: "sub_a", ...bad })).isError).toBe(true);
+  expect((await h.run({ op: "subagents", to: "agt_a" })).isError).toBe(true);
+  const before = h.calls.length;
+  for (const op of ["cancel", "steer", "message", "status", "schedule"])
+    expect((await h.run({ op, to: "sub_a", subagentId: "Alpha", message: "x" })).isError).toBe(true);
+  expect(h.calls).toHaveLength(before);
+  expect(sent()).toHaveLength(4);
+});

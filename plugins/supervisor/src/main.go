@@ -231,6 +231,10 @@ type Job struct {
 
 	QuotaRecoveries int `json:"quota_recoveries,omitempty"`
 
+	Subagents         []subagentRecord `json:"subagents,omitempty"`
+	SubagentsRecorded bool             `json:"subagents_recorded,omitempty"`
+	SubagentsDropped  int              `json:"subagents_dropped,omitempty"`
+
 	TerminationReason string `json:"termination_reason,omitempty"`
 
 	quotaTimer *time.Timer `json:"-"`
@@ -1313,6 +1317,20 @@ func registerTools(s *server.MCPServer) {
 	}
 	s.AddTool(mcp.NewTool("steer", steerOptions...), handleSteer)
 	s.AddTool(mcp.NewTool("message", steerOptions...), handleSteer)
+
+	s.AddTool(mcp.NewTool("subagents",
+		mcp.WithDescription("See, read, message and stop the subagents an OMP job started itself. list shows them, including nested ones and finished ones, and keeps working after the job ends. read, steer and cancel need the job to be running. cancel stops one subagent, not the job."),
+		mcp.WithString("job_id", mcp.Required(), mcp.Description("Job ID returned by run")),
+		mcp.WithString("action", mcp.Description("list (default), read, steer or cancel"), mcp.Enum(subagentActions...)),
+		mcp.WithString("subagent_id", mcp.Description("Subagent id from list; required except for list")),
+		mcp.WithString("text", mcp.Description("steer: message to deliver")),
+		mcp.WithNumber("after", mcp.Description("read: 0 (default) or next from the previous page")),
+		mcp.WithNumber("max_chars", mcp.Description(fmt.Sprintf("read: characters per page (default %d, max %d); a longer single message is cut and marked truncated", defaultMaxChars, hardMaxChars))),
+		mcp.WithString("from", mcp.Description("steer: sender shown in front of the text when source is omitted")),
+		mcp.WithString("caller_root_session_id", mcp.Description("Runtime-owned; do not set. The OMP runtime fills in its own root session id to prove the caller belongs to the job's parent set (owning or secondary parent)")),
+		mcp.WithString("caller_session_id", mcp.Description("Runtime-owned; do not set. The OMP runtime fills in its own session id as additional linkage proof")),
+		sourceOption,
+	), handleSubagents)
 
 	scheduleTool := mcp.NewTool("schedule",
 		mcp.WithDescription("Queue a prompt to run after the target job finishes (done or error). Canceling the target also cancels its pending follow-ups. Survives supervisor restarts. To continue a finished job immediately, use steer/message."),
@@ -2472,7 +2490,7 @@ func newHTTPMux(mcpHandler http.Handler) *http.ServeMux {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"name":"Supervisor","version":"1.0.0","tools":["run","machines","status","result","events","jobs","link","ack_capture","restore_capture","cancel","models","sessions","session","steer","message","schedule","agents","agent","prompt"],"registry":"/api/agents/register"}`))
+		w.Write([]byte(`{"name":"Supervisor","version":"1.0.0","tools":["run","machines","status","result","events","jobs","link","ack_capture","restore_capture","cancel","models","sessions","session","steer","message","schedule","agents","agent","prompt","subagents"],"registry":"/api/agents/register"}`))
 	})
 	return mux
 }
