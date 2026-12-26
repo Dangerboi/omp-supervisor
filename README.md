@@ -147,7 +147,7 @@ The session stores only job IDs, wave names, and event cursors, so resuming a se
 
 ### Steering, continuing, and deadlines
 
-- **Mid-run steering:** `steer` (alias `message`) delivers input to a running RPC job. Set `mode` to `steer` (default, interrupts the current turn), `aside` (lands at a step boundary without aborting the active tool batch), or `follow_up` (runs when the agent would otherwise finish). Print-mode jobs and jobs whose hub restarted cannot be steered mid-run.
+- **Mid-run steering:** `steer` (alias `message`) delivers input to a running RPC job. Set `mode` to `steer` (default, interrupts the current turn), `aside` (lands at a step boundary without aborting the active tool batch), or `follow_up` (runs when the agent would otherwise finish). `aside` needs an `omp` build that supports it for jobs; stock `omp` does not report that support, so use `steer` or `follow_up` there. Print-mode jobs and jobs whose hub restarted cannot be steered mid-run.
 - **Continuing finished jobs:** Sending `steer` or `message` to a finished `omp` job (`done`, `error`, or `canceled`) launches a new job that resumes the original session (`-r`), inheriting machine, `cwd`, model selector, effort, tool limits, and `maxTime`. Sending to an older link in a continuation chain walks forward to the newest link.
 - **Deadlines and `extend`:** Remote `omp` jobs and agent backend jobs default to `maxTime: "6h"` (local `omp` jobs without `max_time` have no limit). Valid durations run from `1s` to `24h`. Use `extend` with `to` and either `maxTime` (new total limit from start, such as `8h`) or `add` (added to the current deadline, such as `2h`). When a deadline expires, the Supervisor aborts the job with status `error`, exit code `124`, and `termination_reason` set to `timed_out`.
 
@@ -550,7 +550,7 @@ The plugin registers the `cron` tool and `/supervisor cron`. If `omp` or another
 | Type | Shorthand | Object fields | Behavior |
 | --- | --- | --- | --- |
 | `file` | `file` or `file:/abs/path` | `path`, `mode` (`append` or `overwrite`) | Appends or writes a Markdown report (default `crons/reports/<id>/deliveries.md`). |
-| `agent` | `agent:self` or `agent:<id>` | `to`, `mode` (default `aside`) | Delivers to the creating session (`agent:self`), a registered session, or a running `sub_` job. |
+| `agent` | `agent:self` or `agent:<id>` | `to`, `mode` (default `aside`, or `follow_up` for a job whose `omp` has no `aside`) | Delivers to the creating session (`agent:self`), a registered session, or a running `sub_` job. |
 | `webhook` | `webhook:<url>` | `url`, `headers` | Sends a JSON POST with `event: "cron.run"`, `title`, `text`, `report`, `status`, and IDs. |
 | `email` | `email:<a@b,c@d>` | `to`, `subject`, `mailbox`, `url`, `headers` | Calls `send_email` via `url` or `SUPERVISOR_EMAIL_MCP_URL`. |
 | `mcp` | Object only | `url`, `tool`, `arguments`, `headers` | Calls any streamable-HTTP MCP tool, substituting `{{title}}`, `{{text}}`, `{{report}}`, `{{status}}`, `{{name}}`, and `{{job_id}}`. |

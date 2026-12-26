@@ -325,18 +325,7 @@ func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.Re
 		}, rpcAckTimeout, false); err != nil {
 			log.Printf("job %s: set_event_filter delta unsupported, continuing in full mode: %v", job.ID, err)
 		}
-		command := map[string]any{"type": "prompt", "message": prompt}
-		if job.Source != nil {
-			if !c.supportsPeerPrompt() {
-				c.mu.Lock()
-				c.terminalError = "OMP does not advertise agent prompt source/aside support; update OMP before launching agent-attributed jobs"
-				c.mu.Unlock()
-				c.close()
-				return
-			}
-			command["source"] = job.Source
-		}
-		if _, err := c.command(command, rpcAckTimeout, true); err != nil {
+		if _, err := c.command(c.promptCommand(prompt, job.Source), rpcAckTimeout, true); err != nil {
 			log.Printf("job %s: initial RPC prompt failed: %v", job.ID, err)
 			c.close()
 			return
@@ -421,9 +410,22 @@ func (c *rpcChild) supportsPeerPrompt() bool {
 	return c.supportsAgentPromptSourceAndAside
 }
 
+// Stock omp has no source field, so there the sender goes in front of the text.
+func (c *rpcChild) promptCommand(text string, source *PromptSource) map[string]any {
+	command := map[string]any{"type": "prompt", "message": text}
+	if source != nil {
+		if c.supportsPeerPrompt() {
+			command["source"] = source
+		} else {
+			command["message"] = source.From + ": " + text
+		}
+	}
+	return command
+}
+
 func (c *rpcChild) steer(mode, text string, source *PromptSource) (rpcFrame, error) {
-	if (source != nil || mode == "aside") && !c.supportsPeerPrompt() {
-		return rpcFrame{}, fmt.Errorf("OMP does not advertise agent prompt source/aside support; update OMP")
+	if mode == "aside" && !c.supportsPeerPrompt() {
+		return rpcFrame{}, fmt.Errorf("this job's omp does not advertise aside support; use mode steer (interrupts the current turn) or follow_up (runs after it)")
 	}
 	if mode != "steer" && mode != "follow_up" && mode != "aside" {
 		return rpcFrame{}, fmt.Errorf("unsupported mode %q (use steer, aside, or follow_up)", mode)
@@ -432,10 +434,8 @@ func (c *rpcChild) steer(mode, text string, source *PromptSource) (rpcFrame, err
 	if mode == "follow_up" {
 		behavior = "followUp"
 	}
-	command := map[string]any{"type": "prompt", "message": text, "streamingBehavior": behavior}
-	if source != nil {
-		command["source"] = source
-	}
+	command := c.promptCommand(text, source)
+	command["streamingBehavior"] = behavior
 	return c.command(command, rpcAckTimeout, false)
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -83,6 +84,71 @@ func TestRPCPromptSourcePreservesHumanAndPeerInputs(t *testing.T) {
 		if frame["streamingBehavior"] != wantBehavior || !reflect.DeepEqual(frame["source"], peer) {
 			t.Errorf("%s changed RPC admission or presentation: %v", mode, frame)
 		}
+	}
+}
+
+func TestStockRPCChildGetsSenderInTextAndNoSourceField(t *testing.T) {
+	tempDir := newTestStores(t)
+	childStdin, supervisorWrites := io.Pipe()
+	supervisorReads, childStdout := io.Pipe()
+	fake := newFakeRPCChild(childStdin, childStdout)
+	logFile, err := os.Create(filepath.Join(tempDir, "stock-rpc.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	job := &Job{ID: "sub_stock", PID: os.Getpid(), Status: "running", Steerable: true, StartTime: time.Now(), CWD: tempDir,
+		Source: &PromptSource{Kind: "agent", From: "LaunchPeer"}}
+	child := startRPCChild(globalStore, job, supervisorWrites, supervisorReads, logFile, "initial assignment")
+	job.rpc = child
+	globalStore.add(job)
+	defer func() {
+		child.close()
+		childStdout.Close()
+		childStdin.Close()
+		<-child.readDone
+	}()
+	fake.setState(rpcState{IsStreaming: true})
+	fake.emit(map[string]any{"type": "ready", "protocolVersion": 1})
+	expect := func(n int, message, behavior string) {
+		t.Helper()
+		frame := fake.waitForNthCommand(t, "prompt", n)
+		got, _ := frame["streamingBehavior"].(string)
+		if _, sent := frame["source"]; sent || frame["message"] != message || got != behavior {
+			t.Errorf("prompt %d = %v, want message %q, behavior %q and no source", n, frame, message, behavior)
+		}
+	}
+	expect(1, "LaunchPeer: initial assignment", "")
+
+	peer := map[string]any{"kind": "agent", "from": "Peer", "name": "Researcher"}
+	for _, args := range []map[string]any{
+		{"job_id": job.ID, "text": "urgent", "source": peer, "mode": "aside"},
+		{"job_id": job.ID, "text": "urgent", "mode": "aside"},
+	} {
+		result, payload := callTool(t, handleSteer, args)
+		text := fmt.Sprint(payload, result.Content)
+		if !result.IsError || !strings.Contains(text, "follow_up") || strings.Contains(strings.ToLower(text), "update") {
+			t.Errorf("aside to a stock child = %v, want an error suggesting steer or follow_up", text)
+		}
+	}
+	for _, args := range []map[string]any{
+		{"job_id": job.ID, "text": "urgent", "source": peer},
+		{"job_id": job.ID, "text": "later", "source": peer, "mode": "follow_up"},
+		{"job_id": job.ID, "text": "from a human"},
+	} {
+		if result, payload := callTool(t, handleSteer, args); result.IsError {
+			t.Fatalf("steer %v failed: %v", args, payload)
+		}
+	}
+	expect(2, "Peer: urgent", "steer")
+	expect(3, "Peer: later", "followUp")
+	expect(4, "from a human", "steer")
+
+	if _, err := (agentDeliverer{}).deliver(context.Background(), DeliveryTarget{Type: "agent", To: job.ID}, cronMessage{CronName: "news", Status: "done", Report: "done"}); err != nil {
+		t.Fatalf("cron delivery without a mode failed: %v", err)
+	}
+	if frame := fake.waitForNthCommand(t, "prompt", 5); frame["streamingBehavior"] != "followUp" {
+		t.Errorf("cron delivery to a stock child = %v, want followUp", frame)
 	}
 }
 

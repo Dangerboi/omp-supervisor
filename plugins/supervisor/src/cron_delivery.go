@@ -190,6 +190,14 @@ func (agentDeliverer) deliver(ctx context.Context, t DeliveryTarget, m cronMessa
 	mode := t.Mode
 	if mode == "" {
 		mode = "aside"
+		if job := findJobForAgentRef(t.To); job != nil {
+			job.mu.RLock()
+			child := job.rpc
+			job.mu.RUnlock()
+			if child != nil && !child.supportsPeerPrompt() {
+				mode = "follow_up"
+			}
+		}
 	}
 	from := "cron/" + m.CronName
 	req := mcp.CallToolRequest{}

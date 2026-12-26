@@ -91,8 +91,10 @@ incoming delivery ID at the end of its turn; if another input shared the turn
 it reports an error instead of attributing unrelated text. Existing notices and
 human prompt behavior are unchanged. RPC child jobs continue to expose their
 job result; tracked peer replies are currently only for registered bridges.
-Install an OMP build advertising `supportsAgentPromptSourceAndAside` before
-sending attributed prompts or aside delivery to RPC children.
+RPC children whose ready frame advertises `supportsAgentPromptSourceAndAside`
+receive the sender as `source` and accept `aside`. Stock OMP does not advertise
+it: there the sender is put in front of the text as `<from>: <text>`, and the
+hub refuses `aside`; use `steer` or `follow_up`.
 
 The HTTP endpoint accepts the existing Streamable HTTP handshake as well as
 2026-07-28 stateless discovery/list/call. Modern requests carry the matching
