@@ -119,10 +119,19 @@ The plugin registers a `remote` tool with 18 operations mapped to the Supervisor
 | Discovery | `machines`, `models`, `jobs` | `machines` lists launch targets or backend inventories. `models` queries roles, fallback chains, and model IDs on a host. `jobs` pages retained jobs newest first. |
 | Job lifecycle | `spawn`, `status`, `result`, `events`, `cancel`, `extend`, `link` | Job ops take an exact `sub_` ID in `to`. `cancel` also accepts `scheduleId` to drop a pending follow-up. |
 | Mid-run and follow-up | `steer`, `message`, `schedule` | `steer` and `message` send input into a running job or continue a finished one. `schedule` queues a new job to run after `to` finishes. |
-| Live sessions | `list`, `agent`, `prompt` | `list` lists registered `agt_` sessions and running steerable jobs. `agent` inspects one session. `prompt` sends a message to an `agt_` agent. |
+| Live sessions | `list`, `agent`, `prompt` | `list` lists registered `agt_` sessions and running steerable jobs. `agent` inspects one session, or one earlier prompt with `requestId`. `prompt` sends a message to an `agt_` agent. |
 | Saved transcripts | `sessions`, `session` | `sessions` searches saved local `omp` sessions. `session` reads one conversation by `sessionId`. |
 
 If your `omp` build already provides a native `remote` tool, the plugin leaves it in place and disables its own job tracker so jobs are not tracked twice. In that case, `/supervisor jobs` reads this session's jobs directly from the hub.
+
+### Asking another agent for an answer
+
+A plain `prompt` only delivers a message. `waitFor: "delivered"` (default) waits until the agent picked it up and `waitFor: "ack"` until it acknowledged it; neither returns an answer. To get the agent's answer:
+
+- **Wait for it:** `waitFor: "reply"` waits 120 seconds by default; `waitSeconds` changes that, up to 300.
+- **Fetch it later:** `expectReply: true` with `waitFor: "none"` returns at once with a `request_id`. Read the answer with op `agent`, the same `to`, and `requestId`.
+
+If no answer arrives in time, the result shows the request ID and that the reply is pending; fetch it the same way instead of asking again. Both options use mode `follow_up`, and any other `mode` is refused. The hub and the answering agent's plugin need v0.12.0 or later. `grok-*` webhook peers always answer, with or without these options.
 
 ### Retrying a launch and receiving completion
 

@@ -1276,7 +1276,8 @@ const REMOTE_DESCRIPTION = [
     "- `steer` / `message`: `to` + `message` into a RUNNING job; `mode` steer (default) interrupts, aside lands without aborting, follow_up waits for the turn. `schedule`: queue a prompt after a job finishes; canceling the job drops queued follow-ups.",
     "- spawn/schedule `idempotencyKey`: unique per launch or follow-up; repeating the call with the same key and arguments returns the first job or schedule instead of creating another, and different arguments under the same key are refused. `notifyOnCompletion` + `parentAgentId`: one durable completion callback to a configured webhook id or the exact id of a live registered agent. Both are withheld unless the Supervisor confirms support.",
     "- `jobs`: every retained job, newest first; `limit`, `offset` (continue from `next_offset`). Listing never adopts a job.",
-    "- `list`: registered agent sessions (`machineFilter`, `query`, `limit`, `includeGrok`). `agent`: `to` agent id, `includeQueue`, `includeHistory`. `prompt`: `to` agent id + `message`, `mode` (default aside), `waitFor` none|delivered|ack, `waitSeconds`.",
+    "- `list`: registered agent sessions (`machineFilter`, `query`, `limit`, `includeGrok`). `agent`: `to` agent id, `includeQueue`, `includeHistory`, `requestId` (one earlier prompt and its answer). `prompt`: `to` agent id + `message`, `mode` (default aside), `waitFor` none|delivered|ack|reply, `waitSeconds`.",
+    "- To get an agent's answer to a `prompt`, use `waitFor: \"reply\"`, or `expectReply: true` with `waitFor: \"none\"` and fetch it later with `agent` + `requestId`. Either one uses mode follow_up. Without them a registered agent's answer is not returned; a grok-* peer always answers.",
     "- `sessions`: search saved conversations (`query`, `cwd`, `limit`); `session`: `sessionId` reads one (`machine`, `limit`).",
     "",
     "- Use the exact returned host alias and `sub_`/`agt_` ids; never assume `local` or that an agent id is a `spawn.machine`.",
@@ -1284,6 +1285,9 @@ const REMOTE_DESCRIPTION = [
     "- A spawn receipt is not completion; results auto-deliver. NEVER poll `status`/`result`: the spawn receipt says whether to end your turn or call `wait`.",
     "- Steering a finished OMP job continues its saved session as a new job. Quota recovery can resume a paused job twice within its deadline and cost limit.",
 ].join("\n");
+
+const TRACKED_REPLY_WAIT_SECONDS = 120;
+const TRACKED_REPLY_MAX_WAIT_SECONDS = 300;
 
 function createRemoteTool(pi, tracker, identity) {
     const { Type } = pi.typebox;
@@ -1298,8 +1302,10 @@ function createRemoteTool(pi, tracker, identity) {
         to: str("status/result/cancel/steer/message/schedule/events: exact sub_ job id; agent/prompt: registered agent id from list"),
         scheduleId: str("cancel: drop a queued follow-up instead of killing a running job"),
         mode: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("aside"), Type.Literal("follow_up")], { description: "steer/message/prompt: steer interrupts now, aside lands without aborting, follow_up waits for the current turn" })),
-        waitFor: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("delivered"), Type.Literal("ack")], { description: "prompt: none returns at once, delivered waits for pickup (default), ack waits for the agent's reply" })),
-        waitSeconds: num("prompt: seconds to wait for waitFor (Supervisor default 10)"),
+        waitFor: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("delivered"), Type.Literal("ack"), Type.Literal("reply")], { description: "prompt: none returns at once, delivered waits for pickup (default), ack waits until the agent acknowledged the message (no answer), reply waits for the agent's answer" })),
+        expectReply: bool("prompt: ask for the agent's answer; with waitFor none, fetch it later with op agent and requestId"),
+        requestId: str("agent: request_id returned by an earlier prompt; shows that request and its answer"),
+        waitSeconds: num("prompt: seconds to wait for waitFor (default 10; 120 when asking for a reply, at most 300)"),
         includeQueue: bool("agent: include the full queued prompt list"),
         includeHistory: bool("agent: include acknowledged deliveries"),
         machineFilter: str("list: restrict registered agent sessions to one machine alias"),
@@ -1449,17 +1455,24 @@ function createRemoteTool(pi, tracker, identity) {
             if (op === "agent" || op === "prompt") {
                 const agentId = params.to?.trim();
                 if (!agentId) return fail(`${op} requires the agent id from list in to.`, { op });
-                if (op === "agent") return call("agent", pick([["agent_id", agentId], ["include_queue", params.includeQueue === true ? true : undefined], ["include_history", params.includeHistory === true ? true : undefined]]), params, signal);
+                if (op === "agent") return call("agent", pick([["agent_id", agentId], ["include_queue", params.includeQueue === true ? true : undefined], ["include_history", params.includeHistory === true ? true : undefined], ["request_id", params.requestId?.trim() || undefined]]), params, signal);
                 if (agentId.startsWith("sub_")) return fail("prompt addresses registered agents; use steer or message for a sub_ job.", { op });
                 const text = params.message?.trim();
                 if (!text) return fail("prompt requires the prompt text in message.", { op });
                 const { from, source } = callerSource(ctx);
                 const self = identity();
                 if (agentId === self.agentId) return fail(`Refused: ${agentId} is this session's own Supervisor registration; a session cannot prompt itself.`, { op });
-                return call("prompt", pick([
-                    ["agent_id", agentId], ["text", text], ["mode", params.mode ?? "aside"], ["from", from], ["source", source],
-                    ["sender_session_id", ctx?.sessionManager?.getSessionId?.()], ["wait_for", params.waitFor], ["wait_seconds", params.waitSeconds],
+                const tracked = params.waitFor === "reply" || params.expectReply === true;
+                if (tracked && params.mode && params.mode !== "follow_up") return fail(`A tracked reply needs mode follow_up, not ${params.mode}. Omit mode or set follow_up; nothing was sent.`, { op });
+                const waitSeconds = !tracked ? params.waitSeconds : params.waitFor === "none" ? 0 : Math.min(params.waitSeconds ?? TRACKED_REPLY_WAIT_SECONDS, TRACKED_REPLY_MAX_WAIT_SECONDS);
+                const sent = await call("prompt", pick([
+                    ["agent_id", agentId], ["text", text], ["mode", params.mode ?? (tracked ? "follow_up" : "aside")], ["from", from], ["source", source],
+                    ["sender_session_id", ctx?.sessionManager?.getSessionId?.()], ["wait_for", params.waitFor], ["expect_reply", tracked ? true : undefined], ["wait_seconds", waitSeconds],
                 ]), params, signal);
+                const receipt = sent.details.payload;
+                if (tracked && receipt?.reply_status === "pending")
+                    sent.content.push({ type: "text", text: `The reply is pending (request id ${receipt.request_id}). Fetch it later with op agent, to ${agentId}, requestId ${receipt.request_id}; do not send the prompt again.` });
+                return sent;
             }
             const jobId = params.to?.trim();
             if (!jobId?.startsWith("sub_")) {

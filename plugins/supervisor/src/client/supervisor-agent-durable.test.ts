@@ -161,3 +161,51 @@ test("launches without a key or callback do not probe capabilities", async () =>
   expect(run.idempotency_key).toBeUndefined();
   expect(run.notify_on_completion).toBeUndefined();
 });
+
+test("asking for a reply sends a tracked follow_up and says how to fetch a late answer", async () => {
+  let status = "completed";
+  const h = await harness(() => ({ agent_id: "agt_peer", request_id: "dlv_1", reply_status: status, result: status === "completed" ? "42" : undefined }));
+  const prompts = () => h.calls.filter(call => call.name === "prompt").map(call => call.args);
+  const textOf = res => res.content.map(part => part.text).join("\n");
+
+  const answered = await h.run({ op: "prompt", to: "agt_peer", message: "question", waitFor: "reply" });
+  expect(answered.isError).toBeUndefined();
+  expect(textOf(answered)).toContain("42");
+  expect(textOf(answered)).not.toContain("pending");
+  expect(prompts()[0]).toMatchObject({ agent_id: "agt_peer", mode: "follow_up", wait_for: "reply", expect_reply: true, wait_seconds: 120, source: { kind: "agent" } });
+
+  status = "pending";
+  const later = await h.run({ op: "prompt", to: "agt_peer", message: "question", waitFor: "none", expectReply: true, waitSeconds: 50 });
+  expect(prompts()[1]).toMatchObject({ mode: "follow_up", wait_for: "none", expect_reply: true, wait_seconds: 0 });
+  expect(textOf(later)).toContain("The reply is pending (request id dlv_1)");
+
+  await h.run({ op: "prompt", to: "agt_peer", message: "question", mode: "follow_up", expectReply: true, waitSeconds: 900 });
+  expect(prompts()[2]).toMatchObject({ mode: "follow_up", expect_reply: true, wait_seconds: 300 });
+  await h.run({ op: "agent", to: "agt_peer", requestId: "dlv_1" });
+  expect(h.calls.at(-1)).toMatchObject({ name: "agent", args: { agent_id: "agt_peer", request_id: "dlv_1" } });
+});
+
+test("a tracked reply refuses other modes before any call, and plain prompts stay untracked", async () => {
+  const h = await harness(() => ({ agent_id: "agt_peer", request_id: "dlv_1", reply_status: "delivery_only" }));
+  const before = h.calls.length;
+  for (const ask of [{ waitFor: "reply", mode: "aside" }, { expectReply: true, mode: "steer" }]) {
+    const res = await h.run({ op: "prompt", to: "agt_peer", message: "question", ...ask });
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toContain("follow_up");
+  }
+  expect(h.calls.length).toBe(before);
+  await h.run({ op: "prompt", to: "agt_peer", message: "notice", waitFor: "ack" });
+  const { args } = h.calls.at(-1);
+  expect(args).toMatchObject({ mode: "aside", wait_for: "ack" });
+  expect(args.expect_reply).toBeUndefined();
+  expect(args.wait_seconds).toBeUndefined();
+});
+
+test("the client deadline for a tracked reply outlasts the hub's wait", async () => {
+  const h = await harness(() => ({ agent_id: "agt_peer", request_id: "dlv_1", reply_status: "completed" }));
+  const timeout = spyOn(AbortSignal, "timeout");
+  try {
+    await h.run({ op: "prompt", to: "agt_peer", message: "question", waitFor: "reply" });
+    expect(Math.max(...timeout.mock.calls.map(([ms]) => ms))).toBeGreaterThan(120000);
+  } finally { timeout.mockRestore(); }
+});
