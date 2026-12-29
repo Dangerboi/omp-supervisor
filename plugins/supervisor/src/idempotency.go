@@ -288,7 +288,7 @@ func runFingerprint(args map[string]any) string {
 	maxCost, _ := maxCostArg(args)
 	tools, _, _ := stringListArg(args, "tools")
 	notify, target, _ := completionArgs(args)
-	return fingerprintFields(map[string]any{
+	fields := map[string]any{
 		"machine":              strings.TrimSpace(getStringArg(args, "machine", "")),
 		"prompt":               getStringArg(args, "prompt", ""),
 		"model":                strings.TrimSpace(getStringArg(args, "model", "")),
@@ -307,7 +307,12 @@ func runFingerprint(args map[string]any) string {
 		"options":              args["options"],
 		"notify_on_completion": notify,
 		"completion_target":    effectiveCompletionTarget(notify, target, getStringArg(args, "parent_agent_id", "")),
-	})
+	}
+	// Added only when present, so keys recorded before sync existed keep matching.
+	if options := args["sync"]; options != nil {
+		fields["sync"] = options
+	}
+	return fingerprintFields(fields)
 }
 
 func scheduleFingerprint(args map[string]any) string {

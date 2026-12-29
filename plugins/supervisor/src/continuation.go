@@ -81,6 +81,9 @@ func resumeOwnedJob(id string, request jobSpec) (*Job, error) {
 	if tail == nil {
 		return nil, fmt.Errorf("job %q not found", id)
 	}
+	if request.Sync != nil {
+		return nil, fmt.Errorf("a continuation keeps the workspace of the job it continues; drop sync, or start a new run with sync and no resume_job_id")
+	}
 	tail.mu.RLock()
 	if tail.Backend != "" || tail.SessionID == "" || tail.SessionID != request.SessionID ||
 		tail.Machine != request.Machine || !jobLinkedTo(tail, request.RootSessionID) {
@@ -103,7 +106,12 @@ func resumeOwnedJob(id string, request jobSpec) (*Job, error) {
 }
 
 func (tail *Job) continuationSpecLocked() jobSpec {
+	var inherited *syncSpec
+	if tail.Sync != nil {
+		inherited = &syncSpec{From: tail.Sync.From, prior: tail.Sync.next()}
+	}
 	return jobSpec{
+		Sync:               inherited,
 		Machine:            tail.Machine,
 		RawModel:           tail.ModelRequested,
 		Thinking:           tail.ThinkingRequested,

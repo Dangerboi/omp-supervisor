@@ -315,6 +315,9 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	if args["sync"] != nil {
+		return mcp.NewToolResultError("schedule does not support sync: a queued follow-up would copy the repository as it is when it fires, with nobody to see a refusal. Start the job with run and sync instead"), nil
+	}
 	callerModels, err := callerModelPolicyArg(args)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -372,6 +375,7 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	}
 
 	target.mu.RLock()
+	synced := target.Sync != nil
 	targetCWD := target.CWD
 
 	targetModel := target.ModelRequested
@@ -380,6 +384,9 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	targetTools := append([]string(nil), target.Tools...)
 	targetMaxCost := target.MaxCost
 	target.mu.RUnlock()
+	if synced {
+		return mcp.NewToolResultError(fmt.Sprintf("job %s is a synced job, which schedule cannot follow. Once it is final, send the follow-up with steer, which continues in the same checkout, or start a new run with sync", targetID)), nil
+	}
 
 	cwd := getStringArg(args, "cwd", targetCWD)
 	model := getStringArg(args, "model", "")

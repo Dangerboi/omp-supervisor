@@ -1,0 +1,157 @@
+import { test, expect, beforeEach, afterEach, spyOn } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os, { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import supervisorAgent from "./supervisor-agent.extension.js";
+
+// A synced launch must never reach a hub that would ignore `sync` and run the job
+// in the wrong folder, and its delivered result must say where the work is.
+const originalFetch = globalThis.fetch;
+const envKeys = ["HOME", "USERPROFILE", "SUPERVISOR_BOOTSTRAP", "SUPERVISOR_URL", "SUPERVISOR_TOKEN", "SUPERVISOR_AGENT_FORCE", "SUPERVISOR_MACHINE", "SUPERVISOR_MCP_URL", "SUPERVISOR_CALLER_TOKEN"];
+let oldEnv, home, homedirSpy;
+beforeEach(() => {
+  oldEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+  home = mkdtempSync(join(tmpdir(), "supervisor-sync-"));
+  homedirSpy = spyOn(os, "homedir").mockReturnValue(home);
+  process.env.HOME = home; process.env.USERPROFILE = home;
+  process.env.SUPERVISOR_BOOTSTRAP = "0";
+  for (const key of envKeys.slice(3)) delete process.env[key];
+  mkdirSync(join(home, ".omp", "agent"), { recursive: true });
+  connect({ token: "conn-token" });
+});
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  homedirSpy.mockRestore();
+  for (const key of envKeys) if (oldEnv[key] === undefined) delete process.env[key]; else process.env[key] = oldEnv[key];
+  rmSync(home, { recursive: true, force: true });
+});
+
+// Without a url the session is on the hub's own machine.
+const connect = settings => writeFileSync(join(home, ".omp", "agent", "supervisor-connection.json"), JSON.stringify(settings));
+
+const synced = { protocolVersion: 1, operations: { run: { allowed: true, ready: true, sync: true } } };
+const events = (status, extra = {}) => ({ job_id: "sub_s", status, stream_closed: true, has_more: false, reset: false, from_cursor: 0, next_cursor: 0, events: [], ...extra });
+
+async function harness(hub, { hook = false } = {}) {
+  const calls = [], hooks = new Map(), tools = {}, jobs = [];
+  const pi = {
+    on: (event, fn) => hooks.set(event, fn), getSessionName: () => "sync", registerCommand() {},
+    registerTool: spec => { tools[spec.name] = spec; },
+    typebox: { Type: new Proxy({}, { get: () => (...args) => ({ args }) }) },
+    getAllTools: () => [{ name: "read" }],
+    pi: { settings: { getGlobalSettings: () => ({}), getProjectSettings: () => ({}) } },
+    sendUserMessage() {}, sendMessage() {}, appendEntry() {},
+  };
+  globalThis.fetch = async (url, options = {}) => {
+    if (!new URL(url).pathname.endsWith("/mcp")) return Response.json({ deliveries: [] });
+    const body = JSON.parse(options.body);
+    const name = body.params?.name;
+    calls.push({ name, args: body.params?.arguments ?? {} });
+    const out = hub(name);
+    if (out === undefined) return Response.json({ jsonrpc: "2.0", id: body.id, result: { isError: true, content: [{ type: "text", text: `unknown tool ${name}` }] } });
+    return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify(out) }] } });
+  };
+  supervisorAgent(pi);
+  const ctx = {
+    hasUI: true, cwd: "/test", isIdle: () => true,
+    setTimeout: () => 0, setInterval: () => 0, clearTimer() {},
+    sessionManager: { getSessionId: () => "sess-sync", getEntries: () => [] },
+    ui: { notify() {}, setWidget() {} },
+    ...(hook ? { asyncJobs: { register: (_label, run) => jobs.push(run) } } : {}),
+  };
+  await hooks.get("session_start")?.({}, ctx);
+  const run = params => tools.remote.execute("call", params, undefined, undefined, ctx);
+  const cron = params => tools.cron.execute("call", params, undefined, undefined, ctx);
+  return { calls, jobs, run, cron, sent: name => calls.filter(call => call.name === name).map(call => call.args) };
+}
+
+const hub = name => name === "capabilities" ? synced
+  : name === "events" ? events("running")
+  : { job_id: "sub_s", status: "running", sync: { phase: "preparing" } };
+
+test("a synced spawn sends sync with an absolute cwd that defaults to the session's", async () => {
+  const h = await harness(hub);
+  const first = await h.run({ op: "spawn", message: "task", sync: true });
+  expect(first.isError).toBeUndefined();
+  expect(first.content[0].text).toContain("status running, preparing");
+  await h.run({ op: "spawn", message: "task", cwd: "sub/dir", sync: { from: "commit" } });
+  expect(h.sent("run").map(args => [args.sync, args.cwd])).toEqual([
+    [{}, resolve("/test")],
+    [{ from: "commit" }, resolve("/test", "sub/dir")],
+  ]);
+});
+
+test("a hub that does not confirm sync gets no launch", async () => {
+  for (const capabilities of [undefined, { protocolVersion: 1, operations: { run: { allowed: true, ready: true } } }]) {
+    const h = await harness(name => name === "capabilities" ? capabilities : { job_id: "sub_s", status: "running" });
+    const res = await h.run({ op: "spawn", message: "task", sync: true });
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toContain("newer than 0.13.0");
+    expect(h.sent("run")).toEqual([]);
+  }
+});
+
+test("a client of a hub on another machine cannot sync", async () => {
+  connect({ url: "https://hub.example.test", token: "conn-token" });
+  const h = await harness(hub);
+  const res = await h.run({ op: "spawn", message: "task", sync: true });
+  expect(res.isError).toBe(true);
+  expect(res.content[0].text).toContain("hub reads your files");
+  expect(h.sent("run")).toEqual([]);
+});
+
+test("every other op and the cron tool refuse sync before any call", async () => {
+  const h = await harness(hub);
+  const before = h.calls.length;
+  for (const params of [{ op: "schedule", to: "sub_s", message: "next" }, { op: "steer", to: "sub_s", message: "x" }, { op: "status", to: "sub_s" }, { op: "jobs" }]) {
+    const res = await h.run({ ...params, sync: true });
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toContain("only works with op spawn");
+  }
+  const cron = await h.cron({ action: "create", prompt: "p", schedule: "@daily", sync: true });
+  expect(cron.isError).toBe(true);
+  expect(cron.content[0].text).toContain("does not take sync");
+  expect(h.calls).toHaveLength(before);
+});
+
+test("a spawn without sync probes nothing and sends neither sync nor a cwd of its own", async () => {
+  connect({ url: "https://hub.example.test", token: "conn-token" });
+  const h = await harness(hub);
+  await h.run({ op: "spawn", message: "task" });
+  expect(h.sent("capabilities")).toEqual([]);
+  const [args] = h.sent("run");
+  expect(args).not.toHaveProperty("sync");
+  expect(args).not.toHaveProperty("cwd");
+});
+
+test("the delivered result ends with where the work is", async () => {
+  for (const [sync, line] of [
+    [{ base: "abc123", branch: "supervisor/sub_s" }, "Its work is on branch supervisor/sub_s; see it with `git diff abc123...supervisor/sub_s`."],
+    [{ base: "abc123" }, "Nothing changed, so there is no branch."],
+    [{ base: "abc123", error: "The work is still on box in /c." }, "Its work could not be fetched. The work is still on box in /c."],
+  ]) {
+    const h = await harness(name => name === "capabilities" ? synced
+      : name === "events" ? events("done")
+      : name === "result" ? { job_id: "sub_s", status: "done", report: "the report", sync }
+      : { job_id: "sub_s", status: "running", sync: { phase: "preparing" } }, { hook: true });
+    await h.run({ op: "spawn", message: "task", sync: true });
+    const text = await h.jobs[0]({ signal: new AbortController().signal, isShutdown: () => false, reportProgress() {} });
+    expect(text).toContain("the report");
+    expect(text.split("\n").at(-1)).toBe(line);
+  }
+});
+
+test("a job that is collecting is reported as collecting, not as finished", async () => {
+  const h = await harness(name => name === "capabilities" ? synced
+    // The agent has ended and its event capture broke, but the work is not back yet.
+    : name === "events" ? events("running", { capture_error: "log lost", sync: { phase: "collecting" }, events: [{ event: { type: "agent_end" } }] })
+    : name === "cancel" ? { job_id: "sub_s", status: "running", canceled: true, phase: "collecting" }
+    : { job_id: "sub_s", status: "running", sync: { phase: "preparing" } }, { hook: true });
+  await h.run({ op: "spawn", message: "task", sync: true });
+  const abort = new AbortController(), progress = [];
+  const ended = await h.jobs[0]({ signal: abort.signal, isShutdown: () => false, reportProgress: line => { progress.push(line); abort.abort(); } });
+  expect(progress).toHaveLength(1);
+  expect(progress[0]).toStartWith("collecting, ");
+  expect(h.sent("result")).toEqual([]);
+  expect(ended).toContain("still being collected");
+});

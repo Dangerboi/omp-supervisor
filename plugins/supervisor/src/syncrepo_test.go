@@ -1,0 +1,587 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func syncRepoGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("git %q in %s: %v: %s", args, dir, err, stderr.String())
+	}
+	return strings.TrimSuffix(stdout.String(), "\n")
+}
+
+func writeRepoFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	path := filepath.Join(dir, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func commitAll(t *testing.T, dir, message string) string {
+	t.Helper()
+	syncRepoGit(t, dir, "add", "-A")
+	syncRepoGit(t, dir, "commit", "-qm", message)
+	return syncRepoGit(t, dir, "rev-parse", "HEAD")
+}
+
+func initTestRepo(t *testing.T, args ...string) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncRepoGit(t, dir, append([]string{"init", "-q", "-b", "main"}, args...)...)
+	return dir
+}
+
+func newTestRepo(t *testing.T) string {
+	t.Helper()
+	// Under a git hook these point at the repository being pushed.
+	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"} {
+		t.Setenv(name, "")
+		os.Unsetenv(name)
+	}
+	for name, value := range map[string]string{
+		"GIT_CONFIG_GLOBAL": os.DevNull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0",
+		"GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@localhost",
+		"GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@localhost",
+	} {
+		t.Setenv(name, value)
+	}
+	dir := initTestRepo(t)
+	writeRepoFile(t, dir, "README", "one\n")
+	commitAll(t, dir, "one")
+	return dir
+}
+
+func repoState(t *testing.T, dir string) string {
+	t.Helper()
+	index, err := os.ReadFile(syncRepoGit(t, dir, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return string(index) + "\x00" +
+		syncRepoGit(t, dir, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all") + "\x00" +
+		syncRepoGit(t, dir, "for-each-ref", "--exclude=refs/heads/supervisor/", "refs/heads")
+}
+
+func snapshotTree(t *testing.T, dir, commit string) map[string]string {
+	t.Helper()
+	tree := map[string]string{}
+	for _, entry := range strings.Split(syncRepoGit(t, dir, "ls-tree", "-r", "-z", commit), "\x00") {
+		if meta, path, ok := strings.Cut(entry, "\t"); ok {
+			mode, _, _ := strings.Cut(meta, " ")
+			tree[path] = mode + " " + syncRepoGit(t, dir, "cat-file", "blob", commit+":"+path)
+		}
+	}
+	return tree
+}
+
+func mustSnapshot(t *testing.T, cwd, jobID string, fromCommit bool) *repoSnapshot {
+	t.Helper()
+	snap, err := takeSnapshot(context.Background(), cwd, jobID, fromCommit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snap
+}
+
+func wantTree(t *testing.T, got, want map[string]string) {
+	t.Helper()
+	for path, entry := range want {
+		if got[path] != entry {
+			t.Errorf("snapshot %q = %q, want %q", path, got[path], entry)
+		}
+	}
+	for path := range got {
+		if _, ok := want[path]; !ok {
+			t.Errorf("snapshot holds unexpected %q", path)
+		}
+	}
+}
+
+func TestSnapshotHoldsTheWorkingTreeAndLeavesTheRepoAlone(t *testing.T) {
+	repo := newTestRepo(t)
+	for name, content := range map[string]string{
+		".gitignore": "*.log\n", "gone": "gone", "old-name": "renamed content", "staged": "v1", "unstaged": "v1", "kept.log": "tracked",
+	} {
+		writeRepoFile(t, repo, name, content)
+	}
+	syncRepoGit(t, repo, "add", "-f", "kept.log")
+	head := commitAll(t, repo, "two")
+
+	writeRepoFile(t, repo, "staged", "v2")
+	syncRepoGit(t, repo, "add", "staged")
+	writeRepoFile(t, repo, "staged", "v3")
+	writeRepoFile(t, repo, "unstaged", "v2")
+	writeRepoFile(t, repo, "kept.log", "tracked v2")
+	writeRepoFile(t, repo, "dropped.log", "ignored")
+	writeRepoFile(t, repo, "new/untracked", "new")
+	writeRepoFile(t, repo, "binary", "a\x00\xff\x01b")
+	writeRepoFile(t, repo, "run.sh", "#!/bin/sh")
+	if err := os.Remove(filepath.Join(repo, "gone")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(repo, "old-name"), filepath.Join(repo, "new-name")); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"README": "100644 one", ".gitignore": "100644 *.log", "staged": "100644 v3", "unstaged": "100644 v2",
+		"kept.log": "100644 tracked v2", "new/untracked": "100644 new", "binary": "100644 a\x00\xff\x01b",
+		"new-name": "100644 renamed content", "run.sh": "100644 #!/bin/sh",
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(filepath.Join(repo, "run.sh"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("unstaged", filepath.Join(repo, "link")); err != nil {
+			t.Fatal(err)
+		}
+		want["run.sh"], want["link"] = "100755 #!/bin/sh", "120000 unstaged"
+	}
+	before := repoState(t, repo)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("GIT_DIR", filepath.Join(tmp, "not-a-repo"))
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(tmp, "not-an-index"))
+
+	snap := mustSnapshot(t, repo, "job1", false)
+
+	os.Unsetenv("GIT_DIR")
+	os.Unsetenv("GIT_INDEX_FILE")
+	if after := repoState(t, repo); after != before {
+		t.Errorf("repo changed:\nbefore %q\nafter  %q", before, after)
+	}
+	if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
+		t.Errorf("temp files left: %v %v", left, err)
+	}
+	wantTree(t, snapshotTree(t, repo, snap.Base), want)
+	if snap.Head != head || snap.Clean || snap.Branch != "main" || snap.Root != repo || snap.Subdir != "" || len(snap.Warnings) != 0 {
+		t.Errorf("snapshot = %+v", snap)
+	}
+	if got := syncRepoGit(t, repo, "rev-parse", "refs/omp-supervisor/job1/base"); got != snap.Base {
+		t.Errorf("base ref = %s, want %s", got, snap.Base)
+	}
+	if got := syncRepoGit(t, repo, "log", "-1", "--format=%P %ce", snap.Base); got != head+" omp-supervisor@localhost" {
+		t.Errorf("parent and committer = %q", got)
+	}
+
+	committed := mustSnapshot(t, repo, "job2", true)
+	if committed.Base != head || !committed.Clean {
+		t.Errorf("from commit = %+v, want HEAD %s", committed, head)
+	}
+}
+
+func TestSnapshotOfACleanTreeIsHead(t *testing.T) {
+	repo := newTestRepo(t)
+	snap := mustSnapshot(t, repo, "job1", false)
+	if snap.Base != snap.Head || !snap.Clean {
+		t.Errorf("snapshot = %+v", snap)
+	}
+}
+
+func TestSnapshotFailureLeavesNothingBehind(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a file that cannot be read")
+	}
+	repo := newTestRepo(t)
+	writeRepoFile(t, repo, "README", "changed")
+	writeRepoFile(t, repo, "secret", "unreadable")
+	if err := os.Chmod(filepath.Join(repo, "secret"), 0); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(repo, ".git", "index")
+	before, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+
+	_, err = takeSnapshot(context.Background(), repo, "job1", false)
+
+	if err == nil || !strings.Contains(err.Error(), "secret") {
+		t.Fatalf("error = %v, want one naming the unreadable file", err)
+	}
+	if after, _ := os.ReadFile(index); !bytes.Equal(before, after) {
+		t.Error("index changed")
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "README")); string(got) != "changed" {
+		t.Errorf("README = %q", got)
+	}
+	if refs := syncRepoGit(t, repo, "for-each-ref", "refs/omp-supervisor"); refs != "" {
+		t.Errorf("refs left: %s", refs)
+	}
+	if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
+		t.Errorf("temp files left: %v %v", left, err)
+	}
+}
+
+func TestSnapshotRefusals(t *testing.T) {
+	newTestRepo(t)
+	bare := initTestRepo(t, "--bare")
+	empty := initTestRepo(t)
+	for _, tc := range []struct {
+		name, cwd  string
+		fromCommit bool
+		want       string
+	}{
+		{"missing", filepath.Join(t.TempDir(), "nope"), false, "cannot sync from"},
+		{"not a repo", t.TempDir(), false, "git repository"},
+		{"bare", bare, false, "bare repository"},
+		{"no commit", empty, true, "none yet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := takeSnapshot(context.Background(), tc.cwd, "job1", tc.fromCommit)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSnapshotRefusesAShallowClone(t *testing.T) {
+	repo := newTestRepo(t)
+	writeRepoFile(t, repo, "README", "two")
+	commitAll(t, repo, "two")
+	source := filepath.ToSlash(repo)
+	if !strings.HasPrefix(source, "/") {
+		source = "/" + source
+	}
+	shallow := filepath.Join(t.TempDir(), "shallow")
+	// A plain path would ignore --depth.
+	syncRepoGit(t, repo, "clone", "-q", "--depth", "1", "file://"+source, shallow)
+
+	for _, fromCommit := range []bool{false, true} {
+		_, err := takeSnapshot(context.Background(), shallow, "job1", fromCommit)
+		if err == nil || !strings.Contains(err.Error(), "git fetch --unshallow") {
+			t.Errorf("from commit %v: error = %v", fromCommit, err)
+		}
+	}
+	if refs := syncRepoGit(t, shallow, "for-each-ref", "refs/omp-supervisor"); refs != "" {
+		t.Errorf("refs left: %s", refs)
+	}
+}
+
+func TestSnapshotRefusesUnfinishedOperations(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		start      []string
+		conflict   bool
+	}{
+		{"merge", "unresolved conflicts", []string{"merge", "side"}, true},
+		{"resolved merge", "a merge is in progress", []string{"merge", "--no-commit", "--no-ff", "side"}, false},
+		{"rebase", "a rebase is in progress", []string{"rebase", "-x", "false", "side"}, false},
+		{"cherry-pick", "a cherry-pick is in progress", []string{"cherry-pick", "side"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newTestRepo(t)
+			syncRepoGit(t, repo, "checkout", "-q", "-b", "side")
+			if tc.conflict {
+				writeRepoFile(t, repo, "README", "side\n")
+			} else {
+				writeRepoFile(t, repo, "side-file", "side\n")
+			}
+			commitAll(t, repo, "side")
+			syncRepoGit(t, repo, "checkout", "-q", "main")
+			if tc.conflict {
+				writeRepoFile(t, repo, "README", "main\n")
+			} else {
+				writeRepoFile(t, repo, "main-file", "main\n")
+			}
+			commitAll(t, repo, "main")
+			cmd := exec.Command("git", tc.start...)
+			cmd.Dir = repo
+			cmd.Run() // stops half way, with a non-zero exit for some of these
+			if tc.name == "cherry-pick" {
+				writeRepoFile(t, repo, "README", "resolved\n")
+				syncRepoGit(t, repo, "add", "README")
+			}
+
+			_, err := takeSnapshot(context.Background(), repo, "job1", false)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if snap := mustSnapshot(t, repo, "job2", true); snap.Base != snap.Head {
+				t.Errorf("from commit = %+v", snap)
+			}
+		})
+	}
+}
+
+func TestSnapshotBeforeTheFirstCommitHasNoParent(t *testing.T) {
+	newTestRepo(t)
+	repo := initTestRepo(t)
+	writeRepoFile(t, repo, "first", "content")
+
+	snap := mustSnapshot(t, repo, "job1", false)
+
+	if snap.Head != "" || snap.Clean || snap.Branch != "main" {
+		t.Errorf("snapshot = %+v", snap)
+	}
+	if parents := syncRepoGit(t, repo, "log", "-1", "--format=%P", snap.Base); parents != "" {
+		t.Errorf("parents = %q", parents)
+	}
+	wantTree(t, snapshotTree(t, repo, snap.Base), map[string]string{"first": "100644 content"})
+}
+
+func TestSnapshotOfDetachedHeadRecordsNoBranch(t *testing.T) {
+	repo := newTestRepo(t)
+	syncRepoGit(t, repo, "checkout", "-q", "--detach")
+	if snap := mustSnapshot(t, repo, "job1", false); snap.Branch != "" || snap.Head == "" {
+		t.Errorf("snapshot = %+v", snap)
+	}
+}
+
+func TestSnapshotReadsTheLinkedWorktreeItStartsIn(t *testing.T) {
+	repo := newTestRepo(t)
+	worktree := filepath.Join(filepath.Dir(initTestRepo(t)), "linked")
+	syncRepoGit(t, repo, "worktree", "add", "-q", "-b", "other", worktree)
+	writeRepoFile(t, worktree, "sub/dir/file", "linked")
+	head := commitAll(t, worktree, "linked")
+	writeRepoFile(t, worktree, "sub/dir/file", "linked, edited")
+	writeRepoFile(t, repo, "only-in-main", "main")
+	syncRepoGit(t, repo, "add", "only-in-main")
+
+	snap := mustSnapshot(t, filepath.Join(worktree, "sub", "dir"), "job1", false)
+
+	if snap.Root != worktree || snap.Subdir != "sub/dir" || snap.Branch != "other" || snap.Head != head || snap.CommonDir != filepath.Join(repo, ".git") {
+		t.Errorf("snapshot = %+v", snap)
+	}
+	wantTree(t, snapshotTree(t, repo, snap.Base), map[string]string{"README": "100644 one", "sub/dir/file": "100644 linked, edited"})
+}
+
+func TestSnapshotKeepsUnusualNames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows file names cannot hold a newline")
+	}
+	newTestRepo(t)
+	repo := initTestRepo(t)
+	dir := " spaced dir\nsecond line – ü "
+	writeRepoFile(t, repo, dir+"/fïle\nname ", "content")
+
+	snap := mustSnapshot(t, filepath.Join(repo, dir), "job1", false)
+
+	if snap.Subdir != dir || snap.Root != repo {
+		t.Errorf("root %q subdir %q", snap.Root, snap.Subdir)
+	}
+	wantTree(t, snapshotTree(t, repo, snap.Base), map[string]string{dir + "/fïle\nname ": "100644 content"})
+}
+
+func TestSnapshotWarnsAboutContentItCannotCarry(t *testing.T) {
+	repo := newTestRepo(t)
+	library := initTestRepo(t)
+	writeRepoFile(t, library, "lib", "v1")
+	commitAll(t, library, "lib")
+	for _, name := range []string{"clean-sub", "dirty-sub"} {
+		syncRepoGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", library, name)
+	}
+	writeRepoFile(t, repo, ".gitattributes", "*.bin filter=lfs\n")
+	commitAll(t, repo, "submodules")
+	if warnings := mustSnapshot(t, repo, "job1", false).Warnings; len(warnings) != 0 {
+		t.Errorf("warnings without such content = %q", warnings)
+	}
+
+	writeRepoFile(t, repo, "dirty-sub/lib", "v2")
+	writeRepoFile(t, repo, "big.bin", "large")
+	nested := filepath.Join(repo, "nested")
+	syncRepoGit(t, repo, "init", "-q", nested)
+	writeRepoFile(t, nested, "inner", "inner")
+	commitAll(t, nested, "inner")
+
+	warnings := strings.Join(mustSnapshot(t, repo, "job2", false).Warnings, "\n")
+
+	for _, want := range []string{`submodule "dirty-sub"`, `nested repository "nested"`, "Git LFS"} {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("warnings %q lack %q", warnings, want)
+		}
+	}
+	if strings.Contains(warnings, "clean-sub") {
+		t.Errorf("warnings name a clean submodule: %q", warnings)
+	}
+}
+
+func bundleOf(t *testing.T, repo, jobID, base string, have []string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "snapshot.bundle")
+	var bundle bytes.Buffer
+	if err := writeBundle(context.Background(), repo, jobID, base, have, &bundle); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, bundle.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestSnapshotBundleLeavesOutWhatTheHostHas(t *testing.T) {
+	repo := newTestRepo(t)
+	ctx := context.Background()
+	writeRepoFile(t, repo, "work", "first")
+	first := mustSnapshot(t, repo, "job1", false)
+	host := initTestRepo(t, "--bare")
+	syncRepoGit(t, host, "fetch", "-q", bundleOf(t, repo, "job1", first.Base, nil), "refs/omp-supervisor/job1/base:refs/heads/job1")
+	if got, want := syncRepoGit(t, host, "rev-parse", "job1^{tree}"), syncRepoGit(t, repo, "rev-parse", first.Base+"^{tree}"); got != want {
+		t.Errorf("tree = %s, want %s", got, want)
+	}
+
+	commitAll(t, repo, "work")
+	writeRepoFile(t, repo, "work", "second")
+	second := mustSnapshot(t, repo, "job2", false)
+	unknown := strings.Repeat("1", 40)
+	have := []string{first.Head, unknown}
+	if needed, err := bundleNeeded(ctx, repo, second.Base, have); err != nil || !needed {
+		t.Fatalf("bundle needed = %v %v", needed, err)
+	}
+	thin := bundleOf(t, repo, "job2", second.Base, have)
+	cmd := exec.Command("git", "fetch", "-q", thin, "refs/omp-supervisor/job2/base")
+	cmd.Dir = initTestRepo(t, "--bare")
+	if err := cmd.Run(); err == nil {
+		t.Error("the bundle holds the history the host already has")
+	}
+	syncRepoGit(t, host, "fetch", "-q", thin, "refs/omp-supervisor/job2/base:refs/heads/job2")
+	if got := syncRepoGit(t, host, "cat-file", "blob", "job2:work"); got != "second" {
+		t.Errorf("work = %q", got)
+	}
+
+	for _, have := range [][]string{{second.Base}, {unknown, second.Base}} {
+		if needed, err := bundleNeeded(ctx, repo, second.Head, have); err != nil || needed {
+			t.Errorf("bundle needed with %v = %v %v", have, needed, err)
+		}
+	}
+}
+
+// hostResult commits content on top of parent in a repository of its own and
+// returns the commit and a bundle of base..commit.
+func hostResult(t *testing.T, repo, base, parent, content string) (string, []byte) {
+	t.Helper()
+	host := initTestRepo(t)
+	syncRepoGit(t, host, "fetch", "-q", repo, parent)
+	syncRepoGit(t, host, "checkout", "-q", "--detach", "FETCH_HEAD")
+	writeRepoFile(t, host, "answer", content)
+	commit := commitAll(t, host, content)
+	path := filepath.Join(t.TempDir(), "result.bundle")
+	syncRepoGit(t, host, "bundle", "create", "-q", path, base+"..HEAD")
+	bundle, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return commit, bundle
+}
+
+func TestResultArrivesOnABranchWithoutMovingOtherWork(t *testing.T) {
+	repo := newTestRepo(t)
+	ctx := context.Background()
+	writeRepoFile(t, repo, "README", "uncommitted")
+	snap := mustSnapshot(t, repo, "job1", false)
+	commit, bundle := hostResult(t, repo, snap.Head, snap.Base, "done")
+	before := syncRepoGit(t, repo, "status", "--porcelain=v2", "--branch")
+	collect := func(commit string, bundle []byte, want string) {
+		t.Helper()
+		branch, err := fetchResult(ctx, repo, "job1", commit, bytes.NewReader(bundle))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if branch != want {
+			t.Fatalf("branch = %q, want %q", branch, want)
+		}
+		if got := syncRepoGit(t, repo, "rev-parse", "refs/omp-supervisor/job1/result"); got != commit {
+			t.Fatalf("result ref = %s, want %s", got, commit)
+		}
+	}
+
+	collect(commit, bundle, "supervisor/job1")
+	collect(commit, bundle, "supervisor/job1")
+	if got := syncRepoGit(t, repo, "rev-parse", "supervisor/job1"); got != commit {
+		t.Errorf("branch = %s, want %s", got, commit)
+	}
+	if got := syncRepoGit(t, repo, "status", "--porcelain=v2", "--branch"); got != before {
+		t.Errorf("worktree state changed: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".git", "FETCH_HEAD")); !os.IsNotExist(err) {
+		t.Errorf("FETCH_HEAD was written: %v", err)
+	}
+
+	worktree := filepath.Join(filepath.Dir(initTestRepo(t)), "review")
+	syncRepoGit(t, repo, "worktree", "add", "-q", worktree, "supervisor/job1")
+	writeRepoFile(t, worktree, "review", "notes")
+	reviewed := commitAll(t, worktree, "review")
+	collect(commit, bundle, "supervisor/job1")
+
+	later, laterBundle := hostResult(t, repo, snap.Head, commit, "done later")
+	collect(later, laterBundle, "supervisor/job1-2")
+	if got := syncRepoGit(t, repo, "rev-parse", "supervisor/job1"); got != reviewed {
+		t.Errorf("checked out branch moved to %s", got)
+	}
+	latest, latestBundle := hostResult(t, repo, snap.Head, later, "done at last")
+	collect(latest, latestBundle, "supervisor/job1-2")
+	if got := syncRepoGit(t, repo, "rev-parse", "supervisor/job1-2"); got != latest {
+		t.Errorf("numbered branch = %s, want fast-forward to %s", got, latest)
+	}
+}
+
+func TestResultDoesNotReplaceAnUnrelatedBranch(t *testing.T) {
+	repo := newTestRepo(t)
+	ctx := context.Background()
+	snap := mustSnapshot(t, repo, "job1", false)
+	writeRepoFile(t, repo, "mine", "mine")
+	mine := commitAll(t, repo, "mine")
+	syncRepoGit(t, repo, "branch", "supervisor/job1", mine)
+	commit, _ := hostResult(t, repo, snap.Base, snap.Base, "theirs")
+	tree := syncRepoGit(t, repo, "rev-parse", "HEAD^{tree}")
+	local := syncRepoGit(t, repo, "commit-tree", "-p", snap.Base, "-m", "result", tree)
+
+	branch, err := setResult(ctx, repo, "job1", local)
+
+	if err != nil || branch != "supervisor/job1-2" {
+		t.Fatalf("branch = %q %v", branch, err)
+	}
+	if got := syncRepoGit(t, repo, "rev-parse", "supervisor/job1"); got != mine {
+		t.Errorf("unrelated branch moved to %s", got)
+	}
+	if _, err := setResult(ctx, repo, "job1", commit); err == nil {
+		t.Error("a commit this repository lacks was accepted")
+	}
+
+	if err := dropSnapshot(ctx, repo, "job1"); err != nil {
+		t.Fatal(err)
+	}
+	if refs := syncRepoGit(t, repo, "for-each-ref", "refs/omp-supervisor"); refs != "" {
+		t.Errorf("refs left: %s", refs)
+	}
+	if got := syncRepoGit(t, repo, "rev-parse", "supervisor/job1-2"); got != local {
+		t.Errorf("result branch = %s, want %s", got, local)
+	}
+}
+
+func TestResultMustMatchTheReportedCommit(t *testing.T) {
+	repo := newTestRepo(t)
+	snap := mustSnapshot(t, repo, "job1", false)
+	_, bundle := hostResult(t, repo, snap.Base, snap.Base, "done")
+
+	_, err := fetchResult(context.Background(), repo, "job1", snap.Base, bytes.NewReader(bundle))
+
+	if err == nil {
+		t.Fatal("accepted a bundle that does not hold the reported commit")
+	}
+	if refs := syncRepoGit(t, repo, "for-each-ref", "refs/heads/supervisor", "refs/omp-supervisor/job1/result"); refs != "" {
+		t.Errorf("refs written: %s", refs)
+	}
+}

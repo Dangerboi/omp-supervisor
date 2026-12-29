@@ -32,6 +32,24 @@ network/server errors retry with capped exponential backoff and jitter; HTTP
 Retry-After is honored. Authentication/configuration rejections stop automated
 retries and require correction by an authorized operator, followed by resume.
 
+## A synced launch says the launcher is too old
+
+The hub refuses a `sync` launch before sending anything when the host's launcher cannot do it. Updating the hub does not update the hosts. Run the `/supervisor target add ...` command from the error on the hub host, then launch again.
+
+## A synced job's work is still on the host
+
+The job's `sync.error` names the host and the checkout when the work could not be collected, or when you cancelled a second time. Nothing removes that folder.
+
+If the cause is fixed, `steer` the finished job. It continues in the same checkout, and its result includes the earlier work.
+
+To fetch the work by hand, commit anything left in the checkout on the host (`git status`, `git add -A`, `git commit`). Then run this in your repo, for a Linux or macOS host:
+
+```sh
+git fetch <sshHost>:.omp/supervisor-host/checkouts/<id> HEAD:refs/heads/recovered
+```
+
+Take `<id>` from the path in `sync.error`. A follow-up job keeps the first job's folder.
+
 ## Delivery is not proof of completed work
 
 OMP's `sendUserMessage` with explicit `"steer"` or `"followUp"` is queue-only

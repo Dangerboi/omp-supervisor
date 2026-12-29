@@ -231,6 +231,8 @@ type Job struct {
 
 	QuotaRecoveries int `json:"quota_recoveries,omitempty"`
 
+	Sync *jobSync `json:"sync,omitempty"`
+
 	Subagents         []subagentRecord `json:"subagents,omitempty"`
 	SubagentsRecorded bool             `json:"subagents_recorded,omitempty"`
 	SubagentsDropped  int              `json:"subagents_dropped,omitempty"`
@@ -346,7 +348,7 @@ func (s *JobStore) runningSteerableJobs() []*Job {
 	var out []*Job
 	for _, j := range s.jobs {
 		j.mu.RLock()
-		live := j.Steerable && j.Status == "running" && isProcessAlive(j.PID)
+		live := j.Steerable && j.Status == "running" && !j.endingLocked() && isProcessAlive(j.PID)
 		j.mu.RUnlock()
 		if live {
 			out = append(out, j)
@@ -464,13 +466,17 @@ func (s *JobStore) loadAll() {
 		j.ackDurable = j.CaptureAcknowledged && j.CaptureAck != nil
 		j.recovered = true
 		j.migrateCompletionNotification()
+		s.recoverSync(&j)
 		s.restoreQuotaWait(&j)
 		s.reconcileRecovered(&j)
 
 		j.armCompletionLocked()
 		s.jobs[j.ID] = &j
 
-		s.armDeadlineLocked(&j)
+		// resumeSyncJobs arms a synced job: its deadline ends in work that needs the other stores.
+		if j.Sync == nil {
+			s.armDeadlineLocked(&j)
+		}
 	}
 	log.Printf("Loaded %d jobs from %s", len(s.jobs), s.dataDir)
 }
@@ -508,7 +514,7 @@ func (s *JobStore) reconcileRecovered(j *Job) {
 }
 
 func (j *Job) aliveLocked() bool {
-	return j.Backend != "" || isProcessAlive(j.PID) || j.quotaPausedLocked()
+	return j.Backend != "" || j.phaseLocked() != "" || isProcessAlive(j.PID) || j.quotaPausedLocked()
 }
 
 func generateJobID() string {
@@ -1213,6 +1219,11 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithArray("parents", mcp.Description("Alias for secondary_parents")),
 		mcp.WithArray("tools", mcp.Description("Allowlist of omp tool names the job may use (omp --tools); the access policy may cap it further, and an omitted list then becomes the cap"), mcp.WithStringItems()),
 		mcp.WithString("max_cost", mcp.Description("USD budget for the job (omp --max-cost); omp hosts only")),
+		mcp.WithObject("sync",
+			mcp.Description("SSH hosts only: run the job in its own checkout, made from a snapshot of the git repository at cwd on the Supervisor host (uncommitted and untracked files included, ignored ones not). The result comes back to that repository as the branch supervisor/<job_id>; the caller's branch, index and files are not changed. from: \"working\" (default) or \"commit\" (HEAD only)."),
+			mcp.Properties(map[string]any{"from": map[string]any{"type": "string", "enum": []string{"working", "commit"}}}),
+			func(schema map[string]any) { schema["additionalProperties"] = false },
+		),
 		callerModelPolicyOption,
 	)
 	s.AddTool(runTool, handleRun)
@@ -1480,7 +1491,9 @@ type jobSpec struct {
 
 	InheritedModelRules []modelRule
 
-	resume *quotaResume
+	Sync *syncSpec
+
+	attach *workerAttach
 }
 
 func startJob(spec jobSpec) (*Job, error) {
@@ -1507,8 +1520,8 @@ func startJob(spec jobSpec) (*Job, error) {
 	if b, alias, err := resolveBackend(spec.Machine); err != nil {
 		return nil, err
 	} else if b != nil {
-		if spec.resume != nil {
-			return nil, fmt.Errorf("machine %s is now an agent backend; job %s cannot continue its OMP session there", spec.Machine, spec.resume.job.ID)
+		if spec.attach != nil {
+			return nil, fmt.Errorf("machine %s is now an agent backend; job %s cannot continue its OMP session there", spec.Machine, spec.attach.job.ID)
 		}
 		return startBackendJob(spec, alias, b)
 	}
@@ -1552,6 +1565,19 @@ func startJob(spec jobSpec) (*Job, error) {
 		return nil, err
 	}
 	spec.Tools = grant.Tools
+	if spec.Sync != nil {
+		switch {
+		case remote == nil:
+			return nil, fmt.Errorf("sync runs a job on an SSH host; this launch targets the Supervisor host. Name a remote machine, or drop sync")
+		case spec.Continue:
+			return nil, fmt.Errorf("sync starts in a new checkout, which has no previous session to continue; drop continue or sync")
+		case spec.attach == nil && spec.Sync.prior != nil && spec.Sync.prior.Checkout == "":
+			return nil, fmt.Errorf("the job ended before a checkout was made on the host; start a new run with sync")
+		}
+		if err := checkSyncAccess(spec.Caller); err != nil {
+			return nil, err
+		}
+	}
 	modelRules := append(append([]modelRule(nil), spec.InheritedModelRules...), grant.ModelRules...)
 	if len(modelRules) > 0 {
 
@@ -1560,7 +1586,7 @@ func startJob(spec jobSpec) (*Job, error) {
 
 	sessionID := normalizeSessionID(spec.SessionID)
 	if sessionID != "" {
-		if runningJob := store.findRunningJobBySessionID(sessionID); runningJob != nil && (spec.resume == nil || runningJob != spec.resume.job) {
+		if runningJob := store.findRunningJobBySessionID(sessionID); runningJob != nil && (spec.attach == nil || runningJob != spec.attach.job) {
 			return nil, fmt.Errorf("session %s is already running in job %s (pid %d)", sessionID, runningJob.ID, runningJob.PID)
 		}
 	}
@@ -1600,13 +1626,55 @@ func startJob(spec jobSpec) (*Job, error) {
 
 	var jobID, logPath string
 	logFlags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
-	if spec.resume != nil {
+	if spec.attach != nil {
 
-		jobID, logPath = spec.resume.job.ID, spec.resume.logPath
+		jobID, logPath = spec.attach.job.ID, spec.attach.logPath
 		logFlags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
 	} else {
 		jobID = generateJobID()
 		logPath = filepath.Join(store.logsDir, fmt.Sprintf("%s.log", jobID))
+	}
+
+	newJob := func() *Job {
+		return &Job{
+			Machine:            spec.Machine,
+			ID:                 jobID,
+			SessionID:          sessionID,
+			ParentSessionID:    spec.ParentSessionID,
+			RootSessionID:      spec.RootSessionID,
+			ParentAgentID:      spec.ParentAgentID,
+			NotifyOnCompletion: spec.NotifyOnCompletion,
+			ParentToolCallID:   spec.ParentToolCallID,
+			CompletionNotify:   newCompletionNotification(spec.NotifyOnCompletion, spec.completionTarget()),
+			IdempotencyKey:     spec.IdempotencyKey,
+			IdempotencyScope:   spec.IdempotencyScope,
+			SecondaryParents:   mergeSecondaryParents(nil, spec.SecondaryParents, spec.RootSessionID),
+			MetadataVersion:    metadataVersion,
+			Model:              rawModel,
+			ModelRequested:     rawModel,
+			Fallback:           false,
+			FallbackPolicy:     plan.Policy,
+			AllowedModels:      plan.Allowed,
+			ModelRules:         modelRules,
+			Caller:             grant.Caller.Name,
+			Tools:              spec.Tools,
+			MaxCost:            spec.MaxCost,
+			ThinkingRequested:  thinking,
+			PolicyViolations:   append(nonEmpty(policyViolation), grant.Reports...),
+			Prompt:             spec.Prompt,
+			Source:             spec.Source,
+			Title:              title,
+			CWD:                cwd,
+			Yolo:               spec.Yolo,
+			MaxTime:            maxTime,
+			LogPath:            logPath,
+			Status:             "running",
+			Steerable:          spec.Steerable,
+			StartTime:          time.Now(),
+		}
+	}
+	if spec.Sync != nil && spec.Sync.prior == nil && spec.attach == nil {
+		return startSyncJob(spec, remote, newJob(), limit)
 	}
 
 	execCtx, cancelFn := context.WithCancel(context.Background())
@@ -1693,51 +1761,18 @@ func startJob(spec jobSpec) (*Job, error) {
 	}
 
 	var job *Job
-	if spec.resume != nil {
+	if spec.attach != nil {
 
-		job = spec.resume.job
+		job = spec.attach.job
 	} else {
-		job = &Job{
-			Machine:            spec.Machine,
-			ID:                 jobID,
-			SessionID:          sessionID,
-			ParentSessionID:    spec.ParentSessionID,
-			RootSessionID:      spec.RootSessionID,
-			ParentAgentID:      spec.ParentAgentID,
-			NotifyOnCompletion: spec.NotifyOnCompletion,
-			ParentToolCallID:   spec.ParentToolCallID,
-			CompletionNotify:   newCompletionNotification(spec.NotifyOnCompletion, spec.completionTarget()),
-			IdempotencyKey:     spec.IdempotencyKey,
-			IdempotencyScope:   spec.IdempotencyScope,
-			SecondaryParents:   mergeSecondaryParents(nil, spec.SecondaryParents, spec.RootSessionID),
-			MetadataVersion:    metadataVersion,
-			Model:              rawModel,
-			ModelRequested:     rawModel,
-			Fallback:           false,
-			FallbackPolicy:     plan.Policy,
-			AllowedModels:      plan.Allowed,
-			ModelRules:         modelRules,
-			Caller:             grant.Caller.Name,
-			Tools:              spec.Tools,
-			MaxCost:            spec.MaxCost,
-			ThinkingRequested:  thinking,
-			PolicyViolations:   append(nonEmpty(policyViolation), grant.Reports...),
-			Prompt:             spec.Prompt,
-			Source:             spec.Source,
-			Title:              title,
-			CWD:                cwd,
-			Yolo:               spec.Yolo,
-			MaxTime:            maxTime,
-			LogPath:            logPath,
-			Status:             "running",
-			Steerable:          spec.Steerable,
-			StartTime:          time.Now(),
-			cmd:                cmd,
-			cancelFn:           cancelFn,
-			monitorDone:        make(chan struct{}),
-		}
+		job = newJob()
+		job.cmd, job.cancelFn, job.monitorDone = cmd, cancelFn, make(chan struct{})
 		if spec.Steerable {
 			job.captureDone = make(chan struct{})
+		}
+		if spec.Sync != nil {
+			job.Sync = spec.Sync.prior.next()
+			job.Sync.Phase = syncWorking
 		}
 	}
 
@@ -1778,7 +1813,7 @@ func startJob(spec jobSpec) (*Job, error) {
 		cancelFn()
 		return nil, fmt.Errorf("failed to start omp: %w", err)
 	}
-	if spec.resume == nil {
+	if spec.attach == nil {
 		job.PID = cmd.Process.Pid
 	}
 	if remote != nil {
@@ -1793,8 +1828,8 @@ func startJob(spec jobSpec) (*Job, error) {
 	}
 
 	var child *rpcChild
-	if spec.resume != nil {
-		if child, err = store.attachQuotaResume(spec, grant.ModelRules, cmd, cancelFn, stdin, stdout, logFile, stderrFile); err != nil {
+	if spec.attach != nil {
+		if child, err = store.attachWorker(spec, grant.ModelRules, cmd, cancelFn, stdin, stdout, logFile, stderrFile); err != nil {
 			return nil, err
 		}
 	} else {
@@ -1807,12 +1842,13 @@ func startJob(spec jobSpec) (*Job, error) {
 		job.mu.Unlock()
 		if spec.Steerable {
 			job.mu.Lock()
-			child = startRPCChild(store, job, stdin, stdout, logFile, spec.Prompt)
+			child = startRPCChild(store, job, stdin, stdout, logFile, spec.childPrompt())
 			job.rpc = child
 			job.mu.Unlock()
 		}
 	}
 
+	synced := spec.Sync != nil
 	exited := make(chan struct{})
 	if child != nil {
 		go reapAfterStdinEOF(job.ID, cmd.Process.Pid, child.done, exited, rpcExitGrace())
@@ -1825,6 +1861,11 @@ func startJob(spec jobSpec) (*Job, error) {
 		if child != nil {
 
 			defer func() {
+				if synced {
+					job.mu.RLock()
+					paused = paused || job.Status == "running"
+					job.mu.RUnlock()
+				}
 				if !paused {
 					compressCaptureLogged(store, job)
 				}
@@ -1859,12 +1900,31 @@ func startJob(spec jobSpec) (*Job, error) {
 		if child != nil && err != nil && !child.sawPromptResult() {
 			startupFailure = startupFailureReport(err, logPath+".stderr")
 		}
+		// A finished turn the child's own finisher had not judged yet is judged the same way here.
+		if synced && err == nil && child.sawTerminal() {
+			job.mu.RLock()
+			captured := job.CaptureError == ""
+			job.mu.RUnlock()
+			if captured {
+				child.forceFinish()
+			}
+		}
 
 		job.mu.Lock()
 		if job.quotaPausedLocked() {
 
 			paused = true
 			store.releasePausedWorkerLocked(job)
+			job.mu.Unlock()
+			store.save(job)
+			return
+		}
+		if synced {
+			store.syncExitedLocked(job, err, startupFailure)
+			// The process is reaped: a later restart must not signal whatever reuses its id.
+			job.PID = 0
+			job.rpc = nil
+			job.finishCaptureLocked()
 			job.mu.Unlock()
 			store.save(job)
 			return
@@ -1961,6 +2021,10 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 	if sessionID == "" {
 		sessionID = getStringArg(args, "resume", "")
 	}
+	syncOptions, err := syncArg(args)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 
 	secondary, err := linkedParentsArg(args, "secondary_parents")
 	if err != nil {
@@ -2015,6 +2079,7 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		MaxCost:            maxCost,
 		Caller:             callerFrom(ctx),
 		CallerModels:       callerModels,
+		Sync:               syncOptions,
 	}
 	if idempotencyKey != "" {
 		if globalIdempotency == nil {
@@ -2216,6 +2281,9 @@ func handleResult(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 func (j *Job) addExecutionMetadataLocked(out map[string]any) {
 	out["machine"] = j.Machine
 	out["session_id"] = j.SessionID
+	if view := j.syncViewLocked(); view != nil {
+		out["sync"] = view
+	}
 	if j.ContinuedFromJobID != "" {
 		out["continued_from_job_id"] = j.ContinuedFromJobID
 	}
@@ -2382,6 +2450,9 @@ func handleCancel(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
+		return jsonToolResult(resp)
+	}
+	if resp, synced := globalStore.cancelSyncJob(job); synced {
 		return jsonToolResult(resp)
 	}
 
@@ -2554,6 +2625,7 @@ func main() {
 	startCompletionOutbox()
 
 	globalStore.resumeQuotaWaits()
+	globalStore.resumeSyncJobs()
 	if globalAgents.auth.disabled {
 		log.Printf("Agent registry: registration DISABLED (SUPERVISOR_REGISTRY_DISABLED)")
 	} else if globalAgents.auth.tokenPath != "" {

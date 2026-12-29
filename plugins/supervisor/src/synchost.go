@@ -1,0 +1,395 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	hostProtocol = 2
+
+	hostReplyLimit   = 1 << 20
+	hostMessageLimit = 2000
+	// hostExitGrace bounds how long ssh may linger once its answer has been read.
+	hostExitGrace    = 5 * time.Second
+	hostHelloTimeout = 30 * time.Second
+)
+
+type hostError struct{ Op, Code, Message string }
+
+func (e *hostError) Error() string {
+	message := e.Message
+	if message == "" {
+		message = e.Code
+	}
+	return fmt.Sprintf("the host refused %s: %s", e.Op, message)
+}
+
+type hostUnreachable struct {
+	Op  string
+	Err error
+}
+
+func (e *hostUnreachable) Error() string {
+	return fmt.Sprintf("no answer from the host to %s: %v", e.Op, e.Err)
+}
+
+func (e *hostUnreachable) Unwrap() error { return e.Err }
+
+type hostHello struct {
+	Protocol int      `json:"protocol"`
+	Features []string `json:"features"`
+	Platform string   `json:"platform"`
+	Arch     string   `json:"arch"`
+	Home     string   `json:"home"`
+	Omp      string   `json:"omp"`
+	Git      string   `json:"git"`
+	Node     string   `json:"node"`
+}
+
+type syncReceive struct {
+	RepoKey string `json:"repo_key"`
+	JobID   string `json:"job_id"`
+	HubID   string `json:"hub_id"`
+	Base    string `json:"base"`
+	Branch  string `json:"branch"`
+	Subdir  string `json:"subdir"`
+}
+
+type hostCheckout struct {
+	Checkout string   `json:"checkout"`
+	CWD      string   `json:"cwd"`
+	Kind     string   `json:"kind"`
+	Warnings []string `json:"warnings"`
+}
+
+type hostCollected struct {
+	Commit             string   `json:"commit"`
+	CommittedLeftovers bool     `json:"committed_leftovers"`
+	Changed            bool     `json:"changed"`
+	Bytes              int64    `json:"bytes"`
+	Warnings           []string `json:"warnings"`
+}
+
+// hostInput tells a failed write to the host apart from a failure to produce what is written.
+type hostInput struct {
+	w      io.Writer
+	failed bool
+}
+
+func (in *hostInput) Write(p []byte) (int, error) {
+	n, err := in.w.Write(p)
+	if err != nil {
+		in.failed = true
+	}
+	return n, err
+}
+
+// exactReader reads the announced number of bytes and reports a stream that ends early.
+type exactReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (e *exactReader) Read(p []byte) (int, error) {
+	if e.left <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > e.left {
+		p = p[:e.left]
+	}
+	n, err := e.r.Read(p)
+	e.left -= int64(n)
+	if err == io.EOF && e.left > 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func readHostLine(r *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		if len(line)+len(part) > hostReplyLimit {
+			return nil, errors.New("the reply is longer than 1 MiB")
+		}
+		line = append(line, part...)
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return line, err
+		}
+	}
+}
+
+func hostText(s string) string {
+	s, _ = headCut(sanitizeSecretString(strings.TrimSpace(s)), hostMessageLimit)
+	return s
+}
+
+// hostCall runs one op in its own ssh process. answer gets the reply line of a call the host did not
+// refuse, and the bytes that follow it.
+func hostCall(ctx context.Context, target *remoteMachine, op string, request any, bundle func(io.Writer) error, answer func(line []byte, rest io.Reader) error) error {
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	callCtx, kill := context.WithCancel(ctx)
+	defer kill()
+	cmd, err := remoteCommand(callCtx, target)
+	if err != nil {
+		return err
+	}
+	configureChildProcess(cmd)
+	cmd.Cancel = func() error {
+		killProcessGroup(cmd.Process.Pid)
+		return cmd.Process.Kill()
+	}
+	cmd.WaitDelay = hostExitGrace
+	stderr := &tailBuffer{max: 4 * hostMessageLimit}
+	cmd.Stderr = stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		stdin.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return &hostUnreachable{Op: op, Err: err}
+	}
+	// A process that left the group can keep the pipes open past the kill.
+	defer context.AfterFunc(callCtx, func() {
+		stdin.Close()
+		stdout.Close()
+	})()
+
+	sent := make(chan error, 1)
+	go func() {
+		in := &hostInput{w: stdin}
+		_, err := in.Write(append(payload, '\n'))
+		if err == nil && bundle != nil {
+			err = bundle(in)
+		}
+		stdin.Close()
+		if in.failed {
+			err = nil
+		}
+		sent <- err
+	}()
+
+	out := bufio.NewReader(stdout)
+	line, readErr := readHostLine(out)
+	var reply struct {
+		Type    string `json:"type"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if readErr == nil && (!bytes.HasPrefix(line, []byte("{")) || json.Unmarshal(line, &reply) != nil) {
+		readErr = errors.New("the host sent something that is not a reply")
+	}
+	refused := readErr == nil && reply.Type == "error"
+	var answerErr error
+	switch {
+	case refused:
+		// The host may never read the rest of the bundle.
+		kill()
+	case readErr == nil:
+		answerErr = answer(line, out)
+	case !errors.Is(readErr, io.EOF):
+		kill()
+	}
+	grace := time.AfterFunc(hostExitGrace, kill)
+	defer grace.Stop()
+	local := <-sent
+	_, _ = io.Copy(io.Discard, out)
+	waitErr := cmd.Wait()
+
+	switch {
+	case refused && local == nil:
+		return &hostError{Op: op, Code: reply.Code, Message: hostText(reply.Message)}
+	case readErr != nil && ctx.Err() != nil:
+		return &hostUnreachable{Op: op, Err: ctx.Err()}
+	case local != nil:
+		if ctx.Err() != nil {
+			return &hostUnreachable{Op: op, Err: ctx.Err()}
+		}
+		return fmt.Errorf("prepare the data for %s: %w", op, local)
+	case readErr == nil:
+		return answerErr
+	}
+	said, _ := tailCut(sanitizeSecretString(strings.TrimSpace(stderr.String())), hostMessageLimit)
+	if errors.Is(readErr, io.EOF) {
+		readErr = errors.New("the connection closed without a reply")
+		if waitErr != nil {
+			readErr = waitErr
+		}
+	}
+	if said != "" {
+		readErr = fmt.Errorf("%w: %s", readErr, said)
+	}
+	return &hostUnreachable{Op: op, Err: readErr}
+}
+
+func hostReply(op string, line []byte, into any, complete func() bool) error {
+	if err := json.Unmarshal(line, into); err != nil {
+		return &hostUnreachable{Op: op, Err: fmt.Errorf("unreadable reply: %w", err)}
+	}
+	if !complete() {
+		return &hostUnreachable{Op: op, Err: errors.New("the reply lacks what this call returns")}
+	}
+	return nil
+}
+
+// targetAddCommand is the command that installs the current launcher over this alias: target add
+// rebuilds the entry from its arguments and keeps only the description and the default mark.
+func targetAddCommand(alias string, target *remoteMachine) string {
+	words := []string{"/supervisor target add", alias, target.SSHHost}
+	if _, rest, ok := strings.Cut(target.Command, target.Home+"/"); ok {
+		if dir, _, ok := strings.Cut(rest, "/omp-rpc-host.mjs"); ok && dir != ".omp/agent" {
+			words = append(words, "--dir", dir)
+		}
+	}
+	if target.FactoryComputer != "" {
+		words = append(words, "--factory-computer", target.FactoryComputer)
+	}
+	for _, option := range target.SSHOptions {
+		words = append(words, "--ssh-option", option)
+	}
+	if target.ProxyCommand != "" {
+		words = append(words, "--proxy-command", target.ProxyCommand)
+	}
+	return strings.Join(words, " ")
+}
+
+func oldLauncher(alias string, target *remoteMachine) error {
+	message := fmt.Sprintf("the launcher on %q is too old for sync. Update it on the hub host with `%s`, then launch again", alias, targetAddCommand(alias, target))
+	if target.Policy != nil {
+		message += `. That rewrites the entry without its "policy": copy it from machines.json first and put it back`
+	}
+	return &hostError{Op: "hello", Code: "old_launcher", Message: message}
+}
+
+func probeHost(ctx context.Context, alias string, target *remoteMachine) (*hostHello, error) {
+	connect := 10 * time.Second
+	if target.ProxyCommand != "" || target.FactoryComputer != "" {
+		connect = 90 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, connect+hostHelloTimeout)
+	defer cancel()
+	// A launcher without protocol 2 takes this for a launch and refuses its cwd instead of starting omp.
+	request := map[string]string{"op": "hello", "cwd": "\x00"}
+	var hello hostHello
+	err := hostCall(ctx, target, "hello", request, nil, func(line []byte, _ io.Reader) error {
+		return hostReply("hello", line, &hello, func() bool { return true })
+	})
+	if err != nil {
+		var unreachable *hostUnreachable
+		var refused *hostError
+		if errors.As(err, &unreachable) && strings.Contains(unreachable.Err.Error(), "Invalid cwd") ||
+			errors.As(err, &refused) && strings.Contains(refused.Message, "Invalid cwd") {
+			return nil, oldLauncher(alias, target)
+		}
+		return nil, err
+	}
+	if hello.Protocol < hostProtocol || !slices.Contains(hello.Features, "sync") {
+		return nil, oldLauncher(alias, target)
+	}
+	return &hello, nil
+}
+
+func hostSyncHave(ctx context.Context, target *remoteMachine, repoKey string) ([]string, error) {
+	const op = "sync_have"
+	request := struct {
+		Op      string `json:"op"`
+		RepoKey string `json:"repo_key"`
+	}{op, repoKey}
+	var reply struct {
+		Commits []string `json:"commits"`
+	}
+	err := hostCall(ctx, target, op, request, nil, func(line []byte, _ io.Reader) error {
+		return hostReply(op, line, &reply, func() bool { return reply.Commits != nil })
+	})
+	if err != nil {
+		return nil, err
+	}
+	return reply.Commits, nil
+}
+
+func hostSyncReceive(ctx context.Context, target *remoteMachine, req syncReceive, bundle func(io.Writer) error) (*hostCheckout, error) {
+	const op = "sync_receive"
+	request := struct {
+		Op string `json:"op"`
+		syncReceive
+	}{op, req}
+	var checkout hostCheckout
+	err := hostCall(ctx, target, op, request, bundle, func(line []byte, _ io.Reader) error {
+		return hostReply(op, line, &checkout, func() bool { return checkout.Checkout != "" && checkout.CWD != "" })
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &checkout, nil
+}
+
+func hostSyncCollect(ctx context.Context, target *remoteMachine, repoKey, jobID, base string, consume func(hostCollected, io.Reader) error) (hostCollected, error) {
+	const op = "sync_collect"
+	request := struct {
+		Op      string `json:"op"`
+		RepoKey string `json:"repo_key"`
+		JobID   string `json:"job_id"`
+		Base    string `json:"base"`
+	}{op, repoKey, jobID, base}
+	var collected hostCollected
+	err := hostCall(ctx, target, op, request, nil, func(line []byte, rest io.Reader) error {
+		if err := hostReply(op, line, &collected, func() bool { return collected.Commit != "" && collected.Bytes >= 0 }); err != nil {
+			return err
+		}
+		if collected.Bytes == 0 {
+			return nil
+		}
+		body := &exactReader{r: rest, left: collected.Bytes}
+		consumeErr := consume(collected, body)
+		_, _ = io.Copy(io.Discard, body)
+		if body.left == 0 {
+			return consumeErr
+		}
+		cause := ctx.Err()
+		if cause == nil {
+			cause = fmt.Errorf("the host sent %d of %d bytes: %w", collected.Bytes-body.left, collected.Bytes, io.ErrUnexpectedEOF)
+		}
+		return &hostUnreachable{Op: op, Err: cause}
+	})
+	var unreachable *hostUnreachable
+	if errors.As(err, &unreachable) {
+		return hostCollected{}, err
+	}
+	return collected, err
+}
+
+func hostSyncRemove(ctx context.Context, target *remoteMachine, jobID string) error {
+	const op = "sync_remove"
+	hub, err := hubID()
+	if err != nil {
+		return err
+	}
+	request := struct {
+		Op    string `json:"op"`
+		JobID string `json:"job_id"`
+		HubID string `json:"hub_id"`
+	}{op, jobID, hub}
+	var reply struct {
+		Removed json.RawMessage `json:"removed"`
+	}
+	return hostCall(ctx, target, op, request, nil, func(line []byte, _ io.Reader) error {
+		return hostReply(op, line, &reply, func() bool { return reply.Removed != nil })
+	})
+}

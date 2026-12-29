@@ -47,6 +47,24 @@ type rpcChild struct {
 	quotaResetAt  time.Time
 	providerError bool
 	policyRefusal bool
+	// terminalSeen is true from a finished turn until the next one starts.
+	terminalSeen bool
+}
+
+func (c *rpcChild) signalTerminal() {
+	c.mu.Lock()
+	c.terminalSeen = true
+	c.mu.Unlock()
+	select {
+	case c.terminal <- struct{}{}:
+	default:
+	}
+}
+
+func (c *rpcChild) sawTerminal() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.terminalSeen
 }
 
 type rpcContent struct {
@@ -619,10 +637,7 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 		}
 		c.mu.Unlock()
 		if initialFailure {
-			select {
-			case c.terminal <- struct{}{}:
-			default:
-			}
+			c.signalTerminal()
 		}
 	}
 	if frame.Type == "prompt_result" {
@@ -643,10 +658,7 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 		}
 		c.mu.Unlock()
 		if initialFailure {
-			select {
-			case c.terminal <- struct{}{}:
-			default:
-			}
+			c.signalTerminal()
 		}
 	}
 
@@ -759,6 +771,7 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 	case "agent_start":
 		c.mu.Lock()
 		c.quotaResetAt = time.Time{}
+		c.terminalSeen = false
 		c.mu.Unlock()
 		c.noteTurn(true)
 	case "agent_end":
@@ -776,10 +789,7 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 		}
 		if frame.IsTerminal == nil || *frame.IsTerminal {
 			c.noteTurn(false)
-			select {
-			case c.terminal <- struct{}{}:
-			default:
-			}
+			c.signalTerminal()
 		}
 	}
 }
@@ -1022,25 +1032,29 @@ func (c *rpcChild) forceFinish() {
 	c.mu.Unlock()
 	paused := false
 	c.job.mu.Lock()
-	if c.job.Status == "running" {
+	if c.job.Status == "running" && !c.job.endingLocked() {
 
 		paused = c.job.pauseForQuotaLocked(quotaReset, terminalError, time.Now())
 		if !paused {
-			c.job.Status = "done"
-			c.job.ExitCode = 0
+			end := syncEnd{Status: "done"}
 			if policy {
-				c.job.Status = "error"
-				c.job.ExitCode = 1
-				c.job.TerminationReason = providerPolicyReason
+				end = syncEnd{Status: "error", ExitCode: 1, TerminationReason: providerPolicyReason}
 				c.job.Report, c.job.reportPinned = providerPolicyReport(terminalError), true
 				c.job.Retry = nil
 			} else if terminalError != "" {
-				c.job.Status = "error"
-				c.job.ExitCode = 1
+				end = syncEnd{Status: "error", ExitCode: 1}
 				c.job.Report = terminalError
 			}
-			if c.job.EndTime.IsZero() {
-				c.job.EndTime = time.Now()
+			if c.job.Sync != nil {
+				c.store.endSyncLocked(c.job, end)
+			} else {
+				c.job.Status, c.job.ExitCode = end.Status, end.ExitCode
+				if end.TerminationReason != "" {
+					c.job.TerminationReason = end.TerminationReason
+				}
+				if c.job.EndTime.IsZero() {
+					c.job.EndTime = time.Now()
+				}
 			}
 		}
 	}
@@ -1430,6 +1444,7 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 	}
 	sessionID := job.SessionID
 	child := job.rpc
+	phase := job.phaseLocked()
 	job.mu.RUnlock()
 
 	if status == "running" && !alive {
@@ -1442,6 +1457,12 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 	if paused {
 
 		return nil, fmt.Errorf("job %s is paused until %s waiting for its provider quota to reset and continues automatically then; cancel it first to send this message to a fresh continuation instead", jobID, resumeAt.UTC().Format(time.RFC3339))
+	}
+	switch phase {
+	case syncPreparing:
+		return nil, fmt.Errorf("job %s is still preparing its checkout on the host; send the message again once status shows sync.phase working", jobID)
+	case syncCollecting:
+		return nil, fmt.Errorf("job %s's agent has finished and its work is being collected; send the message again once the job is final, which continues it in the same checkout", jobID)
 	}
 	if child == nil || child.isClosed() {
 		if !steerable {
@@ -1482,6 +1503,9 @@ func handleSteer(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	source, err := promptSourceArg(args)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if args["sync"] != nil {
+		return mcp.NewToolResultError("steer takes no sync: a message to a synced job stays in its checkout. Drop sync"), nil
 	}
 	text := firstNonEmptyArg(args, "text", "message", "prompt")
 	if text == "" {

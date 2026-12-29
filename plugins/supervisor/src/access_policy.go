@@ -988,8 +988,31 @@ func preflightLaunch(spec jobSpec) error {
 	if check.Policy, err = machinePolicyFor(check.Machine); err != nil {
 		return err
 	}
-	_, err = authorizeLaunch(check)
-	return err
+	if _, err = authorizeLaunch(check); err != nil {
+		return err
+	}
+	if spec.Sync != nil {
+		return checkSyncAccess(spec.Caller)
+	}
+	return nil
+}
+
+// checkSyncAccess requires the Supervisor host itself to be open to the caller: a snapshot reads
+// its files and a result writes to its repository.
+func checkSyncAccess(caller callerIdentity) error {
+	policy, err := loadAccessPolicy()
+	if err != nil {
+		return err
+	}
+	local := localMachineName()
+	mpol, err := machinePolicyFor(local)
+	if err != nil {
+		return err
+	}
+	if err := machineAccessError(policy, policy.resolve(caller), local, mpol); err != nil {
+		return fmt.Errorf("sync reads and writes a repository on the Supervisor host: %w", err)
+	}
+	return nil
 }
 
 func checkOptionKeys(caller callerIdentity, machine string, mpol *machinePolicy, rule *callerRule, keys []string) error {

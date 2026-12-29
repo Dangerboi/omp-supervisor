@@ -646,7 +646,7 @@ function createJobFeed(jobId) {
     const feed = {
         jobId, cursor: 0, display: [], liveText: "",
         status: "running", streamClosed: false, hasMore: false, captureError: "", missing: "", noLog: false,
-        model: "", thinking: "", activity: "running", progress: "", messages: [],
+        model: "", thinking: "", activity: "running", progress: "", messages: [], sync: undefined,
     };
     const show = lines => {
         feed.display.push(...lines);
@@ -727,6 +727,7 @@ function createJobFeed(jobId) {
             for (const row of page.events) if (isRecord(row) && isRecord(row.event)) project(row.event);
             feed.cursor = page.next_cursor;
             if (typeof page.status === "string") feed.status = page.status;
+            feed.sync = page.sync;
             feed.retry = page.retry_state;
             feed.quotaRecoveries = page.quota_recoveries;
             feed.deadline = page.deadline;
@@ -750,6 +751,15 @@ function createJobFeed(jobId) {
 const MECHANISMS = { agent: "extension agent", hook: "async job hook", job: "extension job", fallback: "fallback poller" };
 
 const completionStatus = status => (status === "done" ? "done" : /^cancel/.test(String(status)) ? "cancelled" : "failed");
+
+const phaseName = sync => (sync?.phase && sync.phase !== "working" ? sync.phase : "");
+
+function syncLine(sync) {
+    if (!isRecord(sync)) return "";
+    if (sync.error) return `Its work could not be fetched. ${oneLine(sync.error, 1500)}`;
+    if (!sync.branch) return "Nothing changed, so there is no branch.";
+    return `Its work is on branch ${sync.branch}${sync.base ? `; see it with \`git diff ${sync.base}...${sync.branch}\`` : ""}.`;
+}
 
 function createJobTracker(pi) {
     let ctx;
@@ -784,7 +794,7 @@ function createJobTracker(pi) {
 
     const progressLine = job => {
         const feed = feeds.get(job.jobId);
-        const state = feed?.activity === "idle" ? "idle" : feed?.status || "running";
+        const state = phaseName(feed?.sync) || (feed?.activity === "idle" ? "idle" : feed?.status || "running");
         const model = feed?.model || job.model;
         const thinking = feed?.thinking || job.thinking;
         return `${state}, ${elapsedLabel(Date.now() - job.startedAt)}${model ? `, ${model}${thinking ? `:${thinking}` : ""}` : ""}${feed?.progress ? `: ${feed.progress}` : ""}`;
@@ -866,16 +876,17 @@ function createJobTracker(pi) {
         sendResults(items);
     };
 
-    const finalReport = async (job, status, signal) => {
+    const finalReport = async (job, status, signal, note = "") => {
         const res = await callSupervisorTool(resolveEndpoint(), "result", { job_id: job.jobId, max_chars: RESULT_MAX_CHARS }, { signal, timeoutMs: 30000 });
         const payload = res.ok ? parseRecord(res.text) : undefined;
         const finalStatus = payload?.status || status;
         const machine = payload?.machine || job.machine;
         const model = payload?.model_resolved || payload?.model;
         const head = `Remote job ${jobLabel(job)} ended: ${finalStatus}${machine ? ` on ${machine}` : ""}${model ? `, model ${model}` : ""}.`;
-        if (!res.ok) return { status: finalStatus, text: `${head}\nThe result could not be read (${res.error}); use remote op result with to ${job.jobId}.` };
+        if (!res.ok) return { status: finalStatus, text: `${head}\nThe result could not be read (${res.error}); use remote op result with to ${job.jobId}.${note}` };
+        const work = syncLine(payload?.sync);
         const report = typeof payload?.report === "string" && payload.report.trim() ? payload.report.trim() : res.text.trim() || "(no report)";
-        return { status: finalStatus, text: `${head}\n\n${report}${payload?.truncated ? `\n\n(report truncated; remote op result with to ${job.jobId} reads it again)` : ""}` };
+        return { status: finalStatus, text: `${head}\n\n${report}${payload?.truncated ? `\n\n(report truncated; remote op result with to ${job.jobId} reads it again)` : ""}${note}${work ? `\n\n${work}` : ""}` };
     };
 
     const readStatus = async (job, signal) => {
@@ -924,9 +935,10 @@ function createJobTracker(pi) {
             return undefined;
         }
         if (feed.missing) return { status: "lost", text: `Remote job ${jobLabel(job)} is no longer known to the Supervisor: ${feed.missing}` };
-        if (feed.captureError) {
-            const outcome = await finalReport(job, "error", signal);
-            return { status: "error", failed: true, text: `${outcome.text}\n\nThe Supervisor lost the job's event stream: ${feed.captureError}` };
+        // A synced job keeps running without a process until its work is back.
+        if (feed.captureError && !(feed.sync?.phase && !isTerminalStatus(feed.status))) {
+            const outcome = await finalReport(job, "error", signal, `\n\nThe Supervisor lost the job's event stream: ${feed.captureError}`);
+            return { status: "error", failed: true, text: outcome.text };
         }
         if (feed.noLog) {
             const state = await readStatus(job, signal);
@@ -936,6 +948,7 @@ function createJobTracker(pi) {
                 feed.retry = state.payload.retry_state;
                 feed.quotaRecoveries = state.payload.quota_recoveries;
                 feed.deadline = state.payload.deadline;
+                feed.sync = state.payload.sync;
                 reportWait(job, feed);
                 if (typeof state.payload.last_tool === "string" && state.payload.last_tool) feed.progress = `tool ${state.payload.last_tool}`;
                 if (isTerminalStatus(state.payload.status)) return finalReport(job, state.payload.status, signal);
@@ -956,9 +969,10 @@ function createJobTracker(pi) {
 
     const abandon = async (job, isShutdown) => {
         if (isShutdown?.()) return `Remote job ${jobLabel(job)} keeps running; this session ended.`;
-        await callSupervisorTool(resolveEndpoint(), "cancel", { job_id: job.jobId }, { timeoutMs: 15000 });
+        const res = await callSupervisorTool(resolveEndpoint(), "cancel", { job_id: job.jobId }, { timeoutMs: 15000 });
         if (settle(job, "canceled")) hand(job, undefined);
-        return `Remote job ${jobLabel(job)} canceled.`;
+        const collecting = res.ok && parseRecord(res.text)?.phase === "collecting";
+        return `Remote job ${jobLabel(job)} canceled.${collecting ? ` Its work is still being collected; remote op result with to ${job.jobId} says where it arrived.` : ""}`;
     };
 
     const runHookJob = job => async ({ signal, isShutdown, reportProgress }) => {
@@ -998,7 +1012,7 @@ function createJobTracker(pi) {
                 if (outcome.failed || completionStatus(outcome.status) !== "done") throw new Error(outcome.text);
                 return outcome.text;
             }
-            const line = feed.progress || feed.activity;
+            const line = phaseName(feed.sync) || feed.progress || feed.activity;
             if (line !== activity) {
                 activity = line;
                 try {
@@ -1094,6 +1108,7 @@ function createJobTracker(pi) {
         if (!ctx || settled.has(job.jobId) || jobs.has(job.jobId)) return;
         known.set(job.jobId, job);
         jobs.set(job.jobId, job);
+        if (job.phase) feedFor(job.jobId).sync = { phase: job.phase };
         const how = mode();
         if (how === "agent") {
             job.tracking = "agent";
@@ -1160,7 +1175,7 @@ function createJobTracker(pi) {
                 }
             }
             for (const data of pending.values()) {
-                follow({ jobId: data.jobId, name: data.name, machine: data.machine, startedAt: Number(data.startedAt) || Date.now(), ...(typeof data.wave === "string" && data.wave ? { wave: data.wave } : {}) });
+                follow({ jobId: data.jobId, name: data.name, machine: data.machine, startedAt: Number(data.startedAt) || Date.now(), ...(typeof data.wave === "string" && data.wave ? { wave: data.wave } : {}), });
             }
         },
         stop() {
@@ -1208,7 +1223,7 @@ async function transcriptCommand(tracker, ref, ctx) {
     }
     if (feed.missing) return `The Supervisor no longer knows ${jobLabel(job)}: ${feed.missing}`;
     if (feed.noLog) return `${jobLabel(job)} has no RPC event log, so there is no transcript to show.`;
-    const header = () => `${jobLabel(job)}${job.machine ? ` on ${job.machine}` : ""}: ${feed.drained() ? feed.status : feed.activity === "idle" ? "idle" : "running"}${feed.model ? `, ${feed.model}${feed.thinking ? `:${feed.thinking}` : ""}` : ""}`;
+    const header = () => `${jobLabel(job)}${job.machine ? ` on ${job.machine}` : ""}: ${feed.drained() ? feed.status : phaseName(feed.sync) || (feed.activity === "idle" ? "idle" : "running")}${feed.model ? `, ${feed.model}${feed.thinking ? `:${feed.thinking}` : ""}` : ""}`;
     if (!ctx.hasUI || typeof ctx.ui?.custom !== "function") return [`Transcript of ${header()}`, "", ...feed.view().slice(-TRANSCRIPT_TEXT_LINES)].join("\n");
     await ctx.ui.custom((ui, _theme, _keybindings, done) => {
         let offset = 0;
@@ -1269,7 +1284,7 @@ const REMOTE_DESCRIPTION = [
     "",
     "Ops:",
     "- `machines`: configured launch targets; each row's `id` is the exact `spawn.machine` selector. `models`: optional `machine`, `query`, `limit`: that host's roles, fallback chains and model ids.",
-    "- `spawn`: `message` is the task. Optional `name` (display only), `machine`, `cwd`, `model`, `thinking`, `fallback`, `maxTime` (default 6h), `sessionId` to resume. Returns the `sub_` job id. A concrete `model` runs only that model unless `fallback` says otherwise (`chain` = destination chains, or a comma-separated selector list); a job that switches to any other model is stopped with termination_reason model_guard.",
+    "- `spawn`: `message` is the task. Optional `name` (display only), `machine`, `cwd`, `model`, `thinking`, `fallback`, `maxTime` (default 6h), `sessionId` to resume, `sync` (run on a snapshot of your repo). Returns the `sub_` job id. A concrete `model` runs only that model unless `fallback` says otherwise (`chain` = destination chains, or a comma-separated selector list); a job that switches to any other model is stopped with termination_reason model_guard.",
     "- Spawn a wave's jobs back to back with the same `wave` name; their results then arrive as one follow-up.",
     "- `status` / `result` / `events`: `to` is the exact `sub_` id; `events` takes `after` and `limit`. `cancel`: `to` kills a running job; `scheduleId` instead drops a queued follow-up.",
     "- `subagents`: the subagents a job started itself, nested ones included. `to` + `action` list (default; still works after the job ended) | read (`subagentId`; pass `next` back as `after` for the next page) | steer (`subagentId` + `message`) | cancel (`subagentId`; stops that subagent, the job goes on). Look only when you need to.",
@@ -1289,6 +1304,11 @@ const REMOTE_DESCRIPTION = [
 
 const TRACKED_REPLY_WAIT_SECONDS = 120;
 const TRACKED_REPLY_MAX_WAIT_SECONDS = 300;
+
+function onHubMachine(endpoint) {
+    if (endpoint.mode !== "hub-local") return false;
+    return sameOrigin(endpoint.mcpUrl, endpoint.url) || (URL.canParse(endpoint.mcpUrl) && isLoopbackHost(new URL(endpoint.mcpUrl).hostname));
+}
 
 function createRemoteTool(pi, tracker, identity) {
     const { Type } = pi.typebox;
@@ -1318,7 +1338,8 @@ function createRemoteTool(pi, tracker, identity) {
         limit: num("events/jobs/list/models/sessions: max rows; session: max messages"),
         query: str("models: substring of provider, id or selector; list/sessions: substring match"),
         machine: str("spawn/models/session/machines: exact id from machines; omitted means the default launch target"),
-        cwd: str("spawn/schedule: working directory on the destination; sessions: working-directory substring"),
+        cwd: str("spawn/schedule: working directory on the destination (spawn with sync: a directory of your repo on the hub's machine, default this session's); sessions: working-directory substring"),
+        sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])) })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>, and your branch, index and files are not changed." })),
         model: str("spawn/schedule: model override, interpreted on the destination"),
         thinking: str("spawn/schedule: reasoning effort"),
         fallback: str("spawn/schedule: none (only the requested model; default for a concrete model), chain (destination fallback chains; default for roles), or comma-separated provider/model selectors allowed after the requested model"),
@@ -1346,10 +1367,13 @@ function createRemoteTool(pi, tracker, identity) {
         const target = typeof params.parentAgentId === "string" ? params.parentAgentId.trim() : "";
         if (notify && !target) return { error: "notifyOnCompletion requires parentAgentId: a configured webhook id or the exact id of a live registered agent." };
         if (!notify && target) return { error: "parentAgentId names a completion target; set notifyOnCompletion to request the callback." };
-        if (key === undefined && !notify) return { pairs: [] };
+        const sync = name === "run" && Boolean(params.sync);
+        if (key === undefined && !notify && !sync) return { pairs: [] };
         const probe = await callSupervisorTool(resolveEndpoint(), "capabilities", {}, { signal, timeoutMs: 5000 });
         const info = probe.ok ? parseRecord(probe.text) : undefined;
         const operation = info?.operations?.[name];
+        if (sync && operation?.sync !== true)
+            return { error: `Launch withheld: sync needs a Supervisor hub newer than 0.13.0, and this one did not confirm it${probe.ok ? "" : ` (capabilities: ${probe.error})`}. Update the hub, or spawn without sync. Nothing was sent.` };
         if (info?.protocolVersion !== 1 || operation?.allowed !== true || operation.ready !== true)
             return { error: `Launch withheld: this Supervisor did not confirm that ${name} is available to this caller.` };
         if (key !== undefined && operation.idempotency_key !== true)
@@ -1373,7 +1397,8 @@ function createRemoteTool(pi, tracker, identity) {
         if (jobId && payload) tracker.markRead(jobId, payload.status);
         if (params.op === "result" && payload && typeof payload.report === "string") {
             const { report, ...rest } = payload;
-            return { content: [{ type: "text", text: `${JSON.stringify(rest)}\n\nreport:\n${report}` }], details: { ...details, status: payload.status, payload: rest } };
+            const work = isTerminalStatus(payload.status) ? syncLine(payload.sync) : "";
+            return { content: [{ type: "text", text: `${JSON.stringify(rest)}\n\nreport:\n${report}${work ? `\n\n${work}` : ""}` }], details: { ...details, status: payload.status, payload: rest } };
         }
         return { content: [{ type: "text", text: res.text }], details: { ...details, ...(payload ? { status: payload.status, payload } : {}) } };
     };
@@ -1398,6 +1423,11 @@ function createRemoteTool(pi, tracker, identity) {
                 for (const [key, value] of pairs) if (value !== undefined && value !== "") args[key] = value;
                 return args;
             };
+            const sync = params.sync === true ? {} : params.sync || undefined;
+            if (sync !== undefined) {
+                if (op !== "spawn") return fail(`sync only works with op spawn: the snapshot of your files is taken when a job starts, and ${op} starts none from them. Leave sync out. Nothing was sent.`, { op });
+                if (!isRecord(sync)) return fail("sync takes true or {from: \"working\" | \"commit\"}. Nothing was sent.", { op });
+            }
             if (op === "machines") return call("machines", pick([["machine", params.machine], ["inventory", params.inventory], ["query", params.query], ["limit", params.limit]]), params, signal);
             if (op === "models") return call("models", pick([["machine", params.machine], ["query", params.query], ["limit", params.limit]]), params, signal);
             if (op === "jobs") return call("jobs", pick([["limit", params.limit], ["offset", params.offset]]), params, signal);
@@ -1416,11 +1446,17 @@ function createRemoteTool(pi, tracker, identity) {
                     await ctx.sessionManager.ensureOnDisk?.();
                 } catch { }
                 const name = supervisorAgentName(params.name, task);
+                let cwd = params.cwd;
+                if (sync) {
+                    const endpoint = resolveEndpoint();
+                    if (!onHubMachine(endpoint)) return fail(`sync needs a session on the hub's own machine, because the hub reads your files. This session calls the hub at ${endpoint.mcpUrl} as a client. Start the job from a session on the hub machine that uses the local hub, or spawn without sync. Nothing was sent.`, { op });
+                    cwd = path.resolve(ctx.cwd || process.cwd(), (params.cwd || "").replace(/^~(?=$|[\\/])/, () => os.homedir()));
+                }
                 const durable = await durableLaunchArgs("run", params, signal);
                 if (durable.error) return fail(durable.error, { op });
                 const args = pick([
                     ["prompt", task], ["steerable", true], ["max_time", params.maxTime ?? REMOTE_JOB_DEFAULT_MAX_TIME], ["title", name],
-                    ["machine", params.machine], ["cwd", params.cwd], ["model", params.model], ["thinking", params.thinking], ["fallback", params.fallback], ["session_id", params.sessionId],
+                    ["machine", params.machine], ["cwd", cwd], ["sync", sync], ["model", params.model], ["thinking", params.thinking], ["fallback", params.fallback], ["session_id", params.sessionId],
                     ["parent_session_id", parentSessionId], ["root_session_id", parentSessionId], ["parent_agent_id", ctx.agent?.id || "Main"], ["parent_tool_call_id", toolCallId],
                     ["tools", params.tools], ["max_cost", params.maxCost], ["caller_model_policy", ompCallerModelPolicy(ctx)],
                     ["secondary_parents", params.parents ?? params.secondaryParents], ["options", params.options], ...durable.pairs,
@@ -1441,7 +1477,7 @@ function createRemoteTool(pi, tracker, identity) {
                     return { content: [{ type: "text", text: `Replayed ${jobId} without taking ownership. Read it with status or result.` }],
                         details: { op, jobId, status: receipt.status, idempotentReplay: true, payload: receipt } };
                 }
-                const job = followed ?? await tracker.adopt({ jobId, name, machine, model, thinking, startedAt: Date.now(), ...(wave ? { wave } : {}) }, ctx);
+                const job = followed ?? await tracker.adopt({ jobId, name, machine, model, thinking, startedAt: Date.now(), ...(wave ? { wave } : {}), ...(sync ? { phase: phaseName(receipt.sync) } : {}) }, ctx);
                 const next = followed && !tracker.owns(jobId)
                     ? "This session already received its result; read it with op result instead of waiting."
                     : job.tracking === "agent"
@@ -1450,8 +1486,10 @@ function createRemoteTool(pi, tracker, identity) {
                         ? (ctx.hasUI ? "Its result arrives as a message on its own: end your turn once nothing else is left." : "Its result arrives as a message; once nothing else is left, call `wait` instead of polling.")
                         : "Its result arrives as a follow-up message when the job ends: end your turn once nothing else is left; do not poll status/result.";
                 const verb = replay ? `Reused the earlier spawn for idempotency key ${params.idempotencyKey}:` : "Spawned";
-                const summary = `${verb} ${job.name || name} as ${jobId}${machine ? ` on ${machine}` : ""} (status ${receipt.status || "running"}${model ? `, model ${model}` : ""}).`;
-                return { content: [{ type: "text", text: `${summary}\n${next}` }], details: { op, jobId, name: job.name || name, machine, status: receipt.status, model, agentId: job.agentId, ...(replay ? { idempotentReplay: true } : {}), payload: receipt } };
+                const phase = phaseName(receipt.sync);
+                const summary = `${verb} ${job.name || name} as ${jobId}${machine ? ` on ${machine}` : ""} (status ${receipt.status || "running"}${phase ? `, ${phase}` : ""}${model ? `, model ${model}` : ""}).`;
+                const warnings = receipt.sync?.warnings?.length ? `\nWarnings: ${receipt.sync.warnings.join("; ")}` : "";
+                return { content: [{ type: "text", text: `${summary}${warnings}\n${next}` }], details: { op, jobId, name: job.name || name, machine, status: receipt.status, model, agentId: job.agentId, ...(replay ? { idempotentReplay: true } : {}), payload: receipt } };
             }
             if (op === "list") {
                 return call("agents", pick([["machine", params.machineFilter], ["limit", params.limit], ["query", params.query], ["include_grok", params.includeGrok === true ? true : undefined]]), params, signal);
@@ -1700,6 +1738,7 @@ function createCronTool(pi) {
         parameters,
         loadMode: "essential",
         async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+            if (params.sync) return { content: [{ type: "text", text: "cron does not take sync: a scheduled run has no caller whose files to snapshot. Use remote op spawn with sync. Nothing was sent." }], details: { action: params.action }, isError: true };
             let args;
             try {
                 args = cronArgs(params, ctx?.sessionManager?.getSessionId?.() || "", ctx);
@@ -1940,7 +1979,8 @@ async function nativeJobsList(sessionId) {
     return [head, ...rows.map(row => {
         const started = Date.parse(row.start_time || "");
         const age = Number.isFinite(started) ? `, started ${elapsedLabel(Date.now() - started)} ago` : "";
-        return `- ${row.job_id}${row.machine ? ` on ${row.machine}` : ""}: ${row.status || "unknown"}${row.model ? `, ${row.model}` : ""}${age}`;
+        const phase = phaseName(row.sync);
+        return `- ${row.job_id}${row.machine ? ` on ${row.machine}` : ""}: ${row.status || "unknown"}${phase ? `, ${phase}` : ""}${row.model ? `, ${row.model}` : ""}${age}`;
     }), "/supervisor transcript <sub_ job id> shows a job's transcript."].join("\n");
 }
 

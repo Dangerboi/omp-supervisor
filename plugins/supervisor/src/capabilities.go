@@ -21,11 +21,15 @@ func handleCapabilities(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallTo
 	}
 	operations := map[string]any{}
 	for _, op := range []string{"run", "schedule"} {
-		operations[op] = map[string]bool{
+		features := map[string]bool{
 			"allowed":         rule.allowsOp(op, nil),
 			"ready":           ready[op],
 			"idempotency_key": ready[op] && globalIdempotency != nil,
 		}
+		if op == "run" {
+			features["sync"] = ready[op]
+		}
+		operations[op] = features
 	}
 	callbacks, err := loadCallbackWebhookTargets()
 	return jsonToolResult(map[string]any{

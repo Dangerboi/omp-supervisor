@@ -98,8 +98,20 @@ func (j *Job) deadlineMessageLocked() string {
 
 func (s *JobStore) stopRunning(j *Job, exitCode int, message string, replaceReport bool, due func() bool) {
 	j.mu.Lock()
-	if j.Status != "running" || !due() {
+	// The deadline does not cut a synced job's collection short.
+	if j.Status != "running" || j.endingLocked() || !due() {
 		j.mu.Unlock()
+		return
+	}
+	if j.Steerable && (j.Report == "" || replaceReport) {
+		j.Report = message
+		j.reportPinned = replaceReport
+	}
+	j.deadlineMessage = message
+	if j.Sync != nil {
+		s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: exitCode})
+		j.mu.Unlock()
+		log.Printf("job %s: %s", j.ID, message)
 		return
 	}
 	j.Status = "error"
@@ -107,12 +119,6 @@ func (s *JobStore) stopRunning(j *Job, exitCode int, message string, replaceRepo
 	if j.EndTime.IsZero() {
 		j.EndTime = time.Now()
 	}
-
-	if j.Steerable && (j.Report == "" || replaceReport) {
-		j.Report = message
-		j.reportPinned = replaceReport
-	}
-	j.deadlineMessage = message
 
 	j.endQuotaWaitLocked()
 	pid, child, cancelFn, logPath, steerable := j.PID, j.rpc, j.cancelFn, j.LogPath, j.Steerable
@@ -191,6 +197,9 @@ func (s *JobStore) applyExtension(j *Job, maxTime, add string) error {
 	defer j.mu.Unlock()
 	if j.Status != "running" || !j.aliveLocked() {
 		return fmt.Errorf("extend only works while a job is running (job %s is %s)", j.ID, j.Status)
+	}
+	if j.endingLocked() {
+		return fmt.Errorf("job %s's agent has stopped and its work is being collected, so there is no time limit left to extend", j.ID)
 	}
 	var total time.Duration
 	if maxTime != "" {

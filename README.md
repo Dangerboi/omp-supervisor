@@ -187,6 +187,49 @@ The `events` tool reads a job's RPC stream with resumable byte cursors (`after`,
 - **Compression:** Once a job ends and its capture drains, `<job_id>.log` is replaced with an indexed multi-member gzip file `<job_id>.log.gz` (`SUPERVISOR_CAPTURE_COMPRESS=0` disables this). Byte cursors stay valid across compression because member headers store uncompressed offsets.
 - **Off-host archive:** Set `SUPERVISOR_CAPTURE_ARCHIVE_TARGET` (`user@host:/abs/path`) to archive acknowledged captures over SSH after verification and remove local copies. Set `SUPERVISOR_CAPTURE_ARCHIVE_RETENTION_DAYS` (default `30`, range `1..365`) for expiry, and `SUPERVISOR_CAPTURE_FORBIDDEN` to block an archive path subtree.
 
+### Running a job on a copy of your files
+
+`sync` runs a job on an SSH host in its own checkout, made from a snapshot of your repo. The work comes back to that repo as a branch. Taking the snapshot does not change your branch, index or files.
+
+```json
+{ "op": "spawn", "machine": "buildbox", "sync": true, "message": "Fix the failing parser test." }
+```
+
+`cwd` is a folder inside your repo on the hub's machine. It defaults to the session's working directory, and the job starts in the same subfolder. With `"sync": {"from": "commit"}` the job gets your current commit instead of your files.
+
+**What is sent**
+
+- The history of your current commit, including commits you have not pushed.
+- Staged, unstaged and untracked changes.
+- The call returns once the snapshot is taken. Your later edits are not part of the job.
+
+**What is not sent**
+
+- Ignored files. A tracked file that also matches an ignore rule is sent.
+- Git LFS content. LFS files arrive as pointers.
+- Changes inside submodules and nested repositories. Only their commit ids are sent, and the launch warns about them.
+
+**Where the work arrives**
+
+When the job ends, the host commits what the agent left uncommitted, ignored files excepted. The hub fetches the commits into your repo as the branch `supervisor/<job id>`. The result message ends with the command that shows the changes, `git diff <base>...<branch>`. If nothing changed, there is no branch. A branch of that name that is checked out, or holds other commits, is left alone and the next free name such as `supervisor/<job id>-2` is used. Nothing is merged and nothing is pushed to a git remote.
+
+While the job is `running`, `sync.phase` in `status` shows `preparing`, `working` or `collecting`. `/supervisor jobs` names `preparing` and `collecting`. The work is in your repo only once the status is final.
+
+To follow up, send `steer` or `message` to the finished job. It continues in the same checkout, and its result includes the earlier work.
+
+**Cancel, deadline and errors**
+
+Once its agent has started, a job that fails, is cancelled or passes its deadline still returns its partial work. Collecting has its own limit of 5 minutes, beyond the deadline. Cancel a second time to give up collecting; the work then stays on the host. If the connection to the host closes before the agent finishes, the job ends as an error with the work collected. If the hub restarts while a job is preparing, the job ends as an error and nothing ran.
+
+**Limits**
+
+- The target is an SSH `omp` host. The hub's own machine and agent backends are refused.
+- Start the job from a session on the hub's machine, because the hub reads your files. A caller under an [access policy](#access-policy) also needs access to that machine.
+- `schedule` and `cron` do not support `sync`, and `schedule` cannot follow a synced job.
+- A merge, rebase, cherry-pick or unresolved conflict in your repo refuses the launch, unless you use `from: "commit"`.
+- The hub must be newer than 0.13.0. The launcher on each host must be current: run `/supervisor target add <name> <sshHost>` again on the hub host.
+- Checkouts stay on the host under `~/.omp/supervisor-host/`. Nothing removes them yet.
+
 ## Machines
 
 ### `omp` hosts over SSH

@@ -292,6 +292,9 @@ func configuredBackendCaps(alias string, target remoteMachine) backendCaps {
 
 func startBackendJob(spec jobSpec, alias string, b agentBackend) (*Job, error) {
 	store, schedules := globalStore, globalSchedules
+	if spec.Sync != nil {
+		return nil, fmt.Errorf("machine %q is a %s backend: sync needs an SSH host. Name one from machines, or drop sync", alias, b.Kind())
+	}
 	if spec.SessionID != "" && !capabilitiesOf(b).Resume {
 		return nil, fmt.Errorf("machine %q is a %s backend that cannot resume a vendor session; spawn without session_id", alias, b.Kind())
 	}

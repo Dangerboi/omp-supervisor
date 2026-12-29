@@ -356,7 +356,7 @@ func validateCompletionNotification(enabled bool, target string, caller callerId
 }
 
 func (spec jobSpec) checkCompletion() error {
-	if !spec.NotifyOnCompletion || spec.resume != nil {
+	if !spec.NotifyOnCompletion || spec.attach != nil {
 		return nil
 	}
 	target := spec.completionTarget()

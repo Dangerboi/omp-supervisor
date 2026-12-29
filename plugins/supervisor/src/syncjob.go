@@ -1,0 +1,727 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	syncPreparing  = "preparing"
+	syncWorking    = "working"
+	syncCollecting = "collecting"
+
+	syncPromptPrefix = "You are working in a copy of the repository, made for this job. Uncommitted work is brought back to the original by itself when you finish, so do not push."
+)
+
+var (
+	syncCollectLimit  = 5 * time.Minute
+	syncRetryDelay    = time.Second
+	syncRetryDelayMax = 30 * time.Second
+	syncStopGrace     = 10 * time.Second
+)
+
+// syncTasks counts the background work of synced jobs, so tests can wait before they drop a store.
+var syncTasks sync.WaitGroup
+
+func goSync(task func()) {
+	syncTasks.Add(1)
+	go func() {
+		defer syncTasks.Done()
+		task()
+	}()
+}
+
+var hubIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
+
+type syncSpec struct {
+	From string
+	// prior is set by a continuation, which reuses the finished job's checkout.
+	prior *jobSync
+}
+
+type syncEnd struct {
+	Status            string `json:"status"`
+	ExitCode          int    `json:"exit_code"`
+	TerminationReason string `json:"termination_reason,omitempty"`
+}
+
+// jobSync is guarded by the job's mu. Its report is the job's own Report.
+type jobSync struct {
+	From      string `json:"from"`
+	Phase     string `json:"phase,omitempty"`
+	Root      string `json:"root"`
+	CommonDir string `json:"common_dir"`
+	Subdir    string `json:"subdir,omitempty"`
+	Branch    string `json:"branch,omitempty"`
+	Head      string `json:"head,omitempty"`
+	Base      string `json:"base"`
+	RepoKey   string `json:"repo_key"`
+
+	// CheckoutID is the job the host filed the checkout under: a continuation keeps the first job's.
+	CheckoutID   string   `json:"checkout_id"`
+	Checkout     string   `json:"checkout,omitempty"`
+	Kind         string   `json:"kind,omitempty"`
+	Pending      *syncEnd `json:"pending,omitempty"`
+	Result       string   `json:"result,omitempty"`
+	ResultBranch string   `json:"result_branch,omitempty"`
+	Changed      *bool    `json:"changed,omitempty"`
+	Warnings     []string `json:"warnings,omitempty"`
+	Error        string   `json:"error,omitempty"`
+	// Discard marks a job that never ran and still has a snapshot or host checkout to remove.
+	Discard bool `json:"discard,omitempty"`
+
+	cancel   context.CancelFunc
+	launched chan struct{}
+}
+
+func syncArg(args map[string]any) (*syncSpec, error) {
+	raw, ok := args["sync"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	options, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf(`sync must be an object, such as {} or {"from": "commit"}`)
+	}
+	spec := &syncSpec{From: "working"}
+	for key, value := range options {
+		if key != "from" {
+			return nil, fmt.Errorf(`sync has no option %q; it takes from: "working" (the default) or "commit"`, key)
+		}
+		from, _ := value.(string)
+		if from != "working" && from != "commit" {
+			return nil, fmt.Errorf(`sync.from must be "working" or "commit"`)
+		}
+		spec.From = from
+	}
+	return spec, nil
+}
+
+func (spec jobSpec) childPrompt() string {
+	if spec.Sync == nil {
+		return spec.Prompt
+	}
+	return syncPromptPrefix + "\n\n" + spec.Prompt
+}
+
+func (s *jobSync) next() *jobSync {
+	return &jobSync{
+		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
+		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind,
+	}
+}
+
+func (j *Job) phaseLocked() string {
+	if j.Sync == nil {
+		return ""
+	}
+	return j.Sync.Phase
+}
+
+// endingLocked reports a synced job whose agent is over and whose work is not back yet.
+func (j *Job) endingLocked() bool {
+	return j.Sync != nil && j.Sync.Pending != nil
+}
+
+func (j *Job) syncViewLocked() map[string]any {
+	st := j.Sync
+	if st == nil {
+		return nil
+	}
+	view := map[string]any{"host": j.Machine, "base": st.Base}
+	for key, value := range map[string]string{
+		"phase": st.Phase, "checkout": st.Checkout, "result": st.Result, "branch": st.ResultBranch, "error": st.Error,
+	} {
+		if value != "" {
+			view[key] = value
+		}
+	}
+	if st.Changed != nil {
+		view["changed"] = *st.Changed
+	}
+	if len(st.Warnings) > 0 {
+		view["warnings"] = append([]string(nil), st.Warnings...)
+	}
+	return view
+}
+
+func syncDataDir() string {
+	if globalStore != nil {
+		return filepath.Dir(globalStore.dataDir)
+	}
+	if dir := os.Getenv("SUPERVISOR_DATA_DIR"); dir != "" {
+		return dir
+	}
+	return filepath.Join(homeDir(), ".omp", "supervisor")
+}
+
+// hubID names this hub in the ownership marker a host keeps for each checkout.
+func hubID() (string, error) {
+	dir := syncDataDir()
+	path := filepath.Join(dir, "hub-id")
+	if id, err := readHubID(path); !errors.Is(err, os.ErrNotExist) {
+		return id, err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(dir, "hub-id-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString(hex.EncodeToString(random[:]))
+	if err := errors.Join(err, tmp.Sync(), tmp.Close()); err != nil {
+		return "", err
+	}
+	// Linking fails when the file exists, so the first writer wins and none sees it half written.
+	if err := os.Link(tmp.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", err
+	}
+	return readHubID(path)
+}
+
+func readHubID(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(string(data))
+	if !hubIDPattern.MatchString(id) {
+		return "", fmt.Errorf("%s does not hold a hub id; delete it and launch again", path)
+	}
+	return id, nil
+}
+
+func syncRepoKey(hub, commonDir string) string {
+	sum := sha256.Sum256([]byte(hub + "\x00" + commonDir))
+	return hex.EncodeToString(sum[:8])
+}
+
+// startSyncJob takes the snapshot while the caller waits, so it holds the files as they were, and
+// leaves the transfer to a goroutine.
+func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Duration) (*Job, error) {
+	store := globalStore
+	if strings.TrimSpace(spec.CWD) == "" {
+		return nil, fmt.Errorf("sync needs cwd: the folder on the Supervisor host of the repository to copy")
+	}
+	cwd, err := resolveJobCwd(spec.CWD)
+	if err != nil {
+		return nil, err
+	}
+	ctx := context.Background()
+	if _, err := probeHost(ctx, spec.Machine, remote); err != nil {
+		return nil, err
+	}
+	hub, err := hubID()
+	if err != nil {
+		return nil, fmt.Errorf("cannot read this hub's id: %w", err)
+	}
+	snap, err := takeSnapshot(ctx, cwd, job.ID, spec.Sync.From == "commit")
+	if err != nil {
+		return nil, err
+	}
+	logFile, err := os.OpenFile(job.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("failed to open log file: %w", err), dropSnapshot(ctx, snap.Root, job.ID))
+	}
+	logFile.Close()
+
+	prepareCtx, cancel := context.WithCancel(context.Background())
+	launched := make(chan struct{})
+	job.CWD = ""
+	job.Sync = &jobSync{
+		From: spec.Sync.From, Phase: syncPreparing,
+		Root: snap.Root, CommonDir: snap.CommonDir, Subdir: snap.Subdir, Branch: snap.Branch, Head: snap.Head, Base: snap.Base,
+		RepoKey: syncRepoKey(hub, snap.CommonDir), CheckoutID: job.ID,
+		Warnings: snap.Warnings,
+		cancel:   cancel, launched: launched,
+	}
+	job.captureDone = make(chan struct{})
+	if limit > 0 {
+		job.Deadline = job.StartTime.Add(limit)
+	}
+	store.add(job)
+	job.mu.Lock()
+	store.armDeadlineLocked(job)
+	job.mu.Unlock()
+
+	goSync(func() { store.prepareSync(prepareCtx, job, spec, remote, launched) })
+	return job, nil
+}
+
+func (s *JobStore) prepareSync(ctx context.Context, j *Job, spec jobSpec, remote *remoteMachine, launched chan struct{}) {
+	defer close(launched)
+	err := s.sendAndStart(ctx, j, spec, remote)
+	j.mu.Lock()
+	if err != nil && j.Status == "running" && j.Sync.Pending == nil {
+		j.Report = fmt.Sprintf("The synced job could not start on %s: %s", j.Machine, sanitizeSecretString(err.Error()))
+		j.reportPinned = true
+		log.Printf("job %s: %s", j.ID, j.Report)
+		s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})
+	}
+	discard := j.Sync.Discard
+	j.mu.Unlock()
+	if discard {
+		s.discardSync(j)
+	}
+}
+
+// sendAndStart returns nil without starting omp when the job ended meanwhile.
+func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remote *remoteMachine) error {
+	j.mu.RLock()
+	id, root, base, repoKey, branch, subdir := j.ID, j.Sync.Root, j.Sync.Base, j.Sync.RepoKey, j.Sync.Branch, j.Sync.Subdir
+	logPath := j.LogPath
+	j.mu.RUnlock()
+
+	hub, err := hubID()
+	if err != nil {
+		return err
+	}
+	have, err := hostSyncHave(ctx, remote, repoKey)
+	if err != nil {
+		return err
+	}
+	needed, err := bundleNeeded(ctx, root, base, have)
+	if err != nil {
+		return err
+	}
+	var bundle func(io.Writer) error
+	if needed {
+		bundle = func(w io.Writer) error { return writeBundle(ctx, root, id, base, have, w) }
+	}
+	checkout, err := hostSyncReceive(ctx, remote, syncReceive{RepoKey: repoKey, JobID: id, HubID: hub, Base: base, Branch: branch, Subdir: subdir}, bundle)
+	if err != nil {
+		return err
+	}
+
+	j.mu.Lock()
+	if j.Status != "running" || j.Sync.Pending != nil {
+		j.mu.Unlock()
+		return nil
+	}
+	j.Sync.Checkout, j.Sync.Kind, j.Sync.Phase = checkout.Checkout, checkout.Kind, syncWorking
+	j.Sync.Warnings = append(j.Sync.Warnings, checkout.Warnings...)
+	j.CWD = checkout.CWD
+	j.mu.Unlock()
+	// Saved before omp starts: a restart from here on collects instead of saying nothing ran.
+	if err := s.save(j); err != nil {
+		return err
+	}
+	spec.CWD = checkout.CWD
+	spec.attach = &workerAttach{job: j, logPath: logPath}
+	_, err = startJob(spec)
+	return err
+}
+
+func (s *JobStore) claimPreparedWorker(j *Job, _, pid int, tools []string, rules []modelRule) (bool, error) {
+	j.mu.Lock()
+	if j.Status != "running" || j.Sync.Pending != nil || j.Sync.Phase != syncWorking {
+		j.mu.Unlock()
+		return false, fmt.Errorf("job %s ended while omp started", j.ID)
+	}
+	j.PID, j.Tools = pid, tools
+	j.ModelRules = mergeModelRules(j.ModelRules, rules)
+	j.mu.Unlock()
+	if err := s.save(j); err != nil {
+		return true, fmt.Errorf("persisting the worker failed: %w", err)
+	}
+	return true, nil
+}
+
+// recordSyncEndLocked is the only way a synced job stops being running. The first end wins, except
+// that a cancel replaces one that is not final yet. It reports whether this was the first; a job
+// still preparing is final at once, since nothing ran.
+func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
+	st := j.Sync
+	if j.Status != "running" {
+		return false
+	}
+	if st.Pending != nil {
+		if end.Status == "canceled" {
+			*st.Pending = end
+		}
+		return false
+	}
+	if j.EndTime.IsZero() {
+		j.EndTime = time.Now()
+	}
+	j.endQuotaWaitLocked()
+	if j.deadlineTimer != nil {
+		j.deadlineTimer.Stop()
+		j.deadlineTimer = nil
+	}
+	preparing := st.Phase == syncPreparing
+	st.Pending, st.Phase = &end, syncCollecting
+	if preparing {
+		st.Discard = true
+		if st.cancel != nil {
+			st.cancel()
+		}
+		j.finishCaptureLocked()
+		j.settleSyncLocked()
+	}
+	return true
+}
+
+func (s *JobStore) endSyncLocked(j *Job, end syncEnd) {
+	if !s.recordSyncEndLocked(j, end) {
+		return
+	}
+	if j.Sync.Pending != nil {
+		goSync(func() { s.finishSync(j) })
+	} else {
+		goSync(func() { s.publishSync(j) })
+	}
+}
+
+// syncExitedLocked ends a synced job whose connection closed. An exit without a finished turn is
+// never a success.
+func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string) {
+	if j.Status != "running" || j.Sync.Pending != nil {
+		return
+	}
+	end := syncEnd{Status: "error", ExitCode: -1}
+	switch {
+	case exitErr != nil:
+		var exit *exec.ExitError
+		if errors.As(exitErr, &exit) {
+			end.ExitCode = exit.ExitCode()
+		}
+		if j.Report == "" {
+			j.Report = startupFailure
+		}
+	case j.CaptureError == "":
+		reason := fmt.Sprintf("The connection to %s closed before the agent finished, so the job did not succeed. Its work is collected; steer the job to continue it.", j.Machine)
+		if j.Report != "" {
+			reason += "\n\nLast output:\n" + j.Report
+		}
+		j.Report, j.reportPinned = reason, true
+	}
+	s.endSyncLocked(j, end)
+}
+
+func (j *Job) settleSyncLocked() {
+	end := j.Sync.Pending
+	j.Status, j.ExitCode = end.Status, end.ExitCode
+	if end.TerminationReason != "" {
+		j.TerminationReason = end.TerminationReason
+	}
+	j.Sync.Pending, j.Sync.Phase = nil, ""
+}
+
+// publishSync runs once, after the status turned final.
+func (s *JobStore) publishSync(j *Job) {
+	j.refreshSessionMetadata()
+	s.save(j)
+	armCompletionNotification(j)
+	if globalSchedules != nil {
+		globalSchedules.onJobTerminal(j.ID)
+	}
+	compressCaptureLogged(s, j)
+}
+
+func (s *JobStore) finishSync(j *Job) {
+	s.save(j)
+	s.stopSyncAgent(j)
+	s.collectSync(j)
+}
+
+func (s *JobStore) stopSyncAgent(j *Job) {
+	j.mu.RLock()
+	launched := j.Sync.launched
+	j.mu.RUnlock()
+	if launched != nil {
+		<-launched
+	}
+
+	j.mu.RLock()
+	if j.Status != "running" {
+		j.mu.RUnlock()
+		return
+	}
+	child, cancelFn, pid, monitor := j.rpc, j.cancelFn, j.PID, j.monitorDone
+	abort := j.Sync.Pending != nil && j.Sync.Pending.Status != "done"
+	j.mu.RUnlock()
+
+	grace := syncStopGrace
+	if child != nil {
+		if abort {
+			_, _ = child.command(map[string]any{"type": "abort"}, deadlineGrace, false)
+			grace = deadlineGrace
+		}
+		child.close()
+	}
+	if monitor != nil {
+		select {
+		case <-monitor:
+			return
+		case <-time.After(grace):
+		}
+	}
+	stopProcessGroup(pid)
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if monitor != nil {
+		select {
+		case <-monitor:
+		case <-time.After(deadlineGrace):
+		}
+	}
+}
+
+func stopProcessGroup(pid int) {
+	if !isProcessAlive(pid) {
+		return
+	}
+	terminateProcessGroup(pid)
+	for range int(deadlineGrace / (100 * time.Millisecond)) {
+		if !isProcessAlive(pid) {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	killProcessGroup(pid)
+}
+
+type syncResult struct {
+	commit, branch string
+	changed        bool
+	warnings       []string
+}
+
+func (s *JobStore) collectSync(j *Job) {
+	ctx, cancel := context.WithTimeout(context.Background(), syncCollectLimit)
+	defer cancel()
+	j.mu.Lock()
+	if j.Status != "running" || j.Sync.Pending == nil {
+		j.mu.Unlock()
+		return
+	}
+	j.Sync.cancel = cancel
+	machine, st := j.Machine, *j.Sync
+	j.mu.Unlock()
+
+	var result syncResult
+	var err error
+	for delay := syncRetryDelay; ; delay = min(delay*2, syncRetryDelayMax) {
+		result, err = collectOnce(ctx, j, machine, &st)
+		var unreachable *hostUnreachable
+		if !errors.As(err, &unreachable) {
+			break
+		}
+		log.Printf("job %s: collecting the work failed, retrying: %v", j.ID, err)
+		select {
+		case <-ctx.Done():
+		case <-time.After(delay):
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+
+	j.mu.Lock()
+	if result.branch != "" {
+		j.Sync.Result, j.Sync.ResultBranch = result.commit, result.branch
+	}
+	if err == nil {
+		changed := result.changed
+		j.Sync.Changed = &changed
+		j.Sync.Warnings = append(j.Sync.Warnings, result.warnings...)
+	}
+	if j.Status != "running" || j.Sync.Pending == nil {
+		// A second cancel already published the job. Say where the work is if it arrived anyway.
+		if result.branch != "" {
+			j.Sync.Error = ""
+		}
+		j.mu.Unlock()
+		s.save(j)
+		return
+	}
+	if err != nil {
+		j.Sync.Error = fmt.Sprintf("The work could not be collected: %s. It is still on %s in %s.", sanitizeSecretString(err.Error()), machine, st.Checkout)
+		log.Printf("job %s: %s", j.ID, j.Sync.Error)
+	}
+	j.settleSyncLocked()
+	j.mu.Unlock()
+	s.publishSync(j)
+}
+
+func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (syncResult, error) {
+	var result syncResult
+	target, err := resolveRemoteMachine(machine)
+	if err != nil {
+		return result, err
+	}
+	if target == nil {
+		return result, fmt.Errorf("machine %s is no longer configured as a remote host", machine)
+	}
+	root := st.Root
+	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		// A linked worktree can be removed while its job runs; the repository keeps the refs.
+		root = st.CommonDir
+	}
+	var branch string
+	collected, err := hostSyncCollect(ctx, target, st.RepoKey, st.CheckoutID, st.Base, func(found hostCollected, bundle io.Reader) error {
+		if !found.Changed {
+			return nil
+		}
+		var err error
+		branch, err = fetchResult(ctx, root, j.ID, found.Commit, bundle)
+		return err
+	})
+	if err != nil {
+		return result, err
+	}
+	// Without a bundle the repository has the commit already.
+	if collected.Changed && collected.Bytes == 0 {
+		if branch, err = setResult(ctx, root, j.ID, collected.Commit); err != nil {
+			return result, err
+		}
+	}
+	return syncResult{commit: collected.Commit, branch: branch, changed: collected.Changed, warnings: collected.Warnings}, nil
+}
+
+func (s *JobStore) discardSync(j *Job) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	j.mu.RLock()
+	id, machine, root := j.ID, j.Machine, j.Sync.Root
+	j.mu.RUnlock()
+	if err := dropSnapshot(ctx, root, id); err != nil {
+		log.Printf("job %s: the snapshot refs could not be removed: %v", id, err)
+	}
+	target, err := resolveRemoteMachine(machine)
+	if err == nil && target != nil {
+		err = hostSyncRemove(ctx, target, id)
+	}
+	if err != nil {
+		log.Printf("job %s: the unused checkout could not be removed from %s: %v", id, machine, err)
+	}
+	j.mu.Lock()
+	j.Sync.Discard = false
+	j.mu.Unlock()
+	s.save(j)
+}
+
+// cancelSyncJob answers without waiting for the collection. A second cancel gives the collection up.
+func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
+	j.mu.Lock()
+	if j.Sync == nil || j.Status != "running" {
+		j.mu.Unlock()
+		return nil, false
+	}
+	pid := j.PID
+	if pending := j.Sync.Pending; pending != nil && pending.Status == "canceled" {
+		j.Sync.Error = fmt.Sprintf("Canceled again before the work was collected. It is still on %s in %s.", j.Machine, j.Sync.Checkout)
+		cancel, child, monitor := j.Sync.cancel, j.rpc, j.monitorDone
+		j.settleSyncLocked()
+		j.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if child != nil {
+			child.close()
+		}
+		if monitor != nil {
+			stopProcessGroup(pid)
+		}
+		goSync(func() { s.publishSync(j) })
+		j.mu.Lock()
+	} else {
+		s.endSyncLocked(j, syncEnd{Status: "canceled", ExitCode: -1})
+	}
+	resp := map[string]any{
+		"job_id":     j.ID,
+		"id":         j.ID,
+		"status":     j.Status,
+		"canceled":   true,
+		"pid":        pid,
+		"session_id": j.SessionID,
+	}
+	if phase := j.phaseLocked(); phase != "" {
+		resp["phase"] = phase
+	}
+	j.mu.Unlock()
+	s.save(j)
+	return resp, true
+}
+
+// recoverSync runs while the store loads, so it must not reach the host.
+func (s *JobStore) recoverSync(j *Job) {
+	j.mu.Lock()
+	if j.Status != "running" || j.phaseLocked() != syncPreparing {
+		j.mu.Unlock()
+		return
+	}
+	j.Report = "The Supervisor restarted while this job was preparing, so nothing ran. Start it again."
+	s.recordSyncEndLocked(j, syncEnd{Status: "error", ExitCode: -1})
+	j.mu.Unlock()
+	s.save(j)
+}
+
+// resumeSyncJobs takes up what a restart interrupted. It runs once the other stores are open.
+func (s *JobStore) resumeSyncJobs() {
+	s.mu.RLock()
+	var jobs []*Job
+	for _, j := range s.jobs {
+		if j.Sync != nil {
+			jobs = append(jobs, j)
+		}
+	}
+	s.mu.RUnlock()
+	for _, j := range jobs {
+		j.mu.Lock()
+		switch {
+		case j.Sync.Discard:
+			goSync(func() { s.discardSync(j) })
+		case j.Status != "running":
+		case j.Sync.Pending != nil:
+			goSync(func() { s.finishSync(j) })
+		default:
+			s.armDeadlineLocked(j)
+			if !j.quotaPausedLocked() {
+				goSync(func() { s.watchRecoveredSync(j) })
+			}
+		}
+		j.mu.Unlock()
+	}
+}
+
+// watchRecoveredSync waits out an ssh process that outlived the previous hub.
+func (s *JobStore) watchRecoveredSync(j *Job) {
+	for {
+		j.mu.Lock()
+		if j.Status != "running" || j.Sync.Pending != nil || j.quotaPausedLocked() || j.deadlinePassedLocked(time.Now()) {
+			j.mu.Unlock()
+			return
+		}
+		if !isProcessAlive(j.PID) {
+			j.PID = 0
+			j.Report = fmt.Sprintf("The Supervisor restarted and lost the connection to %s before the agent finished. Its work is collected; steer the job to continue it.", j.Machine)
+			s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})
+			j.mu.Unlock()
+			return
+		}
+		j.mu.Unlock()
+		time.Sleep(syncRetryDelay)
+	}
+}

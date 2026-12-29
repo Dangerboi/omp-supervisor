@@ -177,19 +177,463 @@ export async function sessionConversation(input, home = os.homedir()) {
 export function childEnv(env = process.env) {
     return { ...env, OMP_MODEL_POLICY: "enforce", OMP_SUPERVISOR_CHILD: "1" };
 }
+const HOST_PROTOCOL = 2;
+const HOST_ID = /^[A-Za-z0-9_-]{1,80}$/;
+const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+// An empty core.hooksPath makes git look for hooks in the filesystem root; nothing can exist below /dev/null.
+const GIT_SETTINGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.longpaths=true", "-c", "maintenance.auto=false"];
+const LFS_POINTERS = ["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"];
+const UNFINISHED = { MERGE_HEAD: "merge", CHERRY_PICK_HEAD: "cherry-pick", REVERT_HEAD: "revert", "rebase-merge": "rebase", "rebase-apply": "rebase" };
+class HostError extends Error {
+    constructor(code, message) {
+        super(message);
+        this.code = code;
+    }
+}
+function gitEnv(env = process.env) {
+    const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !/^GIT_/i.test(key)));
+    return { ...clean, GIT_LFS_SKIP_SMUDGE: "1", GIT_TERMINAL_PROMPT: "0" };
+}
+function tryGit(args, extraEnv) {
+    const run = spawnSync("git", [...GIT_SETTINGS, ...args], { env: { ...gitEnv(), ...extraEnv }, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+    if (run.error)
+        throw new HostError("git_failed", `git cannot run on this host: ${run.error.message}. Install git there and put it on PATH.`);
+    return run;
+}
+function gitFailure(args, run) {
+    const command = args.filter(arg => !arg.startsWith("-") && !arg.includes("=")).slice(0, 2).join(" ");
+    return `git ${command} failed on the host: ${run.stderr.trim().slice(-2000) || `exit ${run.status ?? run.signal}`}`;
+}
+function git(args, code = "git_failed", extraEnv) {
+    const run = tryGit(args, extraEnv);
+    if (run.status !== 0)
+        throw new HostError(code, gitFailure(args, run));
+    return run.stdout.trim();
+}
+function checkId(request, key) {
+    const value = request[key];
+    if (typeof value !== "string" || !HOST_ID.test(value))
+        throw new HostError("invalid_request", `Invalid ${key}: use 1 to 80 letters, digits, '_' or '-'.`);
+    return value;
+}
+function checkCommit(request, key) {
+    const value = request[key];
+    if (typeof value !== "string" || !COMMIT_ID.test(value))
+        throw new HostError("invalid_request", `Invalid ${key}: use a full commit id.`);
+    return value;
+}
+function subdirSegments(subdir = "") {
+    if (typeof subdir !== "string" || subdir.includes("\0"))
+        throw new HostError("invalid_request", "Invalid subdir");
+    const segments = subdir === "" ? [] : subdir.split("/");
+    for (const segment of segments)
+        if (["", ".", ".."].includes(segment) || segment.toLowerCase() === ".git" || process.platform === "win32" && /[\\:]/.test(segment))
+            throw new HostError("invalid_request", "Invalid subdir: use a relative path inside the repository.");
+    return segments;
+}
+function hostPaths(home) {
+    const root = path.join(home, ".omp", "supervisor-host");
+    return {
+        root,
+        tmp: path.join(root, "tmp"),
+        checkouts: path.join(root, "checkouts"),
+        repo: key => path.join(root, "repos", `${key}.git`),
+        checkout: job => path.join(root, "checkouts", job),
+        marker: job => path.join(root, "jobs", `${job}.json`),
+    };
+}
+function lstat(file) {
+    return fs.lstatSync(file, { throwIfNoEntry: false });
+}
+function removeTree(dir) {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
+}
+function makeTemp(prefix) {
+    fs.mkdirSync(path.dirname(prefix), { recursive: true });
+    return fs.mkdtempSync(prefix);
+}
+function renameRetrying(from, to) {
+    for (let attempt = 0;; attempt++) {
+        try {
+            fs.renameSync(from, to);
+            return;
+        }
+        catch (error) {
+            // Windows scanners hold freshly written files open for a moment.
+            if (process.platform !== "win32" || attempt >= 20 || fs.existsSync(to) || !["EPERM", "EACCES", "EBUSY"].includes(error.code))
+                throw error;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+        }
+    }
+}
+function readMarker(file) {
+    try {
+        return JSON.parse(fs.readFileSync(file, "utf8")) || {};
+    }
+    catch (error) {
+        return error.code === "ENOENT" ? undefined : {};
+    }
+}
+function writeMarker(file, marker) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const temp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, `${JSON.stringify(marker)}\n`, { mode: 0o600 });
+    fs.renameSync(temp, file);
+}
+function symlinksWork(dir) {
+    if (process.platform !== "win32")
+        return true;
+    const probe = path.join(dir, ".symlink-probe");
+    try {
+        fs.symlinkSync("target", probe);
+        fs.unlinkSync(probe);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function ensureIdentity(repo) {
+    for (const [key, fallback] of [["user.name", "omp supervisor"], ["user.email", "omp-supervisor@localhost"]])
+        if (tryGit([...repo, "config", "--get", key]).status !== 0)
+            git([...repo, "config", key, fallback]);
+}
+function configureRepo(repo, symlinks) {
+    for (const [key, value] of [["gc.auto", "0"], ["core.autocrlf", "false"], ["core.longpaths", "true"], ["core.symlinks", String(symlinks)], ["commit.gpgsign", "false"]])
+        git([...repo, "config", key, value]);
+    ensureIdentity(repo);
+}
+function objectFormat(commit) {
+    return commit.length === 64 ? ["--object-format=sha256"] : [];
+}
+function managedRepo(paths, key, base) {
+    const repo = paths.repo(key);
+    if (fs.existsSync(repo))
+        return repo;
+    const temp = makeTemp(path.join(path.dirname(repo), ".new."));
+    try {
+        git(["init", "-q", "--bare", ...objectFormat(base), temp]);
+        configureRepo([`--git-dir=${temp}`], symlinksWork(temp));
+        try {
+            renameRetrying(temp, repo);
+        }
+        catch (error) {
+            if (!fs.existsSync(repo))
+                throw error;
+        }
+    }
+    finally {
+        removeTree(temp);
+    }
+    return repo;
+}
+// A pack that fails halfway stays behind, and gc is off: index it aside and move in only a complete one.
+function unbundle(managed, bundle, quarantine) {
+    const staged = path.join(quarantine, "pack"), packs = path.join(managed, "objects", "pack");
+    fs.mkdirSync(staged, { recursive: true });
+    git([`--git-dir=${managed}`, "bundle", "unbundle", bundle], "bundle_invalid", { GIT_OBJECT_DIRECTORY: quarantine, GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(managed, "objects") });
+    // git finds a pack through its index, so the index moves last.
+    for (const name of fs.readdirSync(staged).sort((a, b) => a.endsWith(".idx") - b.endsWith(".idx"))) {
+        const target = path.join(packs, name);
+        if (fs.existsSync(target))
+            continue;
+        try {
+            renameRetrying(path.join(staged, name), target);
+        }
+        catch (error) {
+            if (!fs.existsSync(target))
+                throw error;
+        }
+    }
+}
+function checkoutRepo(dir) {
+    return ["-C", dir, `--git-dir=${path.join(dir, ".git")}`, `--work-tree=${dir}`];
+}
+function ensureSubdir(checkout, segments) {
+    let current = checkout;
+    for (const segment of segments) {
+        current = path.join(current, segment);
+        const stat = lstat(current);
+        if (!stat)
+            fs.mkdirSync(current);
+        else if (!stat.isDirectory())
+            throw new HostError("invalid_request", `${segments.join("/")} is not a folder in the snapshot; start the job from another folder.`);
+    }
+}
+function makeCheckout(paths, managed, jobId, base, branch, segments) {
+    const temp = makeTemp(path.join(paths.checkouts, `.new-${jobId}.`));
+    try {
+        git(["init", "-q", ...objectFormat(base), temp]);
+        fs.writeFileSync(path.join(temp, ".git", "objects", "info", "alternates"), `${path.join(managed, "objects").split(path.sep).join("/")}\n`);
+        const repo = checkoutRepo(temp);
+        configureRepo(repo, symlinksWork(temp));
+        if (branch) {
+            git([...repo, "symbolic-ref", "HEAD", `refs/heads/${branch}`]);
+            git([...repo, "update-ref", `refs/heads/${branch}`, base]);
+        }
+        else
+            git([...repo, "update-ref", "--no-deref", "HEAD", base]);
+        git([...LFS_POINTERS, ...repo, "reset", "-q", "--hard"]);
+        ensureSubdir(temp, segments);
+        const checkout = paths.checkout(jobId);
+        try {
+            renameRetrying(temp, checkout);
+        }
+        catch (error) {
+            if (!lstat(checkout)?.isDirectory())
+                throw error;
+        }
+    }
+    finally {
+        removeTree(temp);
+    }
+}
+function receiveCheckout(paths, request, bundle, bundleBytes) {
+    const repoKey = checkId(request, "repo_key"), jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
+    const base = checkCommit(request, "base");
+    const segments = subdirSegments(request.subdir);
+    const branch = request.branch || "";
+    if (typeof branch !== "string" || branch && tryGit(["check-ref-format", `refs/heads/${branch}`]).status !== 0)
+        throw new HostError("invalid_request", "Invalid branch name");
+    const checkout = paths.checkout(jobId), markerFile = paths.marker(jobId);
+    const expected = { hub_id: hubId, job_id: jobId, repo_key: repoKey, base };
+    const existing = readMarker(markerFile);
+    if (existing && (existing.hub_id !== hubId || existing.repo_key !== repoKey || existing.base !== base))
+        throw new HostError("job_exists", `This host already has job ${jobId} from another hub, repository or snapshot. Start a new job.`);
+    const present = lstat(checkout);
+    if (present && (!existing || !present.isDirectory()))
+        throw new HostError("not_owned", `${checkout} exists and is not this job's checkout. Move it away, then start the job again.`);
+    const symlinks = symlinksWork(paths.tmp);
+    const reply = () => ({
+        type: "sync_receive", checkout, cwd: path.join(checkout, ...segments), kind: "git",
+        warnings: symlinks ? [] : ["This host cannot create symlinks, so they are plain files in the checkout. Turn on Developer Mode there to keep them."],
+    });
+    if (present) {
+        ensureSubdir(checkout, segments);
+        return reply();
+    }
+    const marker = existing || { ...expected, created: new Date().toISOString() };
+    writeMarker(markerFile, marker);
+    const jobRef = `refs/jobs/${jobId}/base`;
+    try {
+        const managed = managedRepo(paths, repoKey, base);
+        const gitDir = `--git-dir=${managed}`;
+        if (bundleBytes > 0)
+            unbundle(managed, bundle, path.join(path.dirname(bundle), "objects"));
+        if (tryGit([gitDir, "cat-file", "-e", `${base}^{commit}`]).status !== 0)
+            throw new HostError(bundleBytes > 0 ? "bundle_invalid" : "base_missing", `The host does not have the snapshot ${base}. Start the job again so the snapshot is sent.`);
+        git([gitDir, "update-ref", jobRef, base]);
+        makeCheckout(paths, managed, jobId, base, branch, segments);
+        // A concurrent request for this job that failed may have removed the marker.
+        writeMarker(markerFile, marker);
+    }
+    catch (error) {
+        if (!existing && !lstat(checkout)) {
+            if (fs.existsSync(paths.repo(repoKey)))
+                tryGit([`--git-dir=${paths.repo(repoKey)}`, "update-ref", "-d", jobRef]);
+            fs.rmSync(markerFile, { force: true });
+        }
+        throw error;
+    }
+    return reply();
+}
+// Returns the collect header; a bundle is written to bundleFile when bytes is above 0.
+function collectCheckout(paths, request, bundleFile) {
+    const repoKey = checkId(request, "repo_key"), jobId = checkId(request, "job_id");
+    const base = checkCommit(request, "base");
+    const marker = readMarker(paths.marker(jobId));
+    if (!marker || marker.repo_key !== repoKey || marker.base !== base)
+        throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} for that snapshot.`);
+    const checkout = paths.checkout(jobId), gitDir = path.join(checkout, ".git");
+    const broken = () => new HostError("checkout_broken", `The checkout ${checkout} has no readable git repository or HEAD. Recover the files from that folder on the host.`);
+    if (!lstat(checkout)?.isDirectory() || !lstat(gitDir)?.isDirectory())
+        throw broken();
+    const repo = checkoutRepo(checkout);
+    // The agent is stopped by now, so a lock left in the checkout has no owner.
+    const locks = ["index.lock", "HEAD.lock"];
+    const current = tryGit([...repo, "symbolic-ref", "-q", "HEAD"]).stdout.trim();
+    if (current.startsWith("refs/heads/"))
+        locks.push(`${current}.lock`);
+    for (const lock of locks)
+        fs.rmSync(path.join(gitDir, lock), { force: true });
+    if (tryGit([...repo, "rev-parse", "-q", "--verify", "HEAD^{commit}"]).status !== 0)
+        throw broken();
+    const warnings = [];
+    const unfinished = new Set(Object.keys(UNFINISHED).filter(name => fs.existsSync(path.join(gitDir, name))).map(name => UNFINISHED[name]));
+    if (git([...repo, "ls-files", "-u"]))
+        unfinished.add("conflict resolution");
+    if (unfinished.size)
+        warnings.push(`The agent left an unfinished ${[...unfinished].join(" and ")}: the files were committed as they are, conflict markers included. Check them before using the result.`);
+    const addArgs = [...repo, "add", "-A", "--ignore-errors"];
+    const add = tryGit(addArgs);
+    if (add.status === 1)
+        warnings.push(`Some files could not be committed and are only in ${checkout}: ${add.stderr.trim().slice(-1000)}`);
+    else if (add.status !== 0)
+        throw new HostError("git_failed", gitFailure(addArgs, add));
+    for (const line of git([...repo, "diff-index", "--cached", "--no-renames", "HEAD"]).split("\n"))
+        if (/^:(?!160000)\d{6} 160000 /.test(line))
+            warnings.push(`${line.slice(line.indexOf("\t") + 1)} is a git repository of its own: only its commit id is in the result. Its files are in ${checkout}.`);
+    const committed = fs.existsSync(path.join(gitDir, "MERGE_HEAD")) || git([...repo, "write-tree"]) !== git([...repo, "rev-parse", "HEAD^{tree}"]);
+    if (committed) {
+        ensureIdentity(repo);
+        git([...repo, "commit", "-q", "--no-verify", "--no-gpg-sign", "--allow-empty", "-m", `Uncommitted work of ${jobId}`]);
+    }
+    const commit = git([...repo, "rev-parse", "HEAD"]);
+    const changed = git([...repo, "rev-parse", "HEAD^{tree}"]) !== git([...repo, "rev-parse", `${base}^{tree}`]);
+    let bytes = 0;
+    // After a reset to an ancestor of the snapshot the hub already has HEAD, and git refuses an empty bundle.
+    if (changed && git([...repo, "rev-list", "--count", "HEAD", `^${base}`]) !== "0") {
+        git([...repo, "bundle", "create", bundleFile, "HEAD", `^${base}`]);
+        bytes = fs.statSync(bundleFile).size;
+    }
+    return { type: "sync_collect", commit, committed_leftovers: committed, changed, bytes, warnings };
+}
+function removeCheckout(paths, request) {
+    const jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
+    const markerFile = paths.marker(jobId), checkout = paths.checkout(jobId);
+    const marker = readMarker(markerFile), present = lstat(checkout);
+    if (!marker && !present)
+        return { type: "sync_remove", removed: false };
+    if (!marker || marker.hub_id !== hubId)
+        throw new HostError("not_owned", `Job ${jobId} on this host does not belong to this hub, so nothing was removed.`);
+    if (present && !present.isDirectory())
+        throw new HostError("not_owned", `${checkout} is not a folder, so nothing was removed. Check it and delete it by hand.`);
+    removeTree(checkout);
+    if (fs.existsSync(paths.checkouts))
+        for (const name of fs.readdirSync(paths.checkouts))
+            if (name.startsWith(`.new-${jobId}.`))
+                removeTree(path.join(paths.checkouts, name));
+    if (HOST_ID.test(marker.repo_key) && fs.existsSync(paths.repo(marker.repo_key))) {
+        const gitDir = `--git-dir=${paths.repo(marker.repo_key)}`;
+        for (const ref of git([gitDir, "for-each-ref", "--format=%(refname)", `refs/jobs/${jobId}/`]).split("\n").filter(Boolean))
+            git([gitDir, "update-ref", "-d", ref]);
+    }
+    fs.rmSync(markerFile, { force: true });
+    return { type: "sync_remove", removed: true };
+}
+function send(data) {
+    return new Promise((resolve, reject) => process.stdout.write(data, error => error ? reject(error) : resolve()));
+}
+function sendReply(reply) {
+    return send(`${JSON.stringify(reply)}\n`);
+}
+async function spoolStdin(file, header) {
+    const handle = await fs.promises.open(file, "w", 0o600);
+    try {
+        if (header.rest.length)
+            await handle.writeFile(header.rest);
+        if (!header.ended)
+            for await (const chunk of process.stdin)
+                await handle.writeFile(chunk);
+        return (await handle.stat()).size;
+    }
+    finally {
+        await handle.close();
+    }
+}
+const SYNC_OPS = {
+    async hello(_request, { home, binary }) {
+        const version = (command, args, env) => {
+            const run = spawnSync(command, args, { env, encoding: "utf8", timeout: 10000, windowsHide: true });
+            return run.status === 0 ? run.stdout.trim().split("\n")[0].trim() : "";
+        };
+        await sendReply({
+            type: "hello", protocol: HOST_PROTOCOL, features: ["sync"], platform: process.platform, arch: process.arch, home,
+            omp: version(binary, ["--version"]), git: version("git", ["--version"], gitEnv()).replace(/^git version /, ""), node: process.versions.node,
+        });
+    },
+    async sync_have(request, { paths }) {
+        const repo = paths.repo(checkId(request, "repo_key"));
+        const commits = fs.existsSync(repo) ? git([`--git-dir=${repo}`, "for-each-ref", "--format=%(objectname)"]).split("\n").filter(Boolean) : [];
+        await sendReply({ type: "sync_have", commits: [...new Set(commits)] });
+    },
+    async sync_receive(request, { paths, header }) {
+        const temp = makeTemp(path.join(paths.tmp, "receive-"));
+        let reply;
+        try {
+            // Read everything before refusing anything, so the hub gets the reply instead of a broken pipe.
+            const bundle = path.join(temp, "in.bundle");
+            reply = receiveCheckout(paths, request, bundle, await spoolStdin(bundle, header));
+        }
+        finally {
+            removeTree(temp);
+        }
+        await sendReply(reply);
+    },
+    async sync_collect(request, { paths }) {
+        const temp = makeTemp(path.join(paths.tmp, "collect-"));
+        try {
+            const bundle = path.join(temp, "out.bundle");
+            const reply = collectCheckout(paths, request, bundle);
+            await sendReply(reply);
+            if (reply.bytes > 0)
+                for await (const chunk of fs.createReadStream(bundle))
+                    await send(chunk);
+        }
+        finally {
+            removeTree(temp);
+        }
+    },
+    async sync_remove(request, { paths }) {
+        await sendReply(removeCheckout(paths, request));
+    },
+};
+async function runSyncOp(request, context) {
+    process.stdout.on("error", () => { });
+    process.stderr.on("error", () => { });
+    // Only sync_receive reads past the first line.
+    if (request.op !== "sync_receive")
+        process.stdin.destroy();
+    try {
+        await SYNC_OPS[request.op](request, context);
+    }
+    catch (error) {
+        process.exitCode = 1;
+        process.stdin.destroy();
+        const code = error instanceof HostError ? error.code : "host_error";
+        await sendReply({ type: "error", op: request.op, code, message: String(error?.message || error) }).catch(() => { });
+    }
+}
+// Reads the first line as bytes and leaves the input paused, so that what follows it is not decoded or lost.
+export function readHeader(input, limit = 65536) {
+    return new Promise(resolve => {
+        const parts = [];
+        let size = 0;
+        const finish = (rest, ended) => {
+            input.off("data", data).off("end", end).off("close", end).off("error", end);
+            input.pause();
+            let line = Buffer.concat(parts);
+            if (line[line.length - 1] === 13)
+                line = line.subarray(0, -1);
+            resolve({ line, rest, ended });
+        };
+        const data = chunk => {
+            const at = chunk.indexOf(10);
+            const part = at < 0 ? chunk : chunk.subarray(0, at);
+            parts.push(part);
+            size += part.length;
+            if (at >= 0)
+                finish(chunk.subarray(at + 1), false);
+            else if (size > limit + 1)
+                finish(Buffer.alloc(0), false);
+        };
+        const end = () => finish(Buffer.alloc(0), true);
+        input.on("data", data).on("end", end).on("close", end).on("error", end);
+    });
+}
 export async function runHost() {
     const home = os.homedir();
     const binary = process.env.OMP_BIN || (process.platform === "win32"
         ? path.join(home, "AppData", "Local", "omp", "omp.exe") : path.join(home, ".local", "bin", "omp"));
-    const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-    let child, deadline, killTimer, initializing = true, closing = false, timedOut = false;
+    let lines, child, deadline, killTimer, closing = false, timedOut = false;
     const stop = () => {
         if (closing)
             return;
         closing = true;
         if (!child) {
             process.exitCode = 1;
-            lines.close();
+            lines?.close();
+            process.stdin.destroy();
             return;
         }
         child.stdin.end();
@@ -213,82 +657,93 @@ export async function runHost() {
     };
     process.on("SIGTERM", stop);
     process.on("SIGINT", stop);
-    process.stdin.on("end", stop);
-    lines.on("line", line => {
-        if (closing)
+    const forward = line => {
+        if (closing || !child)
             return;
         if (Buffer.byteLength(line) > 16 * 1024 * 1024) {
             process.stderr.write("RPC frame exceeds limit\n");
             stop();
             return;
         }
-        if (initializing) {
-            initializing = false;
-            try {
-                if (Buffer.byteLength(line) > 65536)
-                    throw new Error("Launch configuration exceeds limit");
-                const input = JSON.parse(line);
-                if (input && input.op === "policy") {
-                    process.stdout.write(`${JSON.stringify(modelPolicy(binary))}\n`);
-                    lines.close();
-                    process.stdin.destroy();
-                    return;
-                }
-                if (input && input.op === "models") {
-                    process.stdout.write(`${JSON.stringify(modelInventory(binary, input))}\n`);
-                    lines.close();
-                    process.stdin.destroy();
-                    return;
-                }
-                if (input && input.op === "session") {
-                    lines.close();
-                    process.stdin.destroy();
-                    sessionConversation(input, home).then(reply => process.stdout.write(`${JSON.stringify(reply)}\n`), error => process.stdout.write(`${JSON.stringify({ type: "session", found: false, error: `Session read failed: ${error?.message || error}` })}\n`));
-                    return;
-                }
-                const options = launchOptions(input);
-                if (options.args.includes("--parent-session-id") && !supportsParentSessionId(binary)) {
-                    process.stderr.write("OMP does not accept --parent-session-id; launching without session lineage\n");
-                    options.args = withoutParentSessionId(options.args);
-                }
-                if (!fs.statSync(options.cwd).isDirectory())
-                    throw new Error("Working directory is not a directory");
-                let overlayDir = "";
-                if (options.config) {
-                    overlayDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rpc-host-"));
-                    const overlay = path.join(overlayDir, "config.json");
-                    fs.writeFileSync(overlay, JSON.stringify(options.config), { mode: 0o600 });
-                    options.args = [`--config=${overlay}`, ...options.args];
-                }
-                const dropOverlay = () => { if (overlayDir) {
-                    try {
-                        fs.rmSync(overlayDir, { recursive: true, force: true });
-                    }
-                    catch { }
-                    overlayDir = "";
-                } };
-                process.on("exit", dropOverlay);
-                child = spawn(binary, options.args, { cwd: options.cwd, env: childEnv(), stdio: ["pipe", "pipe", "inherit"], detached: process.platform !== "win32", windowsHide: true });
-                child.stdout.pipe(process.stdout);
-                child.on("error", error => { process.stderr.write(`OMP launch failed: ${error.message}\n`); process.exitCode = 1; lines.close(); process.stdin.destroy(); clearTimeout(deadline); });
-                child.on("exit", code => { clearTimeout(deadline); clearTimeout(killTimer); lines.close(); process.stdin.destroy(); process.exitCode = timedOut ? 124 : code ?? 1; });
-                child.stdin.on("error", stop);
-                deadline = setTimeout(() => { timedOut = true; process.stderr.write("Remote agent deadline exceeded\n"); stop(); }, options.timeout);
+        if (!child.stdin.write(line + "\n")) {
+            process.stdin.pause();
+            child.stdin.once("drain", () => process.stdin.resume());
+        }
+    };
+    const header = await readHeader(process.stdin);
+    if (closing)
+        return;
+    if (header.ended && !header.line.length) {
+        stop();
+        return;
+    }
+    try {
+        if (header.line.length > 65536)
+            throw new Error("Launch configuration exceeds limit");
+        const input = JSON.parse(header.line.toString("utf8"));
+        if (input && Object.hasOwn(SYNC_OPS, input.op)) {
+            await runSyncOp(input, { home, binary, header, paths: hostPaths(home) });
+            return;
+        }
+        if (input && input.op === "policy") {
+            process.stdout.write(`${JSON.stringify(modelPolicy(binary))}\n`);
+            process.stdin.destroy();
+        }
+        else if (input && input.op === "models") {
+            process.stdout.write(`${JSON.stringify(modelInventory(binary, input))}\n`);
+            process.stdin.destroy();
+        }
+        else if (input && input.op === "session") {
+            process.stdin.destroy();
+            sessionConversation(input, home).then(reply => process.stdout.write(`${JSON.stringify(reply)}\n`), error => process.stdout.write(`${JSON.stringify({ type: "session", found: false, error: `Session read failed: ${error?.message || error}` })}\n`));
+        }
+        else {
+            const options = launchOptions(input);
+            if (options.args.includes("--parent-session-id") && !supportsParentSessionId(binary)) {
+                process.stderr.write("OMP does not accept --parent-session-id; launching without session lineage\n");
+                options.args = withoutParentSessionId(options.args);
             }
-            catch (error) {
-                process.stderr.write(`Remote launch rejected: ${error.message}\n`);
-                process.exitCode = 1;
-                lines.close();
-                process.stdin.destroy();
+            if (!fs.statSync(options.cwd).isDirectory())
+                throw new Error("Working directory is not a directory");
+            let overlayDir = "";
+            if (options.config) {
+                overlayDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rpc-host-"));
+                const overlay = path.join(overlayDir, "config.json");
+                fs.writeFileSync(overlay, JSON.stringify(options.config), { mode: 0o600 });
+                options.args = [`--config=${overlay}`, ...options.args];
+            }
+            const dropOverlay = () => { if (overlayDir) {
+                try {
+                    fs.rmSync(overlayDir, { recursive: true, force: true });
+                }
+                catch { }
+                overlayDir = "";
+            } };
+            process.on("exit", dropOverlay);
+            child = spawn(binary, options.args, { cwd: options.cwd, env: childEnv(), stdio: ["pipe", "pipe", "inherit"], detached: process.platform !== "win32", windowsHide: true });
+            child.stdout.pipe(process.stdout);
+            child.on("error", error => { process.stderr.write(`OMP launch failed: ${error.message}\n`); process.exitCode = 1; lines?.close(); process.stdin.destroy(); clearTimeout(deadline); });
+            child.on("exit", code => { clearTimeout(deadline); clearTimeout(killTimer); lines?.close(); process.stdin.destroy(); process.exitCode = timedOut ? 124 : code ?? 1; });
+            child.stdin.on("error", stop);
+            deadline = setTimeout(() => { timedOut = true; process.stderr.write("Remote agent deadline exceeded\n"); stop(); }, options.timeout);
+            if (!header.ended) {
+                if (header.rest.length)
+                    process.stdin.unshift(header.rest);
+                lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+                lines.on("line", forward);
+                process.stdin.on("end", stop);
             }
         }
-        else if (child) {
-            if (!child.stdin.write(line + "\n")) {
-                process.stdin.pause();
-                child.stdin.once("drain", () => process.stdin.resume());
-            }
-        }
-    });
+    }
+    catch (error) {
+        process.stderr.write(`Remote launch rejected: ${error.message}\n`);
+        process.exitCode = 1;
+        lines?.close();
+        process.stdin.destroy();
+    }
+    // A first line that ends at EOF instead of a newline leaves no input to wait for.
+    if (header.ended)
+        stop();
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)
     await runHost();

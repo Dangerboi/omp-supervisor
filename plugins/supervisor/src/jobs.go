@@ -28,6 +28,8 @@ type jobSummary struct {
 	MaxTime            string      `json:"max_time,omitempty"`
 	Deadline           string      `json:"deadline,omitempty"`
 
+	Sync map[string]any `json:"sync,omitempty"`
+
 	idempotencyScope string
 }
 
@@ -62,6 +64,7 @@ func (s *JobStore) retainedJobs(limit int, offset int64) retainedJobsPage {
 			IdempotencyKey:     job.IdempotencyKey,
 			idempotencyScope:   job.IdempotencyScope,
 			MaxTime:            job.MaxTime,
+			Sync:               job.syncViewLocked(),
 		}
 		if !job.Deadline.IsZero() {
 			row.Deadline = job.Deadline.UTC().Format(time.RFC3339)

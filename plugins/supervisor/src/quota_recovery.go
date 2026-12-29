@@ -19,8 +19,10 @@ const (
 	quotaResumePrompt = "The provider usage limit that interrupted this assignment has reset. Continue the assignment from where it stopped; do not redo work that is already complete."
 )
 
-type quotaResume struct {
-	job     *Job
+// workerAttach starts a worker for a job that already exists.
+type workerAttach struct {
+	job *Job
+	// attempt is the quota recovery this worker is for, 0 for the first worker of a prepared job.
 	attempt int
 	logPath string
 }
@@ -53,7 +55,7 @@ func (j *Job) quotaPausedLocked() bool {
 }
 
 func (j *Job) pauseForQuotaLocked(reset time.Time, cause string, now time.Time) bool {
-	if reset.IsZero() || j.Status != "running" || j.Backend != "" || !j.Steerable || j.SessionID == "" ||
+	if reset.IsZero() || j.Status != "running" || j.endingLocked() || j.Backend != "" || !j.Steerable || j.SessionID == "" ||
 		j.CaptureError != "" || j.QuotaRecoveries >= quotaRecoveryLimit || reset.After(now.Add(quotaWaitLimit)) ||
 		(!j.Deadline.IsZero() && !reset.Before(j.Deadline)) {
 		return false
@@ -125,7 +127,7 @@ func (s *JobStore) launchQuotaResume(j *Job) (int, error) {
 		j.mu.Unlock()
 		return 0, nil
 	}
-	resume := &quotaResume{job: j, attempt: j.Retry.RecoveryAttempt, logPath: j.LogPath}
+	resume := &workerAttach{job: j, attempt: j.Retry.RecoveryAttempt, logPath: j.LogPath}
 	spec := j.continuationSpecLocked()
 	caller := j.Caller
 	j.mu.Unlock()
@@ -141,20 +143,24 @@ func (s *JobStore) launchQuotaResume(j *Job) (int, error) {
 	}
 	spec.Prompt = quotaResumePrompt
 	spec.Caller = callerIdentity{Name: caller}
-	spec.resume = resume
+	spec.attach = resume
 	_, err := startJob(spec)
 	return resume.attempt, err
 }
 
-func (s *JobStore) attachQuotaResume(spec jobSpec, rules []modelRule, cmd *exec.Cmd, cancelFn context.CancelFunc, stdin io.WriteCloser, stdout io.ReadCloser, logFile, stderrFile *os.File) (*rpcChild, error) {
-	j := spec.resume.job
-	claimed, err := s.claimQuotaResume(j, spec.resume.attempt, cmd.Process.Pid, spec.Tools, rules)
+func (s *JobStore) attachWorker(spec jobSpec, rules []modelRule, cmd *exec.Cmd, cancelFn context.CancelFunc, stdin io.WriteCloser, stdout io.ReadCloser, logFile, stderrFile *os.File) (*rpcChild, error) {
+	j := spec.attach.job
+	claim := s.claimQuotaResume
+	if spec.attach.attempt == 0 {
+		claim = s.claimPreparedWorker
+	}
+	claimed, err := claim(j, spec.attach.attempt, cmd.Process.Pid, spec.Tools, rules)
 	var child *rpcChild
 	if err == nil {
 		j.mu.Lock()
-		if j.Status == "running" {
+		if j.Status == "running" && !j.endingLocked() {
 			j.cmd, j.cancelFn, j.monitorDone = cmd, cancelFn, make(chan struct{})
-			child = startRPCChild(s, j, stdin, stdout, logFile, spec.Prompt)
+			child = startRPCChild(s, j, stdin, stdout, logFile, spec.childPrompt())
 			j.rpc = child
 		} else {
 			err = fmt.Errorf("job %s ended while its continuation launched", j.ID)
@@ -169,7 +175,7 @@ func (s *JobStore) attachQuotaResume(spec jobSpec, rules []modelRule, cmd *exec.
 	cmd.Wait()
 	logFile.Close()
 	stderrFile.Close()
-	if claimed {
+	if claimed && spec.attach.attempt > 0 {
 		j.mu.Lock()
 		if j.Status == "running" && j.rpc == nil {
 			s.endAfterQuotaLocked(j, fmt.Sprintf("The automatic continuation after the provider quota reset could not start: %v", err))
@@ -227,6 +233,13 @@ func (s *JobStore) failQuotaResume(j *Job, attempt int, err error) {
 }
 
 func (s *JobStore) endAfterQuotaLocked(j *Job, report string) {
+	if j.Sync != nil {
+		j.Report, j.reportPinned = report, true
+		s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: 1})
+		j.mu.Unlock()
+		log.Printf("job %s: %s", j.ID, report)
+		return
+	}
 	j.Status, j.ExitCode = "error", 1
 	j.Report, j.reportPinned = report, true
 	if j.EndTime.IsZero() {
@@ -246,7 +259,7 @@ func (s *JobStore) restoreQuotaWait(j *Job) {
 	now := time.Now()
 	j.mu.Lock()
 	r := j.Retry
-	if j.Status != "running" || j.Backend != "" || r == nil || r.QuotaResetAtMs == 0 {
+	if j.Status != "running" || j.endingLocked() || j.Backend != "" || r == nil || r.QuotaResetAtMs == 0 {
 		j.mu.Unlock()
 		return
 	}
@@ -260,11 +273,15 @@ func (s *JobStore) restoreQuotaWait(j *Job) {
 		j.Retry = nil
 	case j.deadlinePassedLocked(now):
 		message := j.deadlineMessageLocked()
-		j.Status, j.ExitCode = "error", deadlineExpired
 		if j.Report == "" {
 			j.Report = message
 		}
 		j.deadlineMessage = message
+		if j.Sync != nil {
+			s.recordSyncEndLocked(j, syncEnd{Status: "error", ExitCode: deadlineExpired})
+			break
+		}
+		j.Status, j.ExitCode = "error", deadlineExpired
 		j.EndTime = now
 		j.Retry = nil
 	case r.recovery() || j.pauseForQuotaLocked(time.UnixMilli(r.QuotaResetAtMs), r.ErrorMessage, now):

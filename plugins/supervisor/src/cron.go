@@ -245,7 +245,7 @@ func cronJobFinished(jobID string) bool {
 	}
 	job.mu.RLock()
 	defer job.mu.RUnlock()
-	return job.Status != "running" || (job.Backend == "" && !job.quotaPausedLocked() && job.PID > 0 && !isProcessAlive(job.PID))
+	return job.Status != "running" || (job.Backend == "" && job.phaseLocked() == "" && !job.quotaPausedLocked() && job.PID > 0 && !isProcessAlive(job.PID))
 }
 
 func (s *CronStore) activeCountLocked() int {
@@ -744,6 +744,9 @@ func applyCronArgs(c *Cron, args map[string]any, now time.Time, creating bool) e
 		}
 		text, _ := v.(string)
 		return strings.TrimSpace(text), true
+	}
+	if args["sync"] != nil {
+		return fmt.Errorf("cron does not support sync: its runs would copy the repository with nobody to take the result. Start the job with run and sync instead")
 	}
 	if v, ok := str("name"); ok && v != "" {
 		c.Name = v
