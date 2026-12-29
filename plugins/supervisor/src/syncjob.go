@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	syncPreparing  = "preparing"
-	syncSetup      = "setup"
-	syncWorking    = "working"
-	syncCollecting = "collecting"
+	syncPreparing    = "preparing"
+	syncSetup        = "setup"
+	syncWorking      = "working"
+	syncReconnecting = "reconnecting"
+	syncCollecting   = "collecting"
 
 	syncPromptPrefix = "You are working in a copy of the repository, made for this job. Uncommitted work is brought back to the original by itself when you finish, so do not push."
 )
@@ -88,6 +89,17 @@ type jobSync struct {
 	Error        string   `json:"error,omitempty"`
 	// Discard marks a job that never ran and still has a snapshot or host checkout to remove.
 	Discard bool `json:"discard,omitempty"`
+	// Attempts and LastError describe the current reconnect.
+	Attempts  int    `json:"attempts,omitempty"`
+	LastError string `json:"last_error,omitempty"`
+	// Resumes counts the resumes since the agent last finished a tool step.
+	Resumes int `json:"resumes,omitempty"`
+	// Resume is the session a resumed omp was asked for, until its state names it.
+	Resume string `json:"resume,omitempty"`
+	// Unsent is the prompt of the current launch until omp acknowledges it.
+	Unsent string `json:"unsent,omitempty"`
+	// HostLive marks that the host may still run this job's omp: it is stopped before collecting.
+	HostLive bool `json:"host_live,omitempty"`
 
 	cancel   context.CancelFunc
 	launched chan struct{}
@@ -166,6 +178,9 @@ func (j *Job) syncViewLocked() map[string]any {
 	}
 	if st.Changed != nil {
 		view["changed"] = *st.Changed
+	}
+	if st.Phase == syncReconnecting {
+		view["attempts"], view["last_error"] = st.Attempts, st.LastError
 	}
 	if len(st.Warnings) > 0 {
 		view["warnings"] = append([]string(nil), st.Warnings...)
@@ -419,6 +434,12 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 		}
 		j.finishCaptureLocked()
 	}
+	if st.Phase == syncReconnecting {
+		if st.cancel != nil {
+			st.cancel()
+		}
+		j.finishCaptureLocked()
+	}
 	st.Pending, st.Phase = &end, syncCollecting
 	if preparing {
 		st.Discard = true
@@ -442,15 +463,44 @@ func (s *JobStore) endSyncLocked(j *Job, end syncEnd) {
 	}
 }
 
-// syncExitedLocked ends a synced job whose connection closed. An exit without a finished turn is
-// never a success.
+// syncExitedLocked takes over a synced job whose ssh process exited. A lost connection is
+// reconnected; any other exit without a finished turn is never a success.
 func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string) {
-	if j.Status != "running" || j.Sync.Pending != nil {
+	if j.Status != "running" {
+		return
+	}
+	lost := j.CaptureError == "" && connectionLost(exitErr)
+	if j.Sync.Pending != nil {
+		// A connection that did not end by itself says nothing about the host's omp.
+		if lost && exitErr != nil {
+			j.Sync.HostLive = true
+		}
+		return
+	}
+	if lost {
+		if j.rpc != nil {
+			reset, cause := j.rpc.quotaWait()
+			if j.pauseForQuotaLocked(reset, cause, time.Now()) {
+				j.Sync.HostLive = true
+				s.releasePausedWorkerLocked(j)
+				return
+			}
+		}
+		why := "it closed before the agent finished"
+		var exit *exec.ExitError
+		if errors.As(exitErr, &exit) {
+			why = exitErr.Error()
+			// ssh answers 255 for itself, and says why in its last line.
+			if exit.ExitCode() == 255 {
+				said := stderrTail(j.LogPath+".stderr", hostMessageLimit)
+				why = firstNonEmpty(said[strings.LastIndexByte(said, '\n')+1:], why)
+			}
+		}
+		s.loseConnectionLocked(j, hostText(fmt.Sprintf("the connection to %s was lost: %s", j.Machine, why)))
 		return
 	}
 	end := syncEnd{Status: "error", ExitCode: -1}
-	switch {
-	case exitErr != nil:
+	if exitErr != nil {
 		var exit *exec.ExitError
 		if errors.As(exitErr, &exit) {
 			end.ExitCode = exit.ExitCode()
@@ -458,12 +508,6 @@ func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string
 		if j.Report == "" {
 			j.Report = startupFailure
 		}
-	case j.CaptureError == "":
-		reason := fmt.Sprintf("The connection to %s closed before the agent finished, so the job did not succeed. Its work is collected; steer the job to continue it.", j.Machine)
-		if j.Report != "" {
-			reason += "\n\nLast output:\n" + j.Report
-		}
-		j.Report, j.reportPinned = reason, true
 	}
 	s.endSyncLocked(j, end)
 }
@@ -525,6 +569,10 @@ func (s *JobStore) stopSyncAgent(j *Job) {
 			return
 		case <-time.After(grace):
 		}
+		// Killing ssh does not end the omp it started.
+		j.mu.Lock()
+		j.Sync.HostLive = true
+		j.mu.Unlock()
 	}
 	stopProcessGroup(pid)
 	if cancelFn != nil {
@@ -624,6 +672,15 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 	if target == nil {
 		return result, fmt.Errorf("machine %s is no longer configured as a remote host", machine)
 	}
+	if st.HostLive {
+		if err := stopHostAgent(ctx, target, st.CheckoutID); err != nil {
+			return result, err
+		}
+		st.HostLive = false
+		j.mu.Lock()
+		j.Sync.HostLive = false
+		j.mu.Unlock()
+	}
 	root := st.Root
 	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
 		// A linked worktree can be removed while its job runs; the repository keeps the refs.
@@ -696,10 +753,25 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 	if pending := j.Sync.Pending; pending != nil && pending.Status == "canceled" {
 		j.Sync.Error = fmt.Sprintf("Canceled again before the work was collected. It is still on %s in %s.", j.Machine, j.Sync.Checkout)
 		cancel, child, monitor := j.Sync.cancel, j.rpc, j.monitorDone
+		live, machine, checkoutID := j.Sync.HostLive, j.Machine, j.Sync.CheckoutID
 		j.settleSyncLocked()
 		j.mu.Unlock()
 		if cancel != nil {
 			cancel()
+		}
+		if live {
+			// The canceled collection may not have stopped the host's omp.
+			goSync(func() {
+				ctx, done := context.WithTimeout(context.Background(), time.Minute)
+				defer done()
+				target, err := resolveRemoteMachine(machine)
+				if err == nil && target != nil {
+					err = stopHostAgent(ctx, target, checkoutID)
+				}
+				if err != nil {
+					log.Printf("job %s: omp may still be running on %s: %v", j.ID, machine, err)
+				}
+			})
 		}
 		if child != nil {
 			child.close()
@@ -732,6 +804,10 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 func (s *JobStore) recoverSync(j *Job) {
 	j.mu.Lock()
 	phase := j.phaseLocked()
+	if j.Status == "running" && (phase == syncWorking || phase == syncReconnecting || phase == syncCollecting) {
+		// This hub did not see how the connection ended.
+		j.Sync.HostLive = true
+	}
 	if j.Status != "running" || phase != syncPreparing && phase != syncSetup {
 		j.mu.Unlock()
 		return
@@ -766,29 +842,9 @@ func (s *JobStore) resumeSyncJobs() {
 		default:
 			s.armDeadlineLocked(j)
 			if !j.quotaPausedLocked() {
-				goSync(func() { s.watchRecoveredSync(j) })
+				s.loseConnectionLocked(j, "the Supervisor restarted")
 			}
 		}
 		j.mu.Unlock()
-	}
-}
-
-// watchRecoveredSync waits out an ssh process that outlived the previous hub.
-func (s *JobStore) watchRecoveredSync(j *Job) {
-	for {
-		j.mu.Lock()
-		if j.Status != "running" || j.Sync.Pending != nil || j.quotaPausedLocked() || j.deadlinePassedLocked(time.Now()) {
-			j.mu.Unlock()
-			return
-		}
-		if !isProcessAlive(j.PID) {
-			j.PID = 0
-			j.Report = fmt.Sprintf("The Supervisor restarted and lost the connection to %s before the agent finished. Its work is collected; steer the job to continue it.", j.Machine)
-			s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})
-			j.mu.Unlock()
-			return
-		}
-		j.mu.Unlock()
-		time.Sleep(syncRetryDelay)
 	}
 }

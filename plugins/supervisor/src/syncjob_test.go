@@ -683,16 +683,6 @@ func TestHubRestartDuringASyncedJob(t *testing.T) {
 			t.Fatalf("result: %v", result)
 		}
 	})
-	t.Run("working with a dead process", func(t *testing.T) {
-		e := newSyncEnv(t)
-		job := e.run("[write kept.txt] [hold]")
-		e.held(job, 1)
-		reloaded := e.restart(job)
-		result := e.final(reloaded)
-		if result["status"] != "error" || !strings.Contains(result["report"].(string), "restarted") || e.branchFile(job, "kept.txt") != "kept.txt" {
-			t.Fatalf("result: %v", result)
-		}
-	})
 }
 
 func TestContinuingASyncedJobReusesItsCheckout(t *testing.T) {
@@ -782,6 +772,9 @@ func TestSyncIsRefusedBeforeAnythingIsTouched(t *testing.T) {
 		} else {
 			backendFactories["fake"] = setup
 		}
+		backendCacheMu.Lock()
+		backendCache = map[string]agentBackend{}
+		backendCacheMu.Unlock()
 	})
 	config := os.Getenv("SUPERVISOR_REMOTE_MACHINES_FILE")
 	machines, err := json.Marshal(map[string]remoteMachine{e.host.Alias: {SSHHost: e.host.Alias, Command: "omp-rpc-host", Home: e.host.Home}, "cloud": {Kind: "fake"}})

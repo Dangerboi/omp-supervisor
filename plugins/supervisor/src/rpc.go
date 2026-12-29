@@ -309,6 +309,10 @@ func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.Re
 	if job.captureDone == nil {
 		job.captureDone = make(chan struct{})
 	}
+	synced := job.Sync != nil
+	if synced {
+		job.Sync.Unsent = prompt
+	}
 	c := &rpcChild{
 		stdin:        stdin,
 		pending:      make(map[string]chan rpcFrame),
@@ -345,6 +349,26 @@ func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.Re
 			log.Printf("job %s: set_event_filter delta unsupported, continuing in full mode: %v", job.ID, err)
 		}
 		c.subscribeSubagents()
+		if synced {
+			job.mu.RLock()
+			resumed := job.Sync.Resume != ""
+			job.mu.RUnlock()
+			store.save(job)
+			if resumed {
+				// The session is checked before the prompt: a forked one must not work on it.
+				if _, err := c.getState(); err != nil {
+					log.Printf("job %s: get_state of the resumed session failed: %v", job.ID, err)
+					c.close()
+					return
+				}
+				job.mu.RLock()
+				ended := job.Status != "running" || job.endingLocked()
+				job.mu.RUnlock()
+				if ended {
+					return
+				}
+			}
+		}
 		if _, err := c.command(c.promptCommand(prompt, job.Source), rpcAckTimeout, true); err != nil {
 			log.Printf("job %s: initial RPC prompt failed: %v", job.ID, err)
 			c.close()
@@ -614,7 +638,10 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 		return
 	}
 	c.job.mu.Lock()
-	metadataChanged := c.job.observeExecutionLocked(frame)
+	metadataChanged := false
+	if c.job.Sync == nil || !c.store.forkedSessionLocked(c.job, frame) {
+		metadataChanged = c.job.observeExecutionLocked(frame)
+	}
 	guard := ""
 	if metadataChanged {
 		guard = c.job.guardModelLocked()
@@ -713,6 +740,9 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 			c.job.Retry = nil
 			persistRetry = true
 		}
+		if frame.Type == "tool_execution_end" && c.job.Sync != nil {
+			c.job.Sync.Resumes = 0
+		}
 		c.job.mu.Unlock()
 	}
 	if persistRetry && c.store != nil {
@@ -736,7 +766,19 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 		c.mu.Lock()
 		ch := c.pending[frame.ID]
 		delete(c.pending, frame.ID)
+		accepted := frame.ID != "" && frame.ID == c.initialPromptID && frame.Success != nil && *frame.Success
 		c.mu.Unlock()
+		if accepted {
+			c.job.mu.Lock()
+			accepted = c.job.Sync != nil && c.job.Sync.Unsent != ""
+			if accepted {
+				c.job.Sync.Unsent = ""
+			}
+			c.job.mu.Unlock()
+			if accepted && c.store != nil {
+				c.store.save(c.job)
+			}
+		}
 		if ch != nil {
 			ch <- frame
 		}
@@ -1463,6 +1505,8 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 		return nil, fmt.Errorf("job %s is still preparing its checkout on the host; send the message again once status shows sync.phase working", jobID)
 	case syncSetup:
 		return nil, fmt.Errorf("job %s is still running setup on the host; send the message again once status shows sync.phase working", jobID)
+	case syncReconnecting:
+		return nil, fmt.Errorf("job %s lost the connection to its host and is reconnecting; send the message again once status shows sync.phase working", jobID)
 	case syncCollecting:
 		return nil, fmt.Errorf("job %s's agent has finished and its work is being collected; send the message again once the job is final, which continues it in the same checkout", jobID)
 	}

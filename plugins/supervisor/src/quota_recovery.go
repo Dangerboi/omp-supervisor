@@ -25,6 +25,8 @@ type workerAttach struct {
 	// attempt is the quota recovery this worker is for, 0 for the first worker of a prepared job.
 	attempt int
 	logPath string
+	// reconnect marks the worker that resumes a synced job after its connection was lost.
+	reconnect bool
 }
 
 func frameQuotaResetAt(frame rpcFrame, now time.Time) time.Time {
@@ -151,7 +153,10 @@ func (s *JobStore) launchQuotaResume(j *Job) (int, error) {
 func (s *JobStore) attachWorker(spec jobSpec, rules []modelRule, cmd *exec.Cmd, cancelFn context.CancelFunc, stdin io.WriteCloser, stdout io.ReadCloser, logFile, stderrFile *os.File) (*rpcChild, error) {
 	j := spec.attach.job
 	claim := s.claimQuotaResume
-	if spec.attach.attempt == 0 {
+	switch {
+	case spec.attach.reconnect:
+		claim = s.claimReconnect
+	case spec.attach.attempt == 0:
 		claim = s.claimPreparedWorker
 	}
 	claimed, err := claim(j, spec.attach.attempt, cmd.Process.Pid, spec.Tools, rules)
@@ -160,6 +165,12 @@ func (s *JobStore) attachWorker(spec jobSpec, rules []modelRule, cmd *exec.Cmd, 
 		j.mu.Lock()
 		if j.Status == "running" && !j.endingLocked() {
 			j.cmd, j.cancelFn, j.monitorDone = cmd, cancelFn, make(chan struct{})
+			// The lost worker closed the stream; this one opens it again.
+			select {
+			case <-j.captureDone:
+				j.captureDone = nil
+			default:
+			}
 			child = startRPCChild(s, j, stdin, stdout, logFile, spec.childPrompt())
 			j.rpc = child
 		} else {

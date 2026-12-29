@@ -577,6 +577,13 @@ function collectCheckout(paths, request, bundleFile) {
     }
     return { type: "sync_collect", commit, committed_leftovers: committed, changed, extras, bytes, warnings };
 }
+// The checkout's id, once its marker says it belongs to the hub that asks.
+function ownedJob(paths, request) {
+    const jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
+    if (readMarker(paths.marker(jobId))?.hub_id !== hubId)
+        throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} from this hub.`);
+    return jobId;
+}
 function removeCheckout(paths, request) {
     const jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
     const markerFile = paths.marker(jobId), checkout = paths.checkout(jobId);
@@ -599,6 +606,7 @@ function removeCheckout(paths, request) {
     }
     fs.rmSync(markerFile, { force: true });
     fs.rmSync(execRecord(paths, jobId), { force: true });
+    fs.rmSync(runRecord(paths, jobId), { force: true });
     return { type: "sync_remove", removed: true };
 }
 function send(data) {
@@ -670,6 +678,13 @@ const SYNC_OPS = {
     async exec(request, context) {
         await runExec(request, context);
     },
+    async job_state(request, { home, paths }) {
+        await sendReply({ type: "job_state", ...runState(ownedJob(paths, request), home) });
+    },
+    async job_stop(request, { paths }) {
+        const record = readMarker(runRecord(paths, ownedJob(paths, request)));
+        await sendReply({ type: "job_stop", stopped: !record || await stopRun(record) });
+    },
 };
 async function runSyncOp(request, context) {
     process.stdout.on("error", () => { });
@@ -719,7 +734,7 @@ export async function runHost() {
     const home = os.homedir();
     const binary = process.env.OMP_BIN || (process.platform === "win32"
         ? path.join(home, "AppData", "Local", "omp", "omp.exe") : path.join(home, ".local", "bin", "omp"));
-    let lines, child, deadline, killTimer, closing = false, timedOut = false;
+    let lines, child, run, deadline, killTimer, closing = false, timedOut = false;
     const stop = () => {
         if (closing)
             return;
@@ -799,6 +814,18 @@ export async function runHost() {
             }
             if (!fs.statSync(options.cwd).isDirectory())
                 throw new Error("Working directory is not a directory");
+            if (input.job_id !== undefined) {
+                const paths = hostPaths(home);
+                const record = runRecord(paths, ownedJob(paths, input));
+                const earlier = readMarker(record);
+                // A connection lost unnoticed leaves the earlier omp on this session.
+                if (earlier && !await stopRun(earlier))
+                    throw new HostError("busy", "An earlier omp of this job is still running on the host and did not stop.");
+                if (closing)
+                    return;
+                run = newRun(record, input.session_id, () => closing);
+                process.on("SIGHUP", stop);
+            }
             let overlayDir = "";
             if (options.config) {
                 overlayDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rpc-host-"));
@@ -815,10 +842,15 @@ export async function runHost() {
             } };
             process.on("exit", dropOverlay);
             const env = childEnv({ ...process.env, ...envFileValues(input.env_file, home) });
-            child = spawn(binary, options.args, { cwd: options.cwd, env, stdio: ["pipe", "pipe", "inherit"], detached: process.platform !== "win32", windowsHide: true });
-            child.stdout.pipe(process.stdout);
+            if (run)
+                env[RUN_MARKER] = run.token;
+            child = spawn(binary, options.args, { cwd: options.cwd, env, stdio: ["pipe", "pipe", run ? "pipe" : "inherit"], detached: process.platform !== "win32", windowsHide: true });
+            if (run)
+                run.attach(child);
+            else
+                child.stdout.pipe(process.stdout);
             child.on("error", error => { process.stderr.write(`OMP launch failed: ${error.message}\n`); process.exitCode = 1; lines?.close(); process.stdin.destroy(); clearTimeout(deadline); });
-            child.on("exit", code => { clearTimeout(deadline); clearTimeout(killTimer); lines?.close(); process.stdin.destroy(); process.exitCode = timedOut ? 124 : code ?? 1; });
+            child.on("exit", code => { clearTimeout(deadline); clearTimeout(killTimer); lines?.close(); process.stdin.destroy(); process.exitCode = timedOut ? 124 : code ?? 1; run?.ended(process.exitCode); });
             child.stdin.on("error", stop);
             deadline = setTimeout(() => { timedOut = true; process.stderr.write("Remote agent deadline exceeded\n"); stop(); }, options.timeout);
             if (!header.ended) {
@@ -1052,10 +1084,234 @@ function changedTracked(checkout) {
     const names = run.status === 0 ? run.stdout.split("\0").filter(Boolean) : [];
     return names.length > 10 ? [...names.slice(0, 10), `and ${names.length - 10} more`] : names;
 }
+const RUN_MARKER = "OMP_SUPERVISOR_RUN";
+// omp keeps a frame under 1 MiB and cuts a larger one into chunks, so a line past this is not a frame.
+const WATCH_LINE_LIMIT = 4 * 1024 * 1024;
+const WATCH_TEXT_LIMIT = 64 * 1024;
+const STALL_LIMIT = 120000;
+const WATCHED_FRAMES = new Set(["agent_start", "agent_end", "message_end", "prompt_result", "response", "rpc_chunk"]);
+function runRecord(paths, jobId) {
+    return path.join(paths.root, "jobs", `${jobId}.run.json`);
+}
+// The start time tells a process from a later one that got its id; a zombie has none.
+function processStart(pid) {
+    if (process.platform === "linux") {
+        try {
+            const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+            const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+            return fields[0] === "Z" ? "" : fields[19];
+        }
+        catch {
+            return "";
+        }
+    }
+    const run = process.platform === "win32"
+        ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid}).StartTime.ToFileTimeUtc()`], { encoding: "utf8", timeout: 10000, windowsHide: true })
+        : spawnSync("ps", ["-o", "stat=,lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 10000 });
+    const said = run.status === 0 ? run.stdout.trim() : "";
+    if (process.platform === "win32")
+        return said;
+    return said.startsWith("Z") ? "" : said.replace(/^\S+\s+/, "");
+}
+function sameProcess(pid, start) {
+    return Number.isSafeInteger(pid) && pid > 1 && Boolean(start) && processStart(pid) === start;
+}
+function runEntry(record) {
+    const entry = `${RUN_MARKER}=${record?.token}`;
+    return MARKER_ENTRY.test(entry) ? entry : "";
+}
+// What the host knows about the omp it last started for a checkout.
+export function runState(jobId, home = os.homedir()) {
+    const record = HOST_ID.test(jobId) ? readMarker(runRecord(hostPaths(home), jobId)) : undefined;
+    const entry = runEntry(record);
+    if (!entry)
+        return { state: "unknown" };
+    const running = () => sameProcess(record.launcher, record.launcher_start) || sameProcess(record.omp, record.omp_start) || markedProcesses(entry).length > 0;
+    const { session_id, report, stop_reason, error, exit_code } = record;
+    return { state: record.finished ? "finished" : running() ? "running" : "stopped", session_id, report, stop_reason, error, exit_code };
+}
+// Ends the launcher and omp of a record, and reports whether nothing of them is left.
+async function stopRun(record) {
+    const entry = runEntry(record);
+    if (!entry)
+        return true;
+    const launcher = () => sameProcess(record.launcher, record.launcher_start);
+    const omp = () => sameProcess(record.omp, record.omp_start);
+    const left = async (milliseconds) => {
+        for (let waited = 0; waited < milliseconds && launcher(); waited += 100)
+            await new Promise(resolve => setTimeout(resolve, 100));
+        return launcher();
+    };
+    const signal = name => {
+        try {
+            process.kill(record.launcher, name);
+        }
+        catch { }
+    };
+    // The launcher first: it ends omp the way it does when the hub closes the connection.
+    if (launcher()) {
+        if (process.platform === "win32")
+            await killTree(record.launcher);
+        else {
+            signal("SIGTERM");
+            if (await left(8000))
+                signal("SIGKILL");
+        }
+    }
+    if (omp())
+        await killTree(record.omp);
+    const unmarked = await stopMarked(entry);
+    return unmarked && !await left(2000) && !omp();
+}
+function assistantText(message) {
+    return messageText(message.content).slice(0, WATCH_TEXT_LIMIT);
+}
+// Follows omp's frames as they pass and keeps the session id and the last finished turn in the record.
+function frameWatcher(record, save, stopping) {
+    let parts = [], size = 0, skipping = false, endChunk = "", report = "", stopReason = "", failure = "";
+    const note = message => {
+        if (message?.role !== "assistant")
+            return;
+        report = assistantText(message) || report;
+        stopReason = message.stopReason || "";
+        failure = stopReason === "error" || stopReason === "aborted"
+            ? String(message.errorMessage || `Inference ended with ${stopReason}`).slice(0, WATCH_TEXT_LIMIT) : "";
+    };
+    const finish = () => {
+        // A turn cut off because the launcher is ending omp did not finish.
+        if (stopReason === "aborted" && stopping())
+            return;
+        Object.assign(record, { finished: true, report, stop_reason: stopReason, error: failure });
+        save();
+    };
+    const line = bytes => {
+        // The first type is the frame's own; message_update, the bulk of the stream, is skipped unparsed.
+        const type = /"type":"([a-z_]+)"/.exec(bytes.toString("latin1", 0, 160))?.[1];
+        if (!WATCHED_FRAMES.has(type) || type === "response" && !bytes.includes('"get_state"'))
+            return;
+        let frame;
+        try {
+            frame = JSON.parse(bytes.toString("utf8"));
+        }
+        catch {
+            return;
+        }
+        if (type === "rpc_chunk") {
+            const data = () => Buffer.from(String(frame.data), "base64");
+            if (frame.index === 0 && data().subarray(0, 64).includes('"type":"agent_end"'))
+                endChunk = frame.chunkId;
+            if (endChunk && frame.chunkId === endChunk && frame.index === frame.count - 1) {
+                endChunk = "";
+                if (!data().includes('"isTerminal":false'))
+                    finish();
+            }
+        }
+        else if (type === "response") {
+            const id = frame.command === "get_state" ? frame.data?.sessionId : "";
+            if (typeof id === "string" && id && id !== record.session_id) {
+                record.session_id = id;
+                save();
+            }
+        }
+        else if (type === "agent_start") {
+            stopReason = failure = "";
+            record.finished = false;
+            save();
+        }
+        else if (type === "message_end")
+            note(frame.message);
+        else if (type === "agent_end") {
+            if (frame.isTerminal === false)
+                return;
+            note(Array.isArray(frame.messages) ? frame.messages.findLast(message => message?.role === "assistant") : undefined);
+            finish();
+        }
+        else if (frame.status === "error") {
+            stopReason = "error";
+            failure = String(typeof frame.error === "string" ? frame.error : JSON.stringify(frame.error) ?? "Initial prompt failed").slice(0, WATCH_TEXT_LIMIT);
+            finish();
+        }
+    };
+    return chunk => {
+        let from = 0;
+        for (let at; (at = chunk.indexOf(10, from)) >= 0; from = at + 1) {
+            if (!skipping) {
+                const tail = chunk.subarray(from, at);
+                line(size ? Buffer.concat([...parts, tail]) : tail);
+            }
+            parts = [];
+            size = 0;
+            skipping = false;
+        }
+        if (skipping || from >= chunk.length)
+            return;
+        parts.push(chunk.subarray(from));
+        size += chunk.length - from;
+        if (size > WATCH_LINE_LIMIT) {
+            parts = [];
+            size = 0;
+            skipping = true;
+        }
+    };
+}
+// The marker and record of one launch. omp's output goes on to the hub as it is; a hub that stops
+// reading, or is gone, does not stop the record.
+function newRun(file, sessionId = "", stopping) {
+    const token = randomBytes(16).toString("hex");
+    const record = { token, launcher: process.pid, launcher_start: processStart(process.pid), session_id: sessionId };
+    writeMarker(file, record);
+    const save = () => {
+        try {
+            // A later launch of this job takes the record over.
+            if (readMarker(file)?.token === token)
+                writeMarker(file, record);
+        }
+        catch (error) {
+            process.stderr.write(`Run record not written: ${error.message}\n`);
+        }
+    };
+    const watch = frameWatcher(record, save, stopping);
+    let lost = false, stall, closed;
+    const attach = child => {
+        const drop = () => {
+            lost = true;
+            clearTimeout(stall);
+            child.stdout.resume();
+        };
+        process.stdout.on("error", drop);
+        process.stderr.on("error", () => { });
+        child.stdout.on("data", chunk => {
+            watch(chunk);
+            if (lost || process.stdout.write(chunk))
+                return;
+            child.stdout.pause();
+            stall = setTimeout(drop, Number(process.env.OMP_SUPERVISOR_STALL_MS) || STALL_LIMIT);
+            process.stdout.once("drain", () => { clearTimeout(stall); child.stdout.resume(); });
+        });
+        child.stderr.on("data", chunk => {
+            if (process.stderr.writableLength < 1024 * 1024)
+                process.stderr.write(chunk);
+        });
+        closed = new Promise(resolve => child.on("close", resolve));
+        if (child.pid) {
+            record.omp = child.pid;
+            record.omp_start = processStart(child.pid);
+            save();
+        }
+    };
+    const ended = async (code) => {
+        record.exit_code = code;
+        save();
+        // What the agent left in the background ends with it.
+        await Promise.all([stopMarked(`${RUN_MARKER}=${token}`), closed]);
+        // Output that never reached the hub makes this a lost connection, whatever omp's exit code.
+        if (lost)
+            process.exit(255);
+    };
+    return { token, attach, ended };
+}
 async function runExec(request, { home, header, paths }) {
-    const jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
-    if (readMarker(paths.marker(jobId))?.hub_id !== hubId)
-        throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} from this hub.`);
+    const jobId = ownedJob(paths, request);
     const checkout = paths.checkout(jobId);
     if (!lstat(checkout)?.isDirectory())
         throw new HostError("unknown_checkout", `The checkout ${checkout} is gone.`);

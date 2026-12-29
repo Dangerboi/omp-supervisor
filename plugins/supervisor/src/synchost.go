@@ -381,6 +381,51 @@ func hostSyncCollect(ctx context.Context, target *remoteMachine, repoKey, jobID,
 	return collected, err
 }
 
+// hostRun is what the host recorded about the omp it last started for a checkout.
+type hostRun struct {
+	State      string `json:"state"`
+	SessionID  string `json:"session_id"`
+	Report     string `json:"report"`
+	StopReason string `json:"stop_reason"`
+	Error      string `json:"error"`
+}
+
+// hostRunCall sends an op that names one job's run.
+func hostRunCall(ctx context.Context, target *remoteMachine, op, jobID string, answer func(line []byte, rest io.Reader) error) error {
+	hub, err := hubID()
+	if err != nil {
+		return err
+	}
+	request := struct {
+		Op    string `json:"op"`
+		JobID string `json:"job_id"`
+		HubID string `json:"hub_id"`
+	}{op, jobID, hub}
+	return hostCall(ctx, target, op, request, nil, answer)
+}
+
+func hostJobState(ctx context.Context, target *remoteMachine, jobID string) (hostRun, error) {
+	const op = "job_state"
+	var run hostRun
+	err := hostRunCall(ctx, target, op, jobID, func(line []byte, _ io.Reader) error {
+		return hostReply(op, line, &run, func() bool {
+			return slices.Contains([]string{"running", "finished", "stopped", "unknown"}, run.State)
+		})
+	})
+	return run, err
+}
+
+func hostJobStop(ctx context.Context, target *remoteMachine, jobID string) (bool, error) {
+	const op = "job_stop"
+	var reply struct {
+		Stopped *bool `json:"stopped"`
+	}
+	err := hostRunCall(ctx, target, op, jobID, func(line []byte, _ io.Reader) error {
+		return hostReply(op, line, &reply, func() bool { return reply.Stopped != nil })
+	})
+	return err == nil && *reply.Stopped, err
+}
+
 func hostSyncRemove(ctx context.Context, target *remoteMachine, jobID string) error {
 	const op = "sync_remove"
 	hub, err := hubID()
