@@ -182,6 +182,88 @@ function readOmpSupervisorMcpUrl(pi) {
     }
     return "";
 }
+const AGENT_PROMPT_MAX_BYTES = 256 * 1024;
+
+// The definition `task` would run under this name, as the fields a job on another host takes.
+async function remoteAgentDefinition(pi, ctx, name, params) {
+    const refuse = text => ({ error: `${text} Nothing was sent.` });
+    let discovery, resolver, taskSettings;
+    try {
+        [discovery, resolver, taskSettings] = await Promise.all([
+            import("@oh-my-pi/pi-coding-agent/task/discovery"),
+            import("@oh-my-pi/pi-coding-agent/config/model-resolver"),
+            import("@oh-my-pi/pi-coding-agent/task/settings"),
+        ]);
+    } catch (error) {
+        return refuse(`agent needs omp's own agent discovery, and this omp does not offer it to extensions (${errorMessage(error)}). Update omp, or spawn without agent.`);
+    }
+    const settings = pi.pi.Settings.instance;
+    const disabled = taskSettings.cfgTaskDisabledAgents.get(settings);
+    const agents = (await discovery.discoverAgents(ctx.cwd || process.cwd())).agents;
+    const agent = agents.find(candidate => candidate.name === name);
+    if (!agent || disabled.includes(name)) {
+        const found = agents.map(candidate => candidate.name).filter(candidate => !disabled.includes(candidate)).join(", ") || "none";
+        return refuse(`${agent ? `Agent "${name}" is disabled by task.disabledAgents` : `No agent is named "${name}"`}. Found: ${found}.`);
+    }
+    const needs = [
+        agent.mcp?.length && `MCP servers (mcp: ${agent.mcp.join(", ")})`,
+        agent.autoloadSkills?.length && `preloaded skills (autoloadSkills: ${agent.autoloadSkills.join(", ")})`,
+        agent.skills && "a skill allowlist (skills)",
+    ].filter(Boolean);
+    if (needs.length) return refuse(`Agent "${name}" needs what a remote job cannot have: ${needs.join("; ")}. Use it with task, or remove that from its definition.`);
+    if (Buffer.byteLength(agent.systemPrompt) > AGENT_PROMPT_MAX_BYTES)
+        return refuse(`The system prompt of agent "${name}" is ${Buffer.byteLength(agent.systemPrompt)} bytes, over the limit of 256 KB (${AGENT_PROMPT_MAX_BYTES} bytes).`);
+
+    let model = params.model?.trim();
+    let level = model ? resolver.extractExplicitThinkingSelector(model, settings) : undefined;
+    if (!model) {
+        const current = ctx.models.current();
+        const overrides = taskSettings.cfgTaskAgentModelOverrides.get(settings);
+        const { patterns } = resolver.resolveAgentModelSelection({
+            settingsOverride: Object.hasOwn(overrides, name) ? overrides[name] : undefined,
+            agentModel: agent.model,
+            settings,
+            activeModelPattern: current ? resolver.formatModelStringWithRouting(current) : undefined,
+        });
+        for (const pattern of patterns) {
+            const found = ctx.models.resolve(pattern);
+            if (!found) continue;
+            model = resolver.formatModelStringWithRouting(found);
+            level = resolver.extractExplicitThinkingSelector(pattern, settings);
+            break;
+        }
+        if (!model) return refuse(`No model of this session matches ${patterns.join(", ") || "the session fallback"} for agent "${name}". Pass model.`);
+    }
+
+    // The tool list a `task` child of this definition gets (omp's task/executor.ts).
+    let tools = agent.tools?.filter(tool => tool !== "yield");
+    if (tools) {
+        if (agent.spawns !== undefined && !tools.includes("task")) tools.push("task");
+        if (tools.includes("exec")) tools = [...new Set([...tools.filter(tool => tool !== "exec"), "eval", "bash"])];
+        if (!tools.includes("wait") && (tools.includes("task") || tools.includes("bash"))) tools.push("wait");
+    }
+    const dropped = [
+        (agent.output !== undefined || agent.structured) && "its output schema (the job reports in plain text)",
+        agent.readSummarize === false && "readSummarize: false",
+        agent.memory !== undefined && "memory",
+        agent.prewalk && "prewalk",
+        agent.advisor && "advisor",
+    ].filter(Boolean);
+    return {
+        definition: {
+            name,
+            system_prompt: agent.systemPrompt,
+            tools,
+            model,
+            thinking: params.thinking?.trim() || level || agent.thinkingLevel,
+            spawns: agent.spawns ?? [],
+            source: agent.source,
+            omp_version: pi.pi.VERSION,
+        },
+        warnings: dropped.length ? [`agent ${name}: not carried to the remote job: ${dropped.join(", ")}`] : [],
+    };
+}
+
 const HUB_JOBS_PAGE_LIMIT = 200;
 const HUB_JOBS_MAX_PAGES = 10;
 
@@ -1284,7 +1366,7 @@ const REMOTE_DESCRIPTION = [
     "",
     "Ops:",
     "- `machines`: configured launch targets; each row's `id` is the exact `spawn.machine` selector. `models`: optional `machine`, `query`, `limit`: that host's roles, fallback chains and model ids.",
-    "- `spawn`: `message` is the task. Optional `name` (display only), `machine`, `cwd`, `model`, `thinking`, `fallback`, `maxTime` (default 6h), `sessionId` to resume, `sync` (run on a snapshot of your repo). Returns the `sub_` job id. A concrete `model` runs only that model unless `fallback` says otherwise (`chain` = destination chains, or a comma-separated selector list); a job that switches to any other model is stopped with termination_reason model_guard.",
+    "- `spawn`: `message` is the task. Optional `name` (display only), `machine`, `cwd`, `model`, `thinking`, `fallback`, `maxTime` (default 6h), `sessionId` to resume, `sync` (run on a snapshot of your repo), `agent` (with `sync`: run as that `task` agent). Returns the `sub_` job id. A concrete `model` runs only that model unless `fallback` says otherwise (`chain` = destination chains, or a comma-separated selector list); a job that switches to any other model is stopped with termination_reason model_guard.",
     "- Spawn a wave's jobs back to back with the same `wave` name; their results then arrive as one follow-up.",
     "- `status` / `result` / `events`: `to` is the exact `sub_` id; `events` takes `after` and `limit`. `cancel`: `to` kills a running job; `scheduleId` instead drops a queued follow-up.",
     "- `subagents`: the subagents a job started itself, nested ones included. `to` + `action` list (default; still works after the job ended) | read (`subagentId`; pass `next` back as `after` for the next page) | steer (`subagentId` + `message`) | cancel (`subagentId`; stops that subagent, the job goes on). Look only when you need to.",
@@ -1340,6 +1422,7 @@ function createRemoteTool(pi, tracker, identity) {
         machine: str("spawn/models/session/machines: exact id from machines; omitted means the default launch target"),
         cwd: str("spawn/schedule: working directory on the destination (spawn with sync: a directory of your repo on the hub's machine, default this session's); sessions: working-directory substring"),
         sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])), allow_large: bool("only for after the user agreed to send large files") })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>, and your branch, index and files are not changed." })),
+        agent: str("spawn with sync: run the job as this `task` agent, sending the hub its name, system prompt, tools, model, thinking level, spawns, source and your omp version."),
         model: str("spawn/schedule: model override, interpreted on the destination"),
         thinking: str("spawn/schedule: reasoning effort"),
         fallback: str("spawn/schedule: none (only the requested model; default for a concrete model), chain (destination fallback chains; default for roles), or comma-separated provider/model selectors allowed after the requested model"),
@@ -1428,6 +1511,8 @@ function createRemoteTool(pi, tracker, identity) {
                 if (op !== "spawn") return fail(`sync only works with op spawn: the snapshot of your files is taken when a job starts, and ${op} starts none from them. Leave sync out. Nothing was sent.`, { op });
                 if (!isRecord(sync)) return fail("sync takes true or {from: \"working\" | \"commit\"}. Nothing was sent.", { op });
             }
+            const agentName = params.agent?.trim();
+            if (agentName && (op !== "spawn" || sync === undefined)) return fail("agent only works with op spawn together with sync. Add sync, or leave agent out. Nothing was sent.", { op });
             if (op === "machines") return call("machines", pick([["machine", params.machine], ["inventory", params.inventory], ["query", params.query], ["limit", params.limit]]), params, signal);
             if (op === "models") return call("models", pick([["machine", params.machine], ["query", params.query], ["limit", params.limit]]), params, signal);
             if (op === "jobs") return call("jobs", pick([["limit", params.limit], ["offset", params.offset]]), params, signal);
@@ -1447,16 +1532,21 @@ function createRemoteTool(pi, tracker, identity) {
                 } catch { }
                 const name = supervisorAgentName(params.name, task);
                 let cwd = params.cwd;
+                let agent;
                 if (sync) {
                     const endpoint = resolveEndpoint();
                     if (!onHubMachine(endpoint)) return fail(`sync needs a session on the hub's own machine, because the hub reads your files. This session calls the hub at ${endpoint.mcpUrl} as a client. Start the job from a session on the hub machine that uses the local hub, or spawn without sync. Nothing was sent.`, { op });
                     cwd = path.resolve(ctx.cwd || process.cwd(), (params.cwd || "").replace(/^~(?=$|[\\/])/, () => os.homedir()));
                 }
+                if (agentName) {
+                    agent = await remoteAgentDefinition(pi, ctx, agentName, params);
+                    if (agent.error) return fail(agent.error, { op });
+                }
                 const durable = await durableLaunchArgs("run", params, signal);
                 if (durable.error) return fail(durable.error, { op });
                 const args = pick([
                     ["prompt", task], ["steerable", true], ["max_time", params.maxTime ?? REMOTE_JOB_DEFAULT_MAX_TIME], ["title", name],
-                    ["machine", params.machine], ["cwd", cwd], ["sync", sync], ["model", params.model], ["thinking", params.thinking], ["fallback", params.fallback], ["session_id", params.sessionId],
+                    ["machine", params.machine], ["cwd", cwd], ["sync", agent ? { ...sync, agent: agent.definition } : sync], ["model", params.model], ["thinking", params.thinking], ["fallback", params.fallback], ["session_id", params.sessionId],
                     ["parent_session_id", parentSessionId], ["root_session_id", parentSessionId], ["parent_agent_id", ctx.agent?.id || "Main"], ["parent_tool_call_id", toolCallId],
                     ["tools", params.tools], ["max_cost", params.maxCost], ["caller_model_policy", ompCallerModelPolicy(ctx)],
                     ["secondary_parents", params.parents ?? params.secondaryParents], ["options", params.options], ...durable.pairs,
@@ -1488,7 +1578,8 @@ function createRemoteTool(pi, tracker, identity) {
                 const verb = replay ? `Reused the earlier spawn for idempotency key ${params.idempotencyKey}:` : "Spawned";
                 const phase = phaseName(receipt.sync);
                 const summary = `${verb} ${job.name || name} as ${jobId}${machine ? ` on ${machine}` : ""} (status ${receipt.status || "running"}${phase ? `, ${phase}` : ""}${model ? `, model ${model}` : ""}).`;
-                const warnings = receipt.sync?.warnings?.length ? `\nWarnings: ${receipt.sync.warnings.join("; ")}` : "";
+                const warned = [...(agent?.warnings ?? []), ...(receipt.sync?.warnings ?? [])];
+                const warnings = warned.length ? `\nWarnings: ${warned.join("; ")}` : "";
                 return { content: [{ type: "text", text: `${summary}${warnings}\n${next}` }], details: { op, jobId, name: job.name || name, machine, status: receipt.status, model, agentId: job.agentId, ...(replay ? { idempotentReplay: true } : {}), payload: receipt } };
             }
             if (op === "list") {
