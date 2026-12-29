@@ -75,6 +75,7 @@ type hostCollected struct {
 	Commit             string   `json:"commit"`
 	CommittedLeftovers bool     `json:"committed_leftovers"`
 	Changed            bool     `json:"changed"`
+	Extras             []string `json:"extras"`
 	Bytes              int64    `json:"bytes"`
 	Warnings           []string `json:"warnings"`
 }
@@ -342,14 +343,19 @@ func hostSyncReceive(ctx context.Context, target *remoteMachine, req syncReceive
 
 func hostSyncCollect(ctx context.Context, target *remoteMachine, repoKey, jobID, base string, consume func(hostCollected, io.Reader) error) (hostCollected, error) {
 	const op = "sync_collect"
+	hub, err := hubID()
+	if err != nil {
+		return hostCollected{}, err
+	}
 	request := struct {
 		Op      string `json:"op"`
 		RepoKey string `json:"repo_key"`
 		JobID   string `json:"job_id"`
+		HubID   string `json:"hub_id"`
 		Base    string `json:"base"`
-	}{op, repoKey, jobID, base}
+	}{op, repoKey, jobID, hub, base}
 	var collected hostCollected
-	err := hostCall(ctx, target, op, request, nil, func(line []byte, rest io.Reader) error {
+	err = hostCall(ctx, target, op, request, nil, func(line []byte, rest io.Reader) error {
 		if err := hostReply(op, line, &collected, func() bool { return collected.Commit != "" && collected.Bytes >= 0 }); err != nil {
 			return err
 		}

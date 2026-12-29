@@ -1220,8 +1220,8 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithArray("tools", mcp.Description("Allowlist of omp tool names the job may use (omp --tools); the access policy may cap it further, and an omitted list then becomes the cap"), mcp.WithStringItems()),
 		mcp.WithString("max_cost", mcp.Description("USD budget for the job (omp --max-cost); omp hosts only")),
 		mcp.WithObject("sync",
-			mcp.Description("SSH hosts only: run the job in its own checkout, made from a snapshot of the git repository at cwd on the Supervisor host (uncommitted and untracked files included, ignored ones not). The result comes back to that repository as the branch supervisor/<job_id>; the caller's branch, index and files are not changed. from: \"working\" (default) or \"commit\" (HEAD only)."),
-			mcp.Properties(map[string]any{"from": map[string]any{"type": "string", "enum": []string{"working", "commit"}}}),
+			mcp.Description("SSH hosts only: run the job in its own checkout, made from a snapshot of the git repository at cwd on the Supervisor host (uncommitted and untracked files included, ignored ones not). The result comes back to that repository as the branch supervisor/<job_id>; the caller's branch, index and files are not changed. from: \"working\" (default) or \"commit\" (HEAD only). The new files are scanned for secrets and measured before anything is sent; allow_large: true passes the size limit, only after the user agreed."),
+			mcp.Properties(map[string]any{"from": map[string]any{"type": "string", "enum": []string{"working", "commit"}}, "allow_large": map[string]any{"type": "boolean"}}),
 			func(schema map[string]any) { schema["additionalProperties"] = false },
 		),
 		callerModelPolicyOption,
@@ -1700,6 +1700,12 @@ func startJob(spec jobSpec) (*Job, error) {
 		}
 		if spec.MaxCost != "" {
 			init["max_cost"] = spec.MaxCost
+		}
+		if spec.Sync != nil {
+			if err := addSyncLaunchFields(init, spec); err != nil {
+				cancelFn()
+				return nil, err
+			}
 		}
 		remoteInit, err = json.Marshal(init)
 		if err != nil {

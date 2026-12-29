@@ -20,6 +20,7 @@ import (
 
 const (
 	syncPreparing  = "preparing"
+	syncSetup      = "setup"
 	syncWorking    = "working"
 	syncCollecting = "collecting"
 
@@ -47,7 +48,8 @@ func goSync(task func()) {
 var hubIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
 
 type syncSpec struct {
-	From string
+	From       string
+	AllowLarge bool
 	// prior is set by a continuation, which reuses the finished job's checkout.
 	prior *jobSync
 }
@@ -71,7 +73,11 @@ type jobSync struct {
 	RepoKey   string `json:"repo_key"`
 
 	// CheckoutID is the job the host filed the checkout under: a continuation keeps the first job's.
-	CheckoutID   string   `json:"checkout_id"`
+	CheckoutID string `json:"checkout_id"`
+	// The commands and env file the launch chose, which a continuation and a later check keep.
+	Setup        string   `json:"setup,omitempty"`
+	Check        string   `json:"check,omitempty"`
+	EnvFile      string   `json:"env_file,omitempty"`
 	Checkout     string   `json:"checkout,omitempty"`
 	Kind         string   `json:"kind,omitempty"`
 	Pending      *syncEnd `json:"pending,omitempty"`
@@ -98,8 +104,16 @@ func syncArg(args map[string]any) (*syncSpec, error) {
 	}
 	spec := &syncSpec{From: "working"}
 	for key, value := range options {
+		if key == "allow_large" {
+			allow, ok := value.(bool)
+			if !ok {
+				return nil, fmt.Errorf("sync.allow_large must be true or false")
+			}
+			spec.AllowLarge = allow
+			continue
+		}
 		if key != "from" {
-			return nil, fmt.Errorf(`sync has no option %q; it takes from: "working" (the default) or "commit"`, key)
+			return nil, fmt.Errorf(`sync has no option %q; it takes from: "working" (the default) or "commit", and allow_large`, key)
 		}
 		from, _ := value.(string)
 		if from != "working" && from != "commit" {
@@ -121,6 +135,7 @@ func (s *jobSync) next() *jobSync {
 	return &jobSync{
 		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
 		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind,
+		Setup: s.Setup, Check: s.Check, EnvFile: s.EnvFile,
 	}
 }
 
@@ -227,7 +242,8 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		return nil, err
 	}
 	ctx := context.Background()
-	if _, err := probeHost(ctx, spec.Machine, remote); err != nil {
+	hello, err := probeHost(ctx, spec.Machine, remote)
+	if err != nil {
 		return nil, err
 	}
 	hub, err := hubID()
@@ -237,6 +253,13 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	snap, err := takeSnapshot(ctx, cwd, job.ID, spec.Sync.From == "commit")
 	if err != nil {
 		return nil, err
+	}
+	config, err := loadRepoConfig(ctx, snap, hello.Platform)
+	if err == nil {
+		err = checkSnapshotSafe(ctx, snap, config, spec.Sync.AllowLarge)
+	}
+	if err != nil {
+		return nil, errors.Join(err, dropSnapshot(ctx, snap.Root, job.ID))
 	}
 	logFile, err := os.OpenFile(job.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
@@ -251,6 +274,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		From: spec.Sync.From, Phase: syncPreparing,
 		Root: snap.Root, CommonDir: snap.CommonDir, Subdir: snap.Subdir, Branch: snap.Branch, Head: snap.Head, Base: snap.Base,
 		RepoKey: syncRepoKey(hub, snap.CommonDir), CheckoutID: job.ID,
+		Setup: config.Setup, Check: config.Check, EnvFile: config.EnvFile,
 		Warnings: snap.Warnings,
 		cancel:   cancel, launched: launched,
 	}
@@ -317,13 +341,32 @@ func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remot
 		j.mu.Unlock()
 		return nil
 	}
+	setup := j.Sync.Setup != "" || j.Sync.EnvFile != ""
 	j.Sync.Checkout, j.Sync.Kind, j.Sync.Phase = checkout.Checkout, checkout.Kind, syncWorking
+	if setup {
+		j.Sync.Phase = syncSetup
+	}
 	j.Sync.Warnings = append(j.Sync.Warnings, checkout.Warnings...)
 	j.CWD = checkout.CWD
 	j.mu.Unlock()
-	// Saved before omp starts: a restart from here on collects instead of saying nothing ran.
+	// Saved before anything runs: a restart from here on collects the checkout.
 	if err := s.save(j); err != nil {
 		return err
+	}
+	if setup {
+		if err := s.runSetup(ctx, j, remote, hub); err != nil {
+			return err
+		}
+		j.mu.Lock()
+		if j.Status != "running" || j.Sync.Pending != nil {
+			j.mu.Unlock()
+			return nil
+		}
+		j.Sync.Phase = syncWorking
+		j.mu.Unlock()
+		if err := s.save(j); err != nil {
+			return err
+		}
 	}
 	spec.CWD = checkout.CWD
 	spec.attach = &workerAttach{job: j, logPath: logPath}
@@ -369,6 +412,13 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 		j.deadlineTimer = nil
 	}
 	preparing := st.Phase == syncPreparing
+	if st.Phase == syncSetup {
+		// No omp runs yet: nothing else stops the command or closes the capture.
+		if st.cancel != nil {
+			st.cancel()
+		}
+		j.finishCaptureLocked()
+	}
 	st.Pending, st.Phase = &end, syncCollecting
 	if preparing {
 		st.Discard = true
@@ -581,18 +631,31 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 	}
 	var branch string
 	collected, err := hostSyncCollect(ctx, target, st.RepoKey, st.CheckoutID, st.Base, func(found hostCollected, bundle io.Reader) error {
-		if !found.Changed {
-			return nil
+		commit := ""
+		if found.Changed {
+			have, err := gitCommit(ctx, root, found.Commit)
+			if err != nil {
+				return err
+			}
+			// After a reset below the snapshot the repository has the result, and the bundle holds only extras.
+			if have == "" {
+				commit = found.Commit
+			}
 		}
 		var err error
-		branch, err = fetchResult(ctx, root, j.ID, found.Commit, bundle)
+		branch, err = fetchResult(ctx, root, j.ID, commit, found.Extras, bundle)
 		return err
 	})
 	if err != nil {
 		return result, err
 	}
-	// Without a bundle the repository has the commit already.
-	if collected.Changed && collected.Bytes == 0 {
+	// Without a bundle there are no extras; an earlier collection may have left some.
+	if collected.Bytes == 0 {
+		if err := pruneExtras(ctx, root, j.ID, 0); err != nil {
+			return result, err
+		}
+	}
+	if collected.Changed && branch == "" {
 		if branch, err = setResult(ctx, root, j.ID, collected.Commit); err != nil {
 			return result, err
 		}
@@ -668,11 +731,15 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 // recoverSync runs while the store loads, so it must not reach the host.
 func (s *JobStore) recoverSync(j *Job) {
 	j.mu.Lock()
-	if j.Status != "running" || j.phaseLocked() != syncPreparing {
+	phase := j.phaseLocked()
+	if j.Status != "running" || phase != syncPreparing && phase != syncSetup {
 		j.mu.Unlock()
 		return
 	}
 	j.Report = "The Supervisor restarted while this job was preparing, so nothing ran. Start it again."
+	if phase == syncSetup {
+		j.Report = "The Supervisor restarted during setup, so omp never ran. What setup changed is collected; start a new run."
+	}
 	s.recordSyncEndLocked(j, syncEnd{Status: "error", ExitCode: -1})
 	j.mu.Unlock()
 	s.save(j)

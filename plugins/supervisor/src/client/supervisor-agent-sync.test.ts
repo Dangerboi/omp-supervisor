@@ -75,9 +75,11 @@ test("a synced spawn sends sync with an absolute cwd that defaults to the sessio
   expect(first.isError).toBeUndefined();
   expect(first.content[0].text).toContain("status running, preparing");
   await h.run({ op: "spawn", message: "task", cwd: "sub/dir", sync: { from: "commit" } });
+  await h.run({ op: "spawn", message: "task", cwd: "~/x", sync: true });
   expect(h.sent("run").map(args => [args.sync, args.cwd])).toEqual([
     [{}, resolve("/test")],
     [{ from: "commit" }, resolve("/test", "sub/dir")],
+    [{}, join(home, "x")],
   ]);
 });
 
@@ -119,6 +121,7 @@ test("a spawn without sync probes nothing and sends neither sync nor a cwd of it
   const h = await harness(hub);
   await h.run({ op: "spawn", message: "task" });
   expect(h.sent("capabilities")).toEqual([]);
+  expect(h.sent("run")).toHaveLength(1);
   const [args] = h.sent("run");
   expect(args).not.toHaveProperty("sync");
   expect(args).not.toHaveProperty("cwd");
@@ -138,6 +141,8 @@ test("the delivered result ends with where the work is", async () => {
     const text = await h.jobs[0]({ signal: new AbortController().signal, isShutdown: () => false, reportProgress() {} });
     expect(text).toContain("the report");
     expect(text.split("\n").at(-1)).toBe(line);
+    const read = await h.run({ op: "result", to: "sub_s" });
+    expect(read.content[0].text.split("\n").at(-1)).toBe(line);
   }
 });
 

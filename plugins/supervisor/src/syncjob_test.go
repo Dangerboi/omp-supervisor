@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -29,6 +30,7 @@ function act(text) {
   send({ type: "agent_start" });
   streaming = true;
   for (const match of text.matchAll(/\[write ([\w.-]+)\]/g)) fs.writeFileSync(match[1], match[1] + "\n");
+  if (text.includes("[side]")) require("child_process").execSync("git checkout -q -b side && git commit -q --allow-empty -m side-work && git checkout -q -");
   if (text.includes("[hold]")) return;
   if (text.includes("[vanish]")) process.exit(0);
   if (text.includes("[cost]")) process.exit(3);
@@ -65,7 +67,10 @@ process.stdin.on("data", function first(chunk) {
   fs.appendFileSync(path.join(dir, "ops"), op + "\n");
   let rule = "";
   try { rule = fs.readFileSync(path.join(dir, "cut-" + op), "utf8"); } catch {}
-  if (rule === "hang") return setInterval(() => {}, 1000);
+  if (rule === "hang") {
+    fs.writeFileSync(path.join(dir, "hung-" + op), String(process.pid));
+    return setInterval(() => {}, 1000);
+  }
   if (rule) {
     process.stderr.write(rule + "\n");
     process.exit(255);
@@ -97,6 +102,12 @@ func newSyncEnv(t *testing.T) *syncEnv {
 		t.Fatal(err)
 	}
 	host := newSyncTestHost(t, omp)
+	repos := filepath.Join(host.Dir, "repos.json")
+	enabled, _ := json.Marshal(map[string]any{repo: map[string]any{"enabled": true, "secret_scan": false}})
+	if err := os.WriteFile(repos, enabled, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SUPERVISOR_REPOS_FILE", repos)
 	if err := os.Rename(filepath.Join(host.Dir, "ssh"), filepath.Join(host.Dir, "ssh.real")); err != nil {
 		t.Fatal(err)
 	}
@@ -125,11 +136,43 @@ func newSyncEnv(t *testing.T) *syncEnv {
 	e := &syncEnv{t: t, host: host, repo: repo, stores: []*JobStore{store}}
 	t.Cleanup(func() {
 		e.drain()
-		syncTasks.Wait()
+		e.awaitTasks()
 		globalStore, globalSchedules, globalIdempotency = oldStore, oldSchedules, oldIdempotency
 		syncRetryDelay, syncCollectLimit = oldRetry, oldLimit
 	})
 	return e
+}
+
+// hung returns the pid of the fake ssh that froze on op, or 0.
+func (e *syncEnv) hung(op string) int {
+	data, _ := os.ReadFile(filepath.Join(e.host.Dir, "hung-"+op))
+	pid, _ := strconv.Atoi(string(data))
+	return pid
+}
+
+// awaitTasks fails the test by name when a background task outlives it, and ends the frozen
+// connections that could be holding one.
+func (e *syncEnv) awaitTasks() {
+	done := make(chan struct{})
+	go func() {
+		syncTasks.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return
+	case <-time.After(10 * time.Second):
+		e.t.Errorf("%s: a synced job's background task is still running 10s after its jobs were canceled", e.t.Name())
+	}
+	for _, op := range []string{"sync_have", "sync_receive", "sync_collect"} {
+		if pid := e.hung(op); pid > 0 && isProcessAlive(pid) {
+			killProcessGroup(pid)
+		}
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+	}
 }
 
 // drain stops every job so that nothing writes into the test's folders after it ends.
@@ -178,7 +221,13 @@ func (e *syncEnv) uncut(op string) {
 
 func (e *syncEnv) ops(op string) int {
 	data, _ := os.ReadFile(filepath.Join(e.host.Dir, "ops"))
-	return strings.Count("\n"+string(data), "\n"+op+"\n")
+	count := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == op {
+			count++
+		}
+	}
+	return count
 }
 
 func (e *syncEnv) prompts() []map[string]string {
@@ -309,6 +358,13 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 	}
 	job := e.job(receipt)
 	e.held(job, 1)
+	first := e.prompts()[0]
+	if !strings.HasPrefix(first["cwd"], filepath.Join(e.host.Home, ".omp", "supervisor-host", "checkouts", job.ID)) {
+		t.Fatalf("omp ran in %s", first["cwd"])
+	}
+	if !strings.HasPrefix(first["text"], syncPromptPrefix) || !strings.Contains(first["text"], "[write new.txt]") || job.Prompt != "[write new.txt] [hold]" {
+		t.Fatalf("prompt sent %q, recorded %q", first["text"], job.Prompt)
+	}
 	job.mu.Lock()
 	job.CompletionNotify = newCompletionNotification(true, "parent")
 	job.mu.Unlock()
@@ -358,13 +414,6 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 	job.mu.RUnlock()
 	if notice == completionWaiting || branchless.Load() {
 		t.Fatalf("notice=%s, something was published before the branch existed: %v", notice, branchless.Load())
-	}
-	first := e.prompts()[0]
-	if !strings.HasPrefix(first["text"], syncPromptPrefix) || !strings.Contains(first["text"], "[write new.txt]") || job.Prompt != "[write new.txt] [hold]" {
-		t.Fatalf("prompt sent %q, recorded %q", first["text"], job.Prompt)
-	}
-	if !strings.HasPrefix(first["cwd"], filepath.Join(e.host.Home, ".omp", "supervisor-host", "checkouts", job.ID)) {
-		t.Fatalf("omp ran in %s", first["cwd"])
 	}
 }
 
@@ -421,13 +470,81 @@ func TestSyncedJobThatChangedNothingHasNoBranch(t *testing.T) {
 	}
 }
 
+func TestCancelReplacesAnEndThatIsNotFinalYet(t *testing.T) {
+	for name, prompt := range map[string]string{"done": "[write kept.txt]", "error": "[write kept.txt] [fail]"} {
+		t.Run(name, func(t *testing.T) {
+			e := newSyncEnv(t)
+			e.cut("sync_collect", "connection reset")
+			job := e.run(prompt)
+			e.until("an attempt to collect", func() bool { return e.ops("sync_collect") >= 1 })
+			_, out := callTool(t, handleCancel, map[string]any{"job_id": job.ID})
+			if out["canceled"] != true || out["status"] != "running" || out["phase"] != "collecting" {
+				t.Fatalf("cancel: %v", out)
+			}
+			e.uncut("sync_collect")
+			result := e.final(job)
+			if result["status"] != "canceled" || result["exit_code"] != float64(-1) {
+				t.Fatalf("the cancel did not replace the pending end: %v", result)
+			}
+			if e.branchFile(job, "kept.txt") != "kept.txt" {
+				t.Fatalf("the work did not come back: %v", result)
+			}
+		})
+	}
+}
+
+func TestDeadlinePassingWhileCollectingChangesNothing(t *testing.T) {
+	e := newSyncEnv(t)
+	// A canceled turn leaves no report, so a deadline that got through would write its own.
+	job := e.run("[write kept.txt] [hold]")
+	e.held(job, 1)
+	e.cut("sync_collect", "connection reset")
+	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
+	e.until("an attempt to collect", func() bool { return e.ops("sync_collect") >= 1 })
+	job.mu.Lock()
+	job.Deadline = time.Now()
+	job.mu.Unlock()
+	globalStore.expireDeadline(job)
+	e.uncut("sync_collect")
+
+	result := e.final(job)
+	if report, _ := result["report"].(string); result["status"] != "canceled" || strings.Contains(report, "deadline") {
+		t.Fatalf("the deadline changed a job that had already ended: %v", result)
+	}
+	view := syncOf(t, result)
+	if view["error"] != nil || view["branch"] != "supervisor/"+job.ID || e.branchFile(job, "kept.txt") != "kept.txt" {
+		t.Fatalf("the deadline cut the collection short: %v", result)
+	}
+}
+
+func TestSyncedJobBringsBackACommitItsResultDoesNotReach(t *testing.T) {
+	e := newSyncEnv(t)
+	job := e.run("[side]")
+	result := e.final(job)
+	view := syncOf(t, result)
+	if result["status"] != "done" || view["changed"] != false || view["branch"] != nil || view["error"] != nil {
+		t.Fatalf("result: %v", result)
+	}
+	if got := e.refs("refs/heads/supervisor/"); got != "" {
+		t.Fatalf("branches: %s", got)
+	}
+	ref := "refs/omp-supervisor/" + job.ID + "/extra/1"
+	if got := e.refs("refs/omp-supervisor/" + job.ID + "/extra/"); got != ref {
+		t.Fatalf("extra refs: %q", got)
+	}
+	if got := syncRepoGit(t, e.repo, "log", "-1", "--format=%s", ref); got != "side-work" {
+		t.Fatalf("extra/1 is %q", got)
+	}
+}
+
 func TestSecondCancelGivesUpTheCollection(t *testing.T) {
 	e := newSyncEnv(t)
 	job := e.run("[write kept.txt] [hold]")
 	e.held(job, 1)
 	e.cut("sync_collect", "hang")
 	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
-	e.until("the collection to hang", func() bool { return e.ops("sync_collect") == 1 })
+	e.until("the collection to hang", func() bool { return e.hung("sync_collect") > 0 })
+	ssh := e.hung("sync_collect")
 
 	res, out := callTool(t, handleCancel, map[string]any{"job_id": job.ID})
 	if res.IsError || out["canceled"] != true || out["status"] != "canceled" || out["phase"] != nil {
@@ -437,6 +554,11 @@ func TestSecondCancelGivesUpTheCollection(t *testing.T) {
 	view := syncOf(t, result)
 	if message, _ := view["error"].(string); !strings.Contains(message, "still on "+e.host.Alias) || view["branch"] != nil {
 		t.Fatalf("result: %v", result)
+	}
+	for deadline := time.Now().Add(10 * time.Second); isProcessAlive(ssh); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the second cancel left the hung ssh process %d running", ssh)
+		}
 	}
 }
 
@@ -594,18 +716,18 @@ func TestContinuingASyncedJobReusesItsCheckout(t *testing.T) {
 	}
 	next := e.job(out)
 	result := e.final(next)
+	prompts := e.prompts()
+	if len(prompts) != 2 || prompts[0]["cwd"] != prompts[1]["cwd"] || e.ops("sync_receive") != 1 {
+		t.Fatalf("not the same checkout: %v", prompts)
+	}
+	if got := syncRepoGit(t, e.repo, "rev-parse", "supervisor/"+first.ID); got != tip {
+		t.Fatalf("the first result moved from %s to %s", tip, got)
+	}
 	if result["status"] != "done" || syncOf(t, result)["branch"] != "supervisor/"+next.ID {
 		t.Fatalf("result: %v", result)
 	}
 	if e.branchFile(next, "first.txt") != "first.txt" || e.branchFile(next, "second.txt") != "second.txt" {
 		t.Fatal("the continuation's result is not cumulative")
-	}
-	if got := syncRepoGit(t, e.repo, "rev-parse", "supervisor/"+first.ID); got != tip {
-		t.Fatalf("the first result moved from %s to %s", tip, got)
-	}
-	prompts := e.prompts()
-	if prompts[0]["cwd"] != prompts[1]["cwd"] || e.ops("sync_receive") != 1 {
-		t.Fatalf("not the same checkout: %v", prompts)
 	}
 }
 
@@ -681,7 +803,7 @@ func TestSyncIsRefusedBeforeAnythingIsTouched(t *testing.T) {
 		"continue":        {map[string]any{"continue": true}, "drop continue"},
 		"no cwd":          {map[string]any{"cwd": ""}, "needs cwd"},
 		"missing cwd":     {map[string]any{"cwd": filepath.Join(e.repo, "absent")}, "does not exist"},
-		"not a repo":      {map[string]any{"cwd": t.TempDir()}, "git repository"},
+		"not a repo":      {map[string]any{"cwd": t.TempDir()}, "must be inside a git repository"},
 	} {
 		args := e.args("x")
 		for key, value := range c.change {
@@ -716,8 +838,9 @@ func TestSyncIsRefusedBeforeAnythingIsTouched(t *testing.T) {
 }
 
 func TestScheduleAndCronRefuseSync(t *testing.T) {
+	newTestStores(t)
 	res, out := callTool(t, handleSchedule, map[string]any{"job_id": "sub_x", "prompt": "x", "sync": map[string]any{}})
-	if message, _ := out["__error_text"].(string); !res.IsError || !strings.Contains(message, "sync") {
+	if message, _ := out["__error_text"].(string); !res.IsError || !strings.Contains(message, "does not support sync") {
 		t.Fatalf("schedule: %v", out)
 	}
 	err := applyCronArgs(&Cron{}, map[string]any{"prompt": "x", "schedule": "every 1h", "sync": map[string]any{}}, time.Now(), true)
@@ -730,27 +853,39 @@ func TestHubIDIsCreatedOnce(t *testing.T) {
 	old := globalStore
 	globalStore = nil
 	t.Cleanup(func() { globalStore = old })
-	dir := t.TempDir()
-	t.Setenv("SUPERVISOR_DATA_DIR", dir)
-	ids := make(chan string, 16)
-	for range cap(ids) {
-		go func() {
-			id, err := hubID()
-			if err != nil {
-				id = err.Error()
-			}
-			ids <- id
-		}()
-	}
-	first := <-ids
-	for range cap(ids) - 1 {
-		if got := <-ids; got != first {
-			t.Fatalf("hub ids differ: %q and %q", first, got)
+	base := t.TempDir()
+	// A file that can be read half written is only caught when a reader lands in that window,
+	// so the race runs in many fresh folders.
+	for round := range 200 {
+		dir := filepath.Join(base, strconv.Itoa(round))
+		t.Setenv("SUPERVISOR_DATA_DIR", dir)
+		start := make(chan struct{})
+		ids := make(chan string, 16)
+		for range cap(ids) {
+			go func() {
+				<-start
+				id, err := hubID()
+				if err != nil {
+					id = err.Error()
+				}
+				ids <- id
+			}()
 		}
-	}
-	info, err := os.Stat(filepath.Join(dir, "hub-id"))
-	if err != nil || info.Mode().Perm() != 0600 || !hubIDPattern.MatchString(first) {
-		t.Fatalf("id %q, file %v %v", first, info, err)
+		close(start)
+		first := <-ids
+		differs := ""
+		for range cap(ids) - 1 {
+			if got := <-ids; got != first {
+				differs = got
+			}
+		}
+		if differs != "" {
+			t.Fatalf("round %d: hub ids differ: %q and %q", round, first, differs)
+		}
+		info, err := os.Stat(filepath.Join(dir, "hub-id"))
+		if err != nil || info.Mode().Perm() != 0600 || !hubIDPattern.MatchString(first) {
+			t.Fatalf("id %q, file %v %v", first, info, err)
+		}
 	}
 }
 

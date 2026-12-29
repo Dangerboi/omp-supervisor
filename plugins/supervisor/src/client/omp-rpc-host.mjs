@@ -4,10 +4,12 @@ import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
+import { StringDecoder } from "node:string_decoder";
+import { randomBytes } from "node:crypto";
 export function launchOptions(input, home = os.homedir()) {
     if (!input || typeof input !== "object" || Array.isArray(input))
         throw new Error("Launch configuration must be an object");
-    for (const key of ["cwd", "model", "thinking", "max_time", "session_id", "parent_session_id", "tools", "max_cost"]) {
+    for (const key of ["cwd", "model", "thinking", "max_time", "session_id", "parent_session_id", "tools", "max_cost", "env_file"]) {
         if (input[key] !== undefined && (typeof input[key] !== "string" || input[key].includes("\0")))
             throw new Error(`Invalid ${key}`);
     }
@@ -184,6 +186,8 @@ const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const GIT_SETTINGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.longpaths=true", "-c", "maintenance.auto=false"];
 const LFS_POINTERS = ["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"];
 const UNFINISHED = { MERGE_HEAD: "merge", CHERRY_PICK_HEAD: "cherry-pick", REVERT_HEAD: "revert", "rebase-merge": "rebase", "rebase-apply": "rebase" };
+const EXTRA_REFS = "refs/supervisor-extra/";
+const MAX_EXTRAS = 50;
 class HostError extends Error {
     constructor(code, message) {
         super(message);
@@ -194,8 +198,8 @@ function gitEnv(env = process.env) {
     const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !/^GIT_/i.test(key)));
     return { ...clean, GIT_LFS_SKIP_SMUDGE: "1", GIT_TERMINAL_PROMPT: "0" };
 }
-function tryGit(args, extraEnv) {
-    const run = spawnSync("git", [...GIT_SETTINGS, ...args], { env: { ...gitEnv(), ...extraEnv }, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+function tryGit(args, extraEnv, input) {
+    const run = spawnSync("git", [...GIT_SETTINGS, ...args], { env: { ...gitEnv(), ...extraEnv }, input, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, windowsHide: true });
     if (run.error)
         throw new HostError("git_failed", `git cannot run on this host: ${run.error.message}. Install git there and put it on PATH.`);
     return run;
@@ -204,8 +208,8 @@ function gitFailure(args, run) {
     const command = args.filter(arg => !arg.startsWith("-") && !arg.includes("=")).slice(0, 2).join(" ");
     return `git ${command} failed on the host: ${run.stderr.trim().slice(-2000) || `exit ${run.status ?? run.signal}`}`;
 }
-function git(args, code = "git_failed", extraEnv) {
-    const run = tryGit(args, extraEnv);
+function git(args, code = "git_failed", extraEnv, input) {
+    const run = tryGit(args, extraEnv, input);
     if (run.status !== 0)
         throw new HostError(code, gitFailure(args, run));
     return run.stdout.trim();
@@ -437,13 +441,55 @@ function receiveCheckout(paths, request, bundle, bundleBytes) {
     }
     return reply();
 }
+function readOptional(file) {
+    try {
+        return fs.readFileSync(file, "utf8");
+    }
+    catch (error) {
+        if (error.code === "ENOENT")
+            return "";
+        throw error;
+    }
+}
+// The worktrees the agent added to the checkout; the first entry is the checkout itself.
+function addedWorktrees(repo) {
+    return git([...repo, "worktree", "list", "--porcelain"]).split("\n\n").slice(1)
+        .map(entry => ({ dir: /^worktree (.*)$/m.exec(entry)[1], head: /^HEAD (.*)$/m.exec(entry)?.[1] ?? "" }));
+}
+// The newest-first tips of what the checkout's refs, stashes and worktrees hold that neither the result
+// nor the snapshot reaches.
+function extraCommits(repo, gitDir, worktrees, commit, base) {
+    const refs = git([...repo, "for-each-ref", "--format=%(objectname) %(refname)"]).split("\n").filter(Boolean)
+        .map(line => line.split(" ")).filter(([, name]) => !name.startsWith(EXTRA_REFS));
+    const candidates = [...refs.map(([id]) => id), ...worktrees.map(({ head }) => head)];
+    if (refs.some(([, name]) => name === "refs/stash"))
+        candidates.push(...git([...repo, "log", "-g", "--no-show-signature", "--format=%H", "refs/stash"]).split("\n"));
+    const added = path.join(gitDir, "worktrees");
+    for (const own of [gitDir, ...(fs.existsSync(added) ? fs.readdirSync(added).map(name => path.join(added, name)) : [])])
+        for (const file of ["rebase-merge/autostash", "rebase-apply/autostash", "MERGE_AUTOSTASH"])
+            candidates.push(readOptional(path.join(own, file)).trim());
+    const revisions = [...new Set(candidates)].filter(id => COMMIT_ID.test(id) && !/^0+$/.test(id));
+    const input = [...revisions, `^${commit}`, `^${base}`, ""].join("\n");
+    const unreached = git([...repo, "log", "--no-show-signature", "--ignore-missing", "--date-order", "--format=%H%x00%P%x00%s", "--stdin"], "git_failed", undefined, input)
+        .split("\n").filter(Boolean).map(line => line.split("\0"));
+    const reached = new Set(unreached.flatMap(([, parents]) => parents.split(" ")));
+    return unreached.filter(([id]) => !reached.has(id)).map(([id, , subject]) => ({ id, subject }));
+}
+function extraWarning(found, checkout) {
+    const kept = Math.min(found.length, MAX_EXTRAS), named = Math.min(kept, 10);
+    const list = found.slice(0, named).map(({ id, subject }, i) => `extra/${i + 1} ${id.slice(0, 8)} ${subject.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").slice(0, 100)}`);
+    if (kept > named)
+        list.push(`and ${kept - named} more`);
+    const dropped = found.length > kept ? ` Only the newest ${kept} were brought back; the others are only in ${checkout}.` : "";
+    return `Commits or stashes of the agent that the result does not reach: ${found.length}. They are kept as extra refs of this job: ${list.join("; ")}.${dropped}`;
+}
 // Returns the collect header; a bundle is written to bundleFile when bytes is above 0.
 function collectCheckout(paths, request, bundleFile) {
-    const repoKey = checkId(request, "repo_key"), jobId = checkId(request, "job_id");
+    const repoKey = checkId(request, "repo_key"), jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
     const base = checkCommit(request, "base");
     const marker = readMarker(paths.marker(jobId));
-    if (!marker || marker.repo_key !== repoKey || marker.base !== base)
-        throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} for that snapshot.`);
+    if (!marker || marker.hub_id !== hubId || marker.repo_key !== repoKey || marker.base !== base)
+        throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} from this hub for that snapshot.`);
     const checkout = paths.checkout(jobId), gitDir = path.join(checkout, ".git");
     const broken = () => new HostError("checkout_broken", `The checkout ${checkout} has no readable git repository or HEAD. Recover the files from that folder on the host.`);
     if (!lstat(checkout)?.isDirectory() || !lstat(gitDir)?.isDirectory())
@@ -459,7 +505,8 @@ function collectCheckout(paths, request, bundleFile) {
     if (tryGit([...repo, "rev-parse", "-q", "--verify", "HEAD^{commit}"]).status !== 0)
         throw broken();
     const warnings = [];
-    const unfinished = new Set(Object.keys(UNFINISHED).filter(name => fs.existsSync(path.join(gitDir, name))).map(name => UNFINISHED[name]));
+    const unfinished = new Set(Object.keys(UNFINISHED).filter(name => fs.existsSync(path.join(gitDir, name)))
+        .map(name => name === "rebase-apply" && fs.existsSync(path.join(gitDir, name, "applying")) ? "git am" : UNFINISHED[name]));
     if (git([...repo, "ls-files", "-u"]))
         unfinished.add("conflict resolution");
     if (unfinished.size)
@@ -473,20 +520,62 @@ function collectCheckout(paths, request, bundleFile) {
     for (const line of git([...repo, "diff-index", "--cached", "--no-renames", "HEAD"]).split("\n"))
         if (/^:(?!160000)\d{6} 160000 /.test(line))
             warnings.push(`${line.slice(line.indexOf("\t") + 1)} is a git repository of its own: only its commit id is in the result. Its files are in ${checkout}.`);
+    // A stopped rebase has HEAD part way through the replay: the tip from before it becomes a second parent,
+    // so that the commits not replayed yet stay in the result. git am has no such file and loses none.
+    const tipFile = ["rebase-merge", "rebase-apply"].map(dir => path.join(gitDir, dir, "orig-head")).find(file => fs.existsSync(file));
+    const tip = tipFile ? fs.readFileSync(tipFile, "utf8").trim() : "";
+    const holds = (commit, ancestor) => tryGit([...repo, "merge-base", "--is-ancestor", ancestor, commit]).status === 0;
+    if (tip && !holds("HEAD", tip)) {
+        fs.appendFileSync(path.join(gitDir, "MERGE_HEAD"), `${tip}\n`);
+        // Otherwise git commit drops HEAD as a parent when the tip already builds on it.
+        fs.writeFileSync(path.join(gitDir, "MERGE_MODE"), "no-ff");
+    }
+    // git commit would put a merge's autostash back into the files after committing them. As a stash it
+    // stays apart from the result, and a later collection finds it again.
+    const autostashFile = path.join(gitDir, "MERGE_AUTOSTASH");
+    const autostash = readOptional(autostashFile).trim();
+    if (autostash) {
+        ensureIdentity(repo);
+        git([...repo, "stash", "store", "-m", "autostash of an unfinished merge", autostash]);
+        fs.rmSync(autostashFile);
+    }
     const committed = fs.existsSync(path.join(gitDir, "MERGE_HEAD")) || git([...repo, "write-tree"]) !== git([...repo, "rev-parse", "HEAD^{tree}"]);
     if (committed) {
         ensureIdentity(repo);
         git([...repo, "commit", "-q", "--no-verify", "--no-gpg-sign", "--allow-empty", "-m", `Uncommitted work of ${jobId}`]);
     }
     const commit = git([...repo, "rev-parse", "HEAD"]);
-    const changed = git([...repo, "rev-parse", "HEAD^{tree}"]) !== git([...repo, "rev-parse", `${base}^{tree}`]);
-    let bytes = 0;
+    const changed = git([...repo, "rev-parse", "HEAD^{tree}"]) !== git([...repo, "rev-parse", `${base}^{tree}`])
+        || Boolean(tip) && !holds(base, tip);
+    const worktrees = addedWorktrees(repo);
+    for (const { dir } of worktrees) {
+        if (!lstat(dir))
+            continue;
+        const status = tryGit(["-C", dir, "status", "--porcelain"]);
+        if (status.status !== 0 || status.stdout)
+            warnings.push(`The worktree ${dir.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ")} that the agent added has uncommitted files: they are not in the result and are only there.`);
+    }
+    const found = extraCommits(repo, gitDir, worktrees, commit, base);
+    const extras = found.slice(0, MAX_EXTRAS).map(({ id }) => id);
+    if (found.length)
+        warnings.push(extraWarning(found, checkout));
+    const refs = extras.map((_, i) => `${EXTRA_REFS}${i + 1}`);
     // After a reset to an ancestor of the snapshot the hub already has HEAD, and git refuses an empty bundle.
-    if (changed && git([...repo, "rev-list", "--count", "HEAD", `^${base}`]) !== "0") {
-        git([...repo, "bundle", "create", bundleFile, "HEAD", `^${base}`]);
+    const wanted = changed && git([...repo, "rev-list", "--count", "HEAD", `^${base}`]) !== "0" ? ["HEAD"] : [];
+    wanted.push(...refs);
+    let bytes = 0;
+    if (wanted.length) {
+        try {
+            refs.forEach((ref, i) => git([...repo, "update-ref", ref, extras[i]]));
+            git([...repo, "bundle", "create", bundleFile, ...wanted, `^${base}`]);
+        }
+        finally {
+            for (const ref of refs)
+                tryGit([...repo, "update-ref", "-d", ref]);
+        }
         bytes = fs.statSync(bundleFile).size;
     }
-    return { type: "sync_collect", commit, committed_leftovers: committed, changed, bytes, warnings };
+    return { type: "sync_collect", commit, committed_leftovers: committed, changed, extras, bytes, warnings };
 }
 function removeCheckout(paths, request) {
     const jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
@@ -509,6 +598,7 @@ function removeCheckout(paths, request) {
             git([gitDir, "update-ref", "-d", ref]);
     }
     fs.rmSync(markerFile, { force: true });
+    fs.rmSync(execRecord(paths, jobId), { force: true });
     return { type: "sync_remove", removed: true };
 }
 function send(data) {
@@ -577,12 +667,16 @@ const SYNC_OPS = {
     async sync_remove(request, { paths }) {
         await sendReply(removeCheckout(paths, request));
     },
+    async exec(request, context) {
+        await runExec(request, context);
+    },
 };
 async function runSyncOp(request, context) {
     process.stdout.on("error", () => { });
     process.stderr.on("error", () => { });
     // Only sync_receive reads past the first line.
-    if (request.op !== "sync_receive")
+    // exec keeps it open: closing it ends the command.
+    if (request.op !== "sync_receive" && request.op !== "exec")
         process.stdin.destroy();
     try {
         await SYNC_OPS[request.op](request, context);
@@ -720,7 +814,8 @@ export async function runHost() {
                 overlayDir = "";
             } };
             process.on("exit", dropOverlay);
-            child = spawn(binary, options.args, { cwd: options.cwd, env: childEnv(), stdio: ["pipe", "pipe", "inherit"], detached: process.platform !== "win32", windowsHide: true });
+            const env = childEnv({ ...process.env, ...envFileValues(input.env_file, home) });
+            child = spawn(binary, options.args, { cwd: options.cwd, env, stdio: ["pipe", "pipe", "inherit"], detached: process.platform !== "win32", windowsHide: true });
             child.stdout.pipe(process.stdout);
             child.on("error", error => { process.stderr.write(`OMP launch failed: ${error.message}\n`); process.exitCode = 1; lines?.close(); process.stdin.destroy(); clearTimeout(deadline); });
             child.on("exit", code => { clearTimeout(deadline); clearTimeout(killTimer); lines?.close(); process.stdin.destroy(); process.exitCode = timedOut ? 124 : code ?? 1; });
@@ -744,6 +839,248 @@ export async function runHost() {
     // A first line that ends at EOF instead of a newline leaves no input to wait for.
     if (header.ended)
         stop();
+}
+// KEY=VALUE lines that setup, check and the agent get on top of the host's own environment.
+function envFileValues(file, home) {
+    if (!file)
+        return {};
+    if (typeof file !== "string" || file.includes("\0"))
+        throw new HostError("invalid_request", "Invalid env_file");
+    const resolved = /^~[\\/]/.test(file) ? path.join(home, file.slice(2)) : path.resolve(home, file);
+    let text;
+    try {
+        text = fs.readFileSync(resolved, "utf8");
+    }
+    catch (error) {
+        throw new HostError("env_file", error.code === "ENOENT"
+            ? `The env file ${file} does not exist on this host (looked for ${resolved}).`
+            : `The env file ${resolved} cannot be read on this host: ${error.code || error.message}.`);
+    }
+    const values = {};
+    for (const [index, line] of text.split(/\r?\n/).entries()) {
+        if (!line.trim() || line.trimStart().startsWith("#"))
+            continue;
+        const entry = /^\s*([A-Za-z_][A-Za-z0-9_]*)=([^\0]*)$/.exec(line);
+        // The line may hold a secret, so only its number is named.
+        if (!entry)
+            throw new HostError("env_file", `Line ${index + 1} of the env file ${resolved} is not KEY=VALUE.`);
+        values[entry[1]] = /^(["'])(.*)\1$/.exec(entry[2])?.[2] ?? entry[2];
+    }
+    return values;
+}
+// The process and every group a descendant of it started. A descendant keeps its group when its parent
+// dies, so the groups are collected while the tree still hangs together.
+function treeGroups(root) {
+    const run = spawnSync("ps", ["-A", "-o", "pid=,ppid=,pgid="], { encoding: "utf8", timeout: 5000, maxBuffer: 16 * 1024 * 1024 });
+    const rows = run.status === 0 ? run.stdout.trim().split("\n").map(line => line.trim().split(/\s+/).map(Number)) : [];
+    const tree = new Set([root]), groups = new Set([root]);
+    for (let grew = true; grew;) {
+        grew = false;
+        for (const [pid, parent, group] of rows)
+            if (!tree.has(pid) && (tree.has(parent) || group === root)) {
+                tree.add(pid);
+                grew = true;
+                // 0 and 1 would signal far more than this command.
+                if (group > 1)
+                    groups.add(group);
+            }
+    }
+    return groups;
+}
+async function killTree(root) {
+    if (!(root > 1))
+        return;
+    if (process.platform === "win32") {
+        spawnSync("taskkill.exe", ["/PID", String(root), "/T", "/F"], { stdio: "ignore", timeout: 10000 });
+        return;
+    }
+    const groups = treeGroups(root);
+    const signal = (group, name) => {
+        try {
+            process.kill(-group, name);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    };
+    const gone = async () => {
+        for (let attempt = 0; attempt < 20; attempt++) {
+            if (![...groups].some(group => signal(group, 0)))
+                return true;
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        return false;
+    };
+    for (const group of groups)
+        signal(group, "SIGTERM");
+    if (await gone())
+        return;
+    for (const group of treeGroups(root))
+        groups.add(group);
+    for (const group of groups)
+        signal(group, "SIGKILL");
+    await gone();
+}
+const EXEC_MARKER = "OMP_SUPERVISOR_EXEC";
+const MARKER_ENTRY = /^[A-Za-z_][A-Za-z0-9_]*=[0-9a-f]{32}$/;
+// The processes of this user whose environment holds exactly this NAME=token entry, this one excluded.
+function markedProcesses(entry) {
+    const pids = [];
+    if (process.platform === "linux") {
+        const wanted = Buffer.from(`\0${entry}\0`);
+        for (const name of fs.readdirSync("/proc")) {
+            if (!/^\d+$/.test(name))
+                continue;
+            let environ;
+            try {
+                environ = fs.readFileSync(`/proc/${name}/environ`);
+            }
+            catch {
+                continue;
+            }
+            if (environ.includes(wanted) || environ.subarray(0, wanted.length - 1).equals(wanted.subarray(1)))
+                pids.push(Number(name));
+        }
+    }
+    else {
+        const run = spawnSync("ps", ["-Eww", "-A", "-o", "pid=,command="], { encoding: "utf8", timeout: 10000, maxBuffer: 64 * 1024 * 1024 });
+        if (run.status !== 0)
+            return pids;
+        for (const line of run.stdout.split("\n")) {
+            const words = line.trim().split(/\s+/);
+            if (words.indexOf(entry, 1) > 0)
+                pids.push(Number(words[0]));
+        }
+    }
+    return pids.filter(pid => pid > 1 && pid !== process.pid);
+}
+// Ends every process that carries the entry, wherever it moved in the process tree: SIGTERM, then
+// SIGKILL after 2 seconds. It reports whether none is left. Windows shows no environment to scan.
+export async function stopMarked(entry) {
+    if (!MARKER_ENTRY.test(entry))
+        throw new Error("Invalid process marker");
+    if (process.platform === "win32")
+        return true;
+    const asked = new Set();
+    for (let attempt = 0; attempt < 50; attempt++) {
+        const pids = markedProcesses(entry);
+        if (!pids.length)
+            return true;
+        for (const pid of pids) {
+            if (attempt < 20 && asked.has(pid))
+                continue;
+            asked.add(pid);
+            try {
+                process.kill(pid, attempt < 20 ? "SIGTERM" : "SIGKILL");
+            }
+            catch { }
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return !markedProcesses(entry).length;
+}
+function execRecord(paths, jobId) {
+    return path.join(paths.root, "jobs", `${jobId}.exec.json`);
+}
+// After a dropped connection the earlier command can still be running in this checkout, with or
+// without the launcher that started it.
+async function stopEarlierExec(record) {
+    const token = readMarker(record)?.token;
+    if (typeof token !== "string")
+        return;
+    const entry = `${EXEC_MARKER}=${token}`;
+    if (MARKER_ENTRY.test(entry) && !await stopMarked(entry))
+        throw new HostError("busy", "An earlier setup or check command of this job is still running on the host and did not stop.");
+}
+// Runs one command, streaming its output, until it ends, its time is up, or the input or connection
+// closes. It returns only when the command's whole process tree is gone.
+function runCommand(command, { cwd, env, marker, timeout, inputClosed }) {
+    return new Promise((resolve, reject) => {
+        const child = process.platform === "win32"
+            ? spawn("cmd.exe", ["/d", "/s", "/c", `"${command}"`], { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: true })
+            : spawn("sh", ["-c", command], { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+        let stopping, timedOut = false, paused = false;
+        // The group kill misses what left the group; the marker finds it.
+        const stop = () => stopping ??= killTree(child.pid).then(() => stopMarked(marker));
+        const resume = () => {
+            paused = false;
+            child.stdout.resume();
+            child.stderr.resume();
+        };
+        const emit = text => {
+            for (let at = 0; at < text.length; at += 16384)
+                if (!process.stdout.write(`${JSON.stringify({ type: "output", data: text.slice(at, at + 16384) })}\n`) && !paused) {
+                    paused = true;
+                    child.stdout.pause();
+                    child.stderr.pause();
+                    process.stdout.once("drain", resume);
+                }
+        };
+        for (const stream of [child.stdout, child.stderr]) {
+            const decoder = new StringDecoder("utf8");
+            stream.on("data", chunk => emit(decoder.write(chunk)));
+            stream.on("end", () => emit(decoder.end()));
+        }
+        const closed = new Promise(done => child.on("close", done));
+        const timer = setTimeout(() => { timedOut = true; stop(); }, timeout);
+        process.stdin.on("end", stop).on("close", stop).on("error", stop);
+        process.stdin.resume();
+        process.stdout.on("error", stop);
+        for (const name of ["SIGTERM", "SIGINT", "SIGHUP"])
+            process.on(name, stop);
+        if (inputClosed)
+            stop();
+        child.on("error", error => {
+            clearTimeout(timer);
+            reject(new HostError("exec_failed", `The command cannot run on this host: ${error.message}`));
+        });
+        child.on("exit", async (code, signal) => {
+            clearTimeout(timer);
+            // Whatever the command left in the background ends with it.
+            await stop();
+            // A process that escaped the tree may hold the pipes open for good.
+            const linger = setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); }, 2000);
+            await closed;
+            clearTimeout(linger);
+            resolve({ exit_code: code ?? 128 + (os.constants.signals[signal] || 0), timed_out: timedOut });
+        });
+    });
+}
+function changedTracked(checkout) {
+    const run = tryGit([...checkoutRepo(checkout), "diff", "--name-only", "-z", "HEAD"]);
+    const names = run.status === 0 ? run.stdout.split("\0").filter(Boolean) : [];
+    return names.length > 10 ? [...names.slice(0, 10), `and ${names.length - 10} more`] : names;
+}
+async function runExec(request, { home, header, paths }) {
+    const jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
+    if (readMarker(paths.marker(jobId))?.hub_id !== hubId)
+        throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} from this hub.`);
+    const checkout = paths.checkout(jobId);
+    if (!lstat(checkout)?.isDirectory())
+        throw new HostError("unknown_checkout", `The checkout ${checkout} is gone.`);
+    const { command = "", timeout_ms: timeout } = request;
+    if (typeof command !== "string" || command.includes("\0"))
+        throw new HostError("invalid_request", "Invalid command");
+    if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 86400000)
+        throw new HostError("invalid_request", "Invalid timeout_ms: use 1 millisecond to 24 hours.");
+    const env = { ...process.env, ...envFileValues(request.env_file, home) };
+    let result = { exit_code: 0, timed_out: false };
+    if (command) {
+        const record = execRecord(paths, jobId);
+        await stopEarlierExec(record);
+        const token = randomBytes(16).toString("hex");
+        writeMarker(record, { token });
+        try {
+            result = await runCommand(command, { cwd: checkout, env: { ...env, [EXEC_MARKER]: token }, marker: `${EXEC_MARKER}=${token}`, timeout, inputClosed: header.ended });
+        }
+        finally {
+            if (readMarker(record)?.token === token)
+                fs.rmSync(record, { force: true });
+        }
+    }
+    await sendReply({ type: "exec", ...result, changed_tracked: command ? changedTracked(checkout) : [] });
+    process.stdin.destroy();
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)
     await runHost();

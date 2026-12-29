@@ -1,0 +1,354 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultMaxCommands = 2
+	maxSetupRetries    = 3
+	setupTailBytes     = 32 << 10
+)
+
+var (
+	syncSetupLimit = 30 * time.Minute
+	// execReplyGrace bounds how much longer than the command's own limit the host may take to answer.
+	execReplyGrace = 2 * time.Minute
+)
+
+// commandQueue counts the setup and check commands of one host; the rest wait in arrival order.
+type commandQueue struct {
+	running, limit int
+	waiting        []chan struct{}
+}
+
+var commandQueues = struct {
+	sync.Mutex
+	hosts map[string]*commandQueue
+}{hosts: map[string]*commandQueue{}}
+
+func (q *commandQueue) grantLocked() {
+	for len(q.waiting) > 0 && q.running < q.limit {
+		close(q.waiting[0])
+		q.waiting = q.waiting[1:]
+		q.running++
+	}
+}
+
+// acquireCommandSlot waits for one of the host's command slots. A wait that ctx ends gives its
+// place up.
+func acquireCommandSlot(ctx context.Context, host string, limit int) (release func(), err error) {
+	if limit <= 0 {
+		limit = defaultMaxCommands
+	}
+	ready := make(chan struct{})
+	commandQueues.Lock()
+	q := commandQueues.hosts[host]
+	if q == nil {
+		q = &commandQueue{}
+		commandQueues.hosts[host] = q
+	}
+	q.limit = limit
+	q.waiting = append(q.waiting, ready)
+	q.grantLocked()
+	commandQueues.Unlock()
+
+	select {
+	case <-ready:
+	case <-ctx.Done():
+	}
+	release = func() {
+		commandQueues.Lock()
+		defer commandQueues.Unlock()
+		q.running--
+		q.grantLocked()
+	}
+	if ctx.Err() == nil {
+		return release, nil
+	}
+	commandQueues.Lock()
+	queued := slices.Index(q.waiting, ready)
+	if queued >= 0 {
+		q.waiting = slices.Delete(q.waiting, queued, queued+1)
+	}
+	commandQueues.Unlock()
+	if queued < 0 {
+		release()
+	}
+	return nil, ctx.Err()
+}
+
+type hostCommand struct {
+	JobID     string `json:"job_id"`
+	HubID     string `json:"hub_id"`
+	Command   string `json:"command"`
+	EnvFile   string `json:"env_file"`
+	TimeoutMS int64  `json:"timeout_ms"`
+}
+
+type hostCommandResult struct {
+	ExitCode int  `json:"exit_code"`
+	TimedOut bool `json:"timed_out"`
+
+	// ChangedTracked names tracked files that differ from the checkout's HEAD afterwards.
+	ChangedTracked []string `json:"changed_tracked"`
+}
+
+// hostExec runs one command in a job's checkout. When ctx ends it closes the input, which makes the
+// host end the whole process tree, and waits for the reply that says it has.
+func hostExec(ctx context.Context, target *remoteMachine, command hostCommand, output func(string)) (hostCommandResult, error) {
+	const op = "exec"
+	var result hostCommandResult
+	payload, err := json.Marshal(struct {
+		Op string `json:"op"`
+		hostCommand
+	}{op, command})
+	if err != nil {
+		return result, err
+	}
+	callCtx, kill := context.WithCancel(context.WithoutCancel(ctx))
+	defer kill()
+	cmd, err := remoteCommand(callCtx, target)
+	if err != nil {
+		return result, err
+	}
+	configureChildProcess(cmd)
+	cmd.Cancel = func() error {
+		killProcessGroup(cmd.Process.Pid)
+		return cmd.Process.Kill()
+	}
+	cmd.WaitDelay = hostExitGrace
+	stderr := &tailBuffer{max: 4 * hostMessageLimit}
+	cmd.Stderr = stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return result, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		stdin.Close()
+		return result, err
+	}
+	if err := ctx.Err(); err != nil {
+		stdin.Close()
+		stdout.Close()
+		return result, err
+	}
+	if err := cmd.Start(); err != nil {
+		return result, &hostUnreachable{Op: op, Err: err}
+	}
+	// A process that left the group can keep the pipes open past the kill.
+	defer context.AfterFunc(callCtx, func() {
+		stdin.Close()
+		stdout.Close()
+	})()
+	grace := syncStopGrace
+	defer context.AfterFunc(ctx, func() {
+		stdin.Close()
+		time.AfterFunc(grace, kill)
+	})()
+
+	// A failed write shows as a missing reply.
+	_, _ = stdin.Write(append(payload, '\n'))
+	out := bufio.NewReader(stdout)
+	var readErr error
+	var refused error
+	for {
+		var line []byte
+		if line, readErr = readHostLine(out); readErr != nil {
+			break
+		}
+		var reply struct {
+			Type    string `json:"type"`
+			Data    string `json:"data"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(line, &reply); err != nil {
+			readErr = errors.New("the host sent something that is not a reply")
+			break
+		}
+		if reply.Type == "output" {
+			output(reply.Data)
+			continue
+		}
+		switch reply.Type {
+		case "error":
+			refused = &hostError{Op: op, Code: reply.Code, Message: hostText(reply.Message)}
+		case op:
+			readErr = json.Unmarshal(line, &result)
+		default:
+			readErr = errors.New("the host sent something that is not a reply")
+		}
+		break
+	}
+	stdin.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		kill()
+	}
+	linger := time.AfterFunc(hostExitGrace, kill)
+	defer linger.Stop()
+	_, _ = io.Copy(io.Discard, out)
+	waitErr := cmd.Wait()
+
+	switch {
+	case ctx.Err() != nil:
+		return result, ctx.Err()
+	case refused != nil:
+		return result, refused
+	case readErr == nil:
+		return result, nil
+	}
+	if errors.Is(readErr, io.EOF) {
+		readErr = errors.New("the connection closed without a reply")
+		if waitErr != nil {
+			readErr = waitErr
+		}
+	}
+	if said, _ := tailCut(sanitizeSecretString(strings.TrimSpace(stderr.String())), hostMessageLimit); said != "" {
+		readErr = fmt.Errorf("%w: %s", readErr, said)
+	}
+	return result, &hostUnreachable{Op: op, Err: readErr}
+}
+
+// runSetup prepares a new checkout before omp starts. A failure ends the job here; an error is
+// returned only for what stopped it from being tried. ctx ends with the job, its deadline included.
+func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, hub string) error {
+	j.mu.RLock()
+	machine, logPath := j.Machine, j.LogPath+".stderr"
+	command := hostCommand{JobID: j.Sync.CheckoutID, HubID: hub, Command: j.Sync.Setup, EnvFile: j.Sync.EnvFile}
+	j.mu.RUnlock()
+
+	// Without a command the call only checks that the env file is there.
+	if command.Command != "" {
+		release, err := acquireCommandSlot(ctx, machine, target.MaxCommands)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return fmt.Errorf("failed to open stderr log: %w", err)
+	}
+	defer logFile.Close()
+
+	limit := syncSetupLimit
+	deadline := time.Now().Add(limit)
+	tail := &tailBuffer{max: setupTailBytes}
+	output := func(data string) {
+		_, _ = io.WriteString(logFile, data)
+		_, _ = io.WriteString(tail, data)
+	}
+	var result hostCommandResult
+	var timedOut bool
+	for retries := 0; ; retries++ {
+		left := time.Until(deadline)
+		if left <= 0 {
+			timedOut = true
+			break
+		}
+		command.TimeoutMS = max(left.Milliseconds(), 1)
+		attempt, cancel := context.WithTimeout(ctx, left+execReplyGrace)
+		result, err = hostExec(attempt, target, command, output)
+		overdue := attempt.Err() != nil
+		cancel()
+		if ctx.Err() != nil {
+			break
+		}
+		if overdue && err != nil {
+			timedOut, err = true, nil
+			break
+		}
+		var unreachable *hostUnreachable
+		if !errors.As(err, &unreachable) || retries == maxSetupRetries {
+			timedOut = result.TimedOut
+			break
+		}
+		log.Printf("job %s: the connection dropped during setup, running it again: %v", j.ID, err)
+		output("\n[the connection to the host dropped; running setup again]\n")
+		select {
+		case <-ctx.Done():
+		case <-time.After(syncRetryDelay):
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if len(result.ChangedTracked) > 0 {
+		j.Sync.Warnings = append(j.Sync.Warnings, "Setup changed tracked files, which is part of the job's work now: "+strings.Join(result.ChangedTracked, ", "))
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var why string
+	var unreachable *hostUnreachable
+	switch {
+	case errors.As(err, &unreachable):
+		why = fmt.Sprintf("could not run: the connection dropped %d times, the last time with %s", maxSetupRetries+1, sanitizeSecretString(unreachable.Err.Error()))
+	case err != nil:
+		why = "could not run: " + sanitizeSecretString(err.Error())
+	case timedOut:
+		why = fmt.Sprintf("did not finish within %s", limit)
+	case result.ExitCode != 0:
+		why = fmt.Sprintf("failed with exit code %d", result.ExitCode)
+	default:
+		return nil
+	}
+	if j.Status != "running" || j.Sync.Pending != nil {
+		return nil
+	}
+	j.Report = setupReport(fmt.Sprintf("Setup on %s %s, so omp was not started.", j.Machine, why), tail.String())
+	j.reportPinned = true
+	log.Printf("job %s: setup on %s %s", j.ID, j.Machine, why)
+	s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})
+	return nil
+}
+
+// setupReport keeps the end of the output, and the whole report within what a result shows by
+// default, which cuts from the end.
+func setupReport(head, output string) string {
+	const label = "\n\nLast output:\n"
+	head, _ = headCut(head, defaultMaxChars/2)
+	output = strings.TrimSpace(sanitizeSecretString(output))
+	if output == "" {
+		return head
+	}
+	output, _ = tailCut(output, defaultMaxChars-len(head)-len(label))
+	return head + label + output
+}
+
+// addSyncLaunchFields names the checkout on the launch line of a synced job, so the host can keep a
+// record of the run, and hands it the env file.
+func addSyncLaunchFields(init map[string]any, spec jobSpec) error {
+	hub, err := hubID()
+	if err != nil {
+		return fmt.Errorf("cannot read this hub's id: %w", err)
+	}
+	state := spec.Sync.prior
+	if spec.attach != nil {
+		job := spec.attach.job
+		job.mu.RLock()
+		defer job.mu.RUnlock()
+		state = job.Sync
+	}
+	init["job_id"], init["hub_id"] = state.CheckoutID, hub
+	if state.EnvFile != "" {
+		init["env_file"] = state.EnvFile
+	}
+	return nil
+}

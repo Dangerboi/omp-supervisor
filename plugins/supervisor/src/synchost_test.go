@@ -128,7 +128,7 @@ func TestSyncHostRoundTripBringsTheHostsEditBack(t *testing.T) {
 	branch := ""
 	collected, err := hostSyncCollect(ctx, target, repoKey, jobID, snap.Base, func(c hostCollected, bundle io.Reader) error {
 		var err error
-		branch, err = fetchResult(ctx, snap.Root, jobID, c.Commit, bundle)
+		branch, err = fetchResult(ctx, snap.Root, jobID, c.Commit, c.Extras, bundle)
 		return err
 	})
 	if err != nil {
@@ -164,6 +164,7 @@ func TestProbeHostNamesTheUpdateForAnOldLauncher(t *testing.T) {
 func TestHostRefusalEndsAStillRunningUpload(t *testing.T) {
 	target := scriptedHost(t, "read -r line\necho '{\"type\":\"error\",\"op\":\"sync_receive\",\"code\":\"disk_full\",\"message\":\"no space left\"}'\nsleep 600\n")
 	ctx := hostTestContext(t)
+	start := time.Now()
 	_, err := hostSyncReceive(ctx, target, syncReceive{}, func(w io.Writer) error {
 		_, err := w.Write(make([]byte, 8<<20))
 		return err
@@ -172,9 +173,14 @@ func TestHostRefusalEndsAStillRunningUpload(t *testing.T) {
 	if !errors.As(err, &refused) || refused.Code != "disk_full" || ctx.Err() != nil {
 		t.Fatalf("got %v (context: %v)", err, ctx.Err())
 	}
+	// Later than this, only the grace timer for a lingering host ended it.
+	if elapsed := time.Since(start); elapsed >= hostExitGrace {
+		t.Fatalf("the refusal took %v to end the upload", elapsed)
+	}
 }
 
 func TestSyncCollectReportsATruncatedStream(t *testing.T) {
+	t.Setenv("SUPERVISOR_DATA_DIR", t.TempDir())
 	target := scriptedHost(t, "cat >/dev/null\necho '{\"commit\":\"abc\",\"changed\":true,\"bytes\":100}'\nprintf short\n")
 	var readErr error
 	_, err := hostSyncCollect(hostTestContext(t), target, "repo", "job", "base", func(_ hostCollected, r io.Reader) error {

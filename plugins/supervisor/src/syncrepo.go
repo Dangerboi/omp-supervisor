@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -248,6 +249,8 @@ func refuseUnfinished(ctx context.Context, root string) error {
 		{"rebase-merge", "a rebase"},
 		{"rebase-apply", "a rebase or am"},
 		{"CHERRY_PICK_HEAD", "a cherry-pick"},
+		{"REVERT_HEAD", "a revert"},
+		{"sequencer", "a cherry-pick or revert of several commits"},
 	} {
 		if _, err := os.Lstat(filepath.Join(gitDir, state.path)); err == nil {
 			return errors.New("cannot snapshot: " + state.name + " is in progress" + advice)
@@ -444,9 +447,16 @@ func writeBundle(ctx context.Context, root, jobID, base string, have []string, w
 	return err
 }
 
-func fetchResult(ctx context.Context, root, jobID, commit string, bundle io.Reader) (string, error) {
-	if !isObjectID(commit) {
+// fetchResult takes the result and the extra commits out of a host's bundle. commit is "" when the
+// bundle brings no result, only extras; then there is no branch.
+func fetchResult(ctx context.Context, root, jobID, commit string, extras []string, bundle io.Reader) (string, error) {
+	if commit != "" && !isObjectID(commit) {
 		return "", fmt.Errorf("the host reported %q as the result, which is not a commit id", clipText(commit, 80))
+	}
+	for _, extra := range extras {
+		if !isObjectID(extra) {
+			return "", fmt.Errorf("the host reported %q as an extra commit, which is not a commit id", clipText(extra, 80))
+		}
 	}
 	file, err := os.CreateTemp("", "omp-sync-result-*.bundle")
 	if err != nil {
@@ -464,27 +474,69 @@ func fetchResult(ctx context.Context, root, jobID, commit string, bundle io.Read
 	if err != nil {
 		return "", err
 	}
-	source := ""
+	names := map[string]string{}
 	for _, line := range strings.Split(heads, "\n") {
-		if id, name, ok := strings.Cut(line, " "); ok && id == commit {
-			source = name
-			break
+		if id, name, ok := strings.Cut(line, " "); ok {
+			names[id] = name
 		}
 	}
-	if source == "" {
-		return "", fmt.Errorf("the result bundle does not hold the reported commit %s", commit)
+	args := []string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-prune", file.Name()}
+	want := func(id, ref string) error {
+		source, ok := names[id]
+		if !ok {
+			return fmt.Errorf("the result bundle does not hold the reported commit %s", id)
+		}
+		args = append(args, "+"+source+":"+syncRefPrefix+jobID+"/"+ref)
+		return nil
 	}
-	ref := syncRefPrefix + jobID + "/result"
-	if _, err := gitOutput(ctx, root, nil, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-prune",
-		file.Name(), "+"+source+":"+ref); err != nil {
+	if commit != "" {
+		if err := want(commit, "result"); err != nil {
+			return "", err
+		}
+	}
+	for i, extra := range extras {
+		if err := want(extra, "extra/"+strconv.Itoa(i+1)); err != nil {
+			return "", err
+		}
+	}
+	if commit == "" && len(extras) == 0 {
+		return "", pruneExtras(ctx, root, jobID, 0)
+	}
+	if _, err := gitOutput(ctx, root, nil, args...); err != nil {
 		return "", err
 	}
+	if err := pruneExtras(ctx, root, jobID, len(extras)); err != nil {
+		return "", err
+	}
+	if commit == "" {
+		return "", nil
+	}
+	ref := syncRefPrefix + jobID + "/result"
 	if got, err := gitCommit(ctx, root, ref); err != nil {
 		return "", err
 	} else if got != commit {
 		return "", fmt.Errorf("%s holds %s after the fetch, not the reported commit %s", ref, got, commit)
 	}
 	return pointResultBranch(ctx, root, jobID, commit)
+}
+
+// pruneExtras removes the extra refs an earlier collection of the job left past the first keep.
+func pruneExtras(ctx context.Context, root, jobID string, keep int) error {
+	prefix := syncRefPrefix + jobID + "/extra/"
+	refs, err := gitOutput(ctx, root, nil, "for-each-ref", "--format=%(refname)", prefix)
+	if err != nil {
+		return err
+	}
+	var drop strings.Builder
+	for _, ref := range strings.Fields(refs) {
+		if n, err := strconv.Atoi(strings.TrimPrefix(ref, prefix)); err != nil || n > keep {
+			fmt.Fprintf(&drop, "delete %s\n", ref)
+		}
+	}
+	if drop.Len() == 0 {
+		return nil
+	}
+	return runGit(ctx, root, nil, strings.NewReader(drop.String()), nil, "update-ref", "--stdin")
 }
 
 func setResult(ctx context.Context, root, jobID, commit string) (string, error) {

@@ -1461,6 +1461,8 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 	switch phase {
 	case syncPreparing:
 		return nil, fmt.Errorf("job %s is still preparing its checkout on the host; send the message again once status shows sync.phase working", jobID)
+	case syncSetup:
+		return nil, fmt.Errorf("job %s is still running setup on the host; send the message again once status shows sync.phase working", jobID)
 	case syncCollecting:
 		return nil, fmt.Errorf("job %s's agent has finished and its work is being collected; send the message again once the job is final, which continues it in the same checkout", jobID)
 	}

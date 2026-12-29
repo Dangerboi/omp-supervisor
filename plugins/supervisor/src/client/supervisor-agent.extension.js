@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1339,7 +1339,7 @@ function createRemoteTool(pi, tracker, identity) {
         query: str("models: substring of provider, id or selector; list/sessions: substring match"),
         machine: str("spawn/models/session/machines: exact id from machines; omitted means the default launch target"),
         cwd: str("spawn/schedule: working directory on the destination (spawn with sync: a directory of your repo on the hub's machine, default this session's); sessions: working-directory substring"),
-        sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])) })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>, and your branch, index and files are not changed." })),
+        sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])), allow_large: bool("only for after the user agreed to send large files") })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>, and your branch, index and files are not changed." })),
         model: str("spawn/schedule: model override, interpreted on the destination"),
         thinking: str("spawn/schedule: reasoning effort"),
         fallback: str("spawn/schedule: none (only the requested model; default for a concrete model), chain (destination fallback chains; default for roles), or comma-separated provider/model selectors allowed after the requested model"),
@@ -1762,7 +1762,7 @@ async function cronCommand(rest, ctx) {
     return payload ? formatCronResult(params.action, payload) : res.text;
 }
 
-function runProcess(command, args, { input, timeoutMs = 60000 } = {}) {
+function runProcess(command, args, { input, timeoutMs = 60000, env } = {}) {
     return new Promise(resolve => {
         let stdout = "", stderr = "", done = false;
         let child;
@@ -1773,7 +1773,7 @@ function runProcess(command, args, { input, timeoutMs = 60000 } = {}) {
             resolve(result);
         };
         try {
-            child = spawn(command, args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+            child = spawn(command, args, { env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
         } catch (error) {
             resolve({ code: -1, stdout: "", stderr: errorMessage(error) });
             return;
@@ -1938,6 +1938,7 @@ async function targetAdd(tokens, endpoint) {
         ...(proxyCommand ? { proxyCommand } : {}),
         ...(factoryComputer ? { factoryComputer } : {}),
         ...(sshOptions.length ? { sshOptions } : {}),
+        ...(previous.maxCommands ? { maxCommands: previous.maxCommands } : {}),
         home: toPosix(probe.home),
         ...(previous.default === true ? { default: true } : {}),
     };
@@ -2011,6 +2012,72 @@ function targetRemove(name) {
     delete machines[name];
     writeJsonFile(machinesFilePath(), machines);
     return `Removed ${name} from ${machinesFilePath()}. The copied omp-rpc-host.mjs stays on the target.`;
+}
+
+function resolvedPath(file) {
+    try {
+        return realpathSync(file);
+    } catch {
+        return path.resolve(file);
+    }
+}
+
+async function gitPath(dir, ...args) {
+    // Inherited from a git hook, these would name another repository than dir's.
+    const { GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, ...env } = process.env;
+    const res = await runProcess("git", ["-C", dir, "rev-parse", ...args], { env });
+    if (res.code !== 0) throw new Error(`git cannot read a repository at ${dir}: ${res.stderr.trim()}`);
+    return res.stdout.replace(/\r?\n$/, "");
+}
+
+// The hub finds a repository's entry the same way (syncconfig.go), so linked worktrees share one.
+async function repoCommand(rest, ctx) {
+    const [, verb, given] = /^\s*(\S*)\s*(.*?)\s*$/s.exec(rest);
+    if (!["on", "off", "show"].includes(verb)) return undefined;
+    const endpoint = resolveEndpoint();
+    if (!onHubMachine(endpoint)) return `/supervisor repo needs a session on the hub's own machine, because the hub reads its repo config there. This session calls the hub at ${endpoint.mcpUrl} as a client. Run it from a session on the hub machine that uses the local hub; nothing was changed.`;
+    const dir = path.resolve(ctx.cwd || process.cwd(), given.replace(/^(["'])(.*)\1$/, "$2").replace(/^~(?=$|[\\/])/, () => os.homedir()));
+    const commonDir = path.resolve(await gitPath(dir, "--path-format=absolute", "--git-common-dir"));
+    const folder = resolvedPath(path.basename(commonDir) === ".git" ? path.dirname(commonDir) : commonDir);
+    const file = process.env.SUPERVISOR_REPOS_FILE || path.join(supervisorHome(), "repos.json");
+    let entries;
+    try {
+        entries = readJsonObject(file) ?? {};
+    } catch (error) {
+        return `Cannot read the repo config ${file}: ${errorMessage(error)}. It was left as it is.`;
+    }
+    const keys = Object.keys(entries).filter(key => {
+        const named = key.startsWith("~/") ? path.join(os.homedir(), key.slice(2)) : key;
+        return path.isAbsolute(named) && resolvedPath(named) === folder;
+    });
+    if (keys.length > 1) return `${file}: ${keys.map(key => JSON.stringify(key)).join(" and ")} both name ${folder}; keep one. It was left as it is.`;
+    const key = keys[0] ?? folder;
+    const entry = keys.length ? entries[key] : {};
+    if (!isRecord(entry)) return `${file}: ${JSON.stringify(key)} is not a JSON object. It was left as it is.`;
+    if (verb !== "show") {
+        entries[key] = { ...entry, enabled: verb === "on" };
+        writeJsonFile(file, entries);
+        return `sync is ${verb} for ${folder} (entry ${JSON.stringify(key)} in ${file}).`;
+    }
+    const out = [
+        `sync is ${entry.enabled === true ? "on" : "off"} for ${folder}`,
+        keys.length ? `entry ${JSON.stringify(key)} in ${file}` : `no entry in ${file}; /supervisor repo on adds one`,
+    ];
+    let committedFile = "", committed = {};
+    // A bare repository has no working tree to hold the file.
+    if (await gitPath(dir, "--is-inside-work-tree") === "true") {
+        committedFile = path.join(await gitPath(dir, "--show-toplevel"), ".omp-supervisor.json");
+        try {
+            committed = readJsonObject(committedFile) ?? {};
+        } catch (error) {
+            out.push(`Cannot read ${committedFile}: ${errorMessage(error)}`);
+        }
+    }
+    for (const name of ["setup", "check"]) {
+        const [value, source] = entry[name] !== undefined ? [entry[name], file] : [committed[name], committedFile];
+        out.push(value === undefined ? `${name}: none` : `${name}: ${JSON.stringify(value)} (from ${source})`);
+    }
+    return out.join("\n");
 }
 
 function clientSetupLines(url) {
@@ -2154,8 +2221,8 @@ export default function supervisorAgent(pi) {
         ? "native omp tracker (plugin tracker off)"
         : `${tracker.mechanism()}, ${tracker.count()} tracked`;
     pi.registerCommand("supervisor", {
-        description: "Supervisor plugin: status | jobs | transcript <job> | cron add|list|show|history|pause|resume|run|rm | hub [listenHost] | target add|list|remove",
-        getArgumentCompletions: prefix => ["status", "jobs", "transcript", "cron add", "cron list", "cron show", "cron history", "cron pause", "cron resume", "cron run", "cron rm", "hub", "target add", "target list", "target remove"].filter(item => item.startsWith(prefix.trim())).map(value => ({ value, label: value })),
+        description: "Supervisor plugin: status | jobs | transcript <job> | cron add|list|show|history|pause|resume|run|rm | hub [listenHost] | target add|list|remove | repo on|off|show [folder]",
+        getArgumentCompletions: prefix => ["status", "jobs", "transcript", "cron add", "cron list", "cron show", "cron history", "cron pause", "cron resume", "cron run", "cron rm", "hub", "target add", "target list", "target remove", "repo on", "repo off", "repo show"].filter(item => item.startsWith(prefix.trim())).map(value => ({ value, label: value })),
         handler: async (args, ctx) => {
             const tokens = String(args || "").trim().split(/\s+/).filter(Boolean);
             const sub = tokens[0] || "status";
@@ -2165,13 +2232,14 @@ export default function supervisorAgent(pi) {
                 else if (sub === "jobs") text = pluginTracks() ? tracker.list() : await nativeJobsList(ctx.sessionManager?.getSessionId?.() || "");
                 else if (sub === "transcript") text = await transcriptCommand(tracker, tokens[1], ctx);
                 else if (sub === "cron") text = await cronCommand(String(args || "").trim().replace(/^cron\b/, ""), ctx);
+                else if (sub === "repo") text = await repoCommand(String(args || "").trim().replace(/^repo\b/, ""), ctx);
                 else if (sub === "hub" || sub === "target") text = hubAdminRefusal(sub === "target" ? `target ${tokens[1] || ""}`.trim() : sub, resolveEndpoint())
                     ?? (sub === "hub" ? await hubCommand(tokens[1])
                         : tokens[1] === "add" ? await targetAdd(tokens.slice(2), resolveEndpoint())
                         : tokens[1] === "list" ? targetList()
                         : tokens[1] === "remove" ? targetRemove(tokens[2])
                         : undefined);
-                if (text === undefined && !["status", "jobs", "transcript"].includes(sub)) text = "Usage: /supervisor status | /supervisor jobs | /supervisor transcript <job> | /supervisor cron add <schedule> [--to target] -- <prompt> | /supervisor cron list|show|history|pause|resume|run|rm <id> | /supervisor hub [listenHost] | /supervisor target add <name> <sshHost> [--os linux|darwin|windows] | /supervisor target list | /supervisor target remove <name>";
+                if (text === undefined && !["status", "jobs", "transcript"].includes(sub)) text = "Usage: /supervisor status | /supervisor jobs | /supervisor transcript <job> | /supervisor cron add <schedule> [--to target] -- <prompt> | /supervisor cron list|show|history|pause|resume|run|rm <id> | /supervisor hub [listenHost] | /supervisor target add <name> <sshHost> [--os linux|darwin|windows] | /supervisor target list | /supervisor target remove <name> | /supervisor repo on|off|show [folder]";
             } catch (error) {
                 text = `/supervisor ${sub} failed: ${errorMessage(error)}`;
             }

@@ -35,6 +35,9 @@ type remoteMachine struct {
 	SSHOptions []string `json:"sshOptions,omitempty"`
 
 	Policy *machinePolicy `json:"policy,omitempty"`
+
+	// MaxCommands bounds the setup and check commands of synced jobs running at once; 0 means 2.
+	MaxCommands int `json:"maxCommands,omitempty"`
 }
 
 func loadRemoteMachines() (map[string]remoteMachine, error) {
