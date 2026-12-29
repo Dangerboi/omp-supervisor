@@ -10,6 +10,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -78,6 +79,8 @@ type hostCollected struct {
 	Extras             []string `json:"extras"`
 	Bytes              int64    `json:"bytes"`
 	Warnings           []string `json:"warnings"`
+	// OnlyHere says the checkout holds work the result and extras do not carry.
+	OnlyHere bool `json:"only_here"`
 }
 
 // hostInput tells a failed write to the host apart from a failure to produce what is written.
@@ -308,6 +311,10 @@ func probeHost(ctx context.Context, alias string, target *remoteMachine) (*hostH
 }
 
 func hostSyncHave(ctx context.Context, target *remoteMachine, repoKey string) ([]string, error) {
+	// The host's answer decides what is sent, so no removal may run beside it.
+	gate := removalGate(target)
+	gate.RLock()
+	defer gate.RUnlock()
 	const op = "sync_have"
 	request := struct {
 		Op      string `json:"op"`
@@ -432,15 +439,81 @@ func hostSyncRemove(ctx context.Context, target *remoteMachine, jobID string) er
 	if err != nil {
 		return err
 	}
+	gate := removalGate(target)
+	gate.Lock()
+	defer gate.Unlock()
 	request := struct {
 		Op    string `json:"op"`
 		JobID string `json:"job_id"`
 		HubID string `json:"hub_id"`
-	}{op, jobID, hub}
+		// KeepRepo leaves the managed copy for a job that is about to get its checkout from it.
+		KeepRepo bool `json:"keep_repo,omitempty"`
+	}{op, jobID, hub, repoInTransfer(jobID)}
 	var reply struct {
 		Removed json.RawMessage `json:"removed"`
 	}
 	return hostCall(ctx, target, op, request, nil, func(line []byte, _ io.Reader) error {
 		return hostReply(op, line, &reply, func() bool { return reply.Removed != nil })
 	})
+}
+
+// removalGates keeps a removal on one host apart from the start of a transfer to it.
+var removalGates sync.Map
+
+func removalGate(target *remoteMachine) *sync.RWMutex {
+	gate, _ := removalGates.LoadOrStore(target.SSHHost+"\x00"+target.Command, &sync.RWMutex{})
+	return gate.(*sync.RWMutex)
+}
+
+// repoInTransfer reports another job that is still preparing from the repository of jobID.
+func repoInTransfer(jobID string) bool {
+	if globalStore == nil {
+		return false
+	}
+	own := globalStore.get(jobID)
+	if own == nil || own.Sync == nil {
+		return false
+	}
+	own.mu.RLock()
+	key := own.Sync.RepoKey
+	own.mu.RUnlock()
+	globalStore.mu.RLock()
+	defer globalStore.mu.RUnlock()
+	for id, j := range globalStore.jobs {
+		j.mu.RLock()
+		preparing := id != jobID && j.Status == "running" && j.phaseLocked() == syncPreparing && j.Sync.RepoKey == key
+		j.mu.RUnlock()
+		if preparing {
+			return true
+		}
+	}
+	return false
+}
+
+// hostListed is one checkout a host holds for this hub.
+type hostListed struct {
+	JobID   string `json:"job_id"`
+	RepoKey string `json:"repo_key"`
+	Created string `json:"created"`
+	Bytes   int64  `json:"bytes"`
+	Running bool   `json:"running"`
+}
+
+func hostSyncList(ctx context.Context, target *remoteMachine) ([]hostListed, error) {
+	const op = "sync_list"
+	hub, err := hubID()
+	if err != nil {
+		return nil, err
+	}
+	request := struct {
+		Op    string `json:"op"`
+		HubID string `json:"hub_id"`
+	}{op, hub}
+	var reply struct {
+		Checkouts []hostListed `json:"checkouts"`
+	}
+	err = hostCall(ctx, target, op, request, nil, func(line []byte, _ io.Reader) error {
+		return hostReply(op, line, &reply, func() bool { return reply.Checkouts != nil })
+	})
+	return reply.Checkouts, err
 }

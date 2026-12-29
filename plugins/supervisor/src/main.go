@@ -1278,6 +1278,13 @@ func registerTools(s *server.MCPServer) {
 	)
 	s.AddTool(cancelTool, handleCancel)
 
+	s.AddTool(mcp.NewTool("checkouts",
+		mcp.WithDescription("List the checkouts synced jobs keep on their hosts, with when each will be removed or why it stays. With remove, delete one now: its work is collected once more, and it stays unless all of it is in the source repository."),
+		mcp.WithString("remove", mcp.Description("Job ID whose checkout to remove now, whatever its age")),
+		mcp.WithString("caller_root_session_id", mcp.Description("Runtime-owned; do not set. Proves the caller belongs to the job's parent set (owning or secondary parent)")),
+		mcp.WithString("caller_session_id", mcp.Description("Runtime-owned; do not set. Additional linkage proof")),
+	), handleCheckouts)
+
 	s.AddTool(mcp.NewTool("extend",
 		mcp.WithDescription("Change a running job's time limit. Pass exactly one of max_time (new total limit measured from the job's start) or add (time added to the current deadline). The total must stay within 1s to 24h and the new deadline must be in the future. Returns job_id, max_time and deadline (RFC3339 UTC)."),
 		mcp.WithString("job_id", mcp.Required(), mcp.Description("Job ID returned by run")),
@@ -2567,7 +2574,7 @@ func newHTTPMux(mcpHandler http.Handler) *http.ServeMux {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"name":"Supervisor","version":"1.0.0","tools":["run","machines","status","result","events","jobs","link","ack_capture","restore_capture","cancel","models","sessions","session","steer","message","schedule","agents","agent","prompt","subagents"],"registry":"/api/agents/register"}`))
+		w.Write([]byte(`{"name":"Supervisor","version":"1.0.0","tools":["run","machines","status","result","events","jobs","link","ack_capture","restore_capture","cancel","models","sessions","session","steer","message","schedule","agents","agent","prompt","subagents","checkouts"],"registry":"/api/agents/register"}`))
 	})
 	return mux
 }
@@ -2632,6 +2639,7 @@ func main() {
 
 	globalStore.resumeQuotaWaits()
 	globalStore.resumeSyncJobs()
+	startCheckoutCleaner()
 	if globalAgents.auth.disabled {
 		log.Printf("Agent registry: registration DISABLED (SUPERVISOR_REGISTRY_DISABLED)")
 	} else if globalAgents.auth.tokenPath != "" {

@@ -511,10 +511,14 @@ function collectCheckout(paths, request, bundleFile) {
         unfinished.add("conflict resolution");
     if (unfinished.size)
         warnings.push(`The agent left an unfinished ${[...unfinished].join(" and ")}: the files were committed as they are, conflict markers included. Check them before using the result.`);
+    // Work that stays in the checkout however often it is collected, so the checkout has to stay.
+    let onlyHere = false;
     const addArgs = [...repo, "add", "-A", "--ignore-errors"];
     const add = tryGit(addArgs);
-    if (add.status === 1)
+    if (add.status === 1) {
+        onlyHere = true;
         warnings.push(`Some files could not be committed and are only in ${checkout}: ${add.stderr.trim().slice(-1000)}`);
+    }
     else if (add.status !== 0)
         throw new HostError("git_failed", gitFailure(addArgs, add));
     for (const line of git([...repo, "diff-index", "--cached", "--no-renames", "HEAD"]).split("\n"))
@@ -552,13 +556,21 @@ function collectCheckout(paths, request, bundleFile) {
         if (!lstat(dir))
             continue;
         const status = tryGit(["-C", dir, "status", "--porcelain"]);
-        if (status.status !== 0 || status.stdout)
+        if (status.status !== 0 || status.stdout) {
+            onlyHere = true;
             warnings.push(`The worktree ${dir.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ")} that the agent added has uncommitted files: they are not in the result and are only there.`);
+        }
     }
+    // A repository inside the checkout, a submodule or one of its own, may hold work only it has.
+    for (const entry of git([...repo, "ls-files", "-s", "-z"]).split("\0"))
+        if (entry.startsWith("160000 ") && lstat(path.join(checkout, entry.slice(entry.indexOf("\t") + 1), ".git")))
+            onlyHere = true;
     const found = extraCommits(repo, gitDir, worktrees, commit, base);
     const extras = found.slice(0, MAX_EXTRAS).map(({ id }) => id);
     if (found.length)
         warnings.push(extraWarning(found, checkout));
+    if (found.length > MAX_EXTRAS)
+        onlyHere = true;
     const refs = extras.map((_, i) => `${EXTRA_REFS}${i + 1}`);
     // After a reset to an ancestor of the snapshot the hub already has HEAD, and git refuses an empty bundle.
     const wanted = changed && git([...repo, "rev-list", "--count", "HEAD", `^${base}`]) !== "0" ? ["HEAD"] : [];
@@ -575,7 +587,7 @@ function collectCheckout(paths, request, bundleFile) {
         }
         bytes = fs.statSync(bundleFile).size;
     }
-    return { type: "sync_collect", commit, committed_leftovers: committed, changed, extras, bytes, warnings };
+    return { type: "sync_collect", commit, committed_leftovers: committed, changed, extras, bytes, warnings, only_here: onlyHere };
 }
 // The checkout's id, once its marker says it belongs to the hub that asks.
 function ownedJob(paths, request) {
@@ -583,6 +595,63 @@ function ownedJob(paths, request) {
     if (readMarker(paths.marker(jobId))?.hub_id !== hubId)
         throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} from this hub.`);
     return jobId;
+}
+// Whether an omp, setup or check command of the checkout is still running.
+function aliveIn(paths, jobId) {
+    const run = readMarker(runRecord(paths, jobId)), exec = readMarker(execRecord(paths, jobId));
+    const entry = runEntry(run);
+    if (entry && (sameProcess(run.launcher, run.launcher_start) || sameProcess(run.omp, run.omp_start) || markedProcesses(entry).length))
+        return true;
+    const command = `${EXEC_MARKER}=${exec?.token}`;
+    return MARKER_ENTRY.test(command) && (sameProcess(exec.launcher, exec.launcher_start) || markedProcesses(command).length > 0);
+}
+// The bytes of the files below dir; links are counted, not followed.
+function treeBytes(dir) {
+    let total = 0;
+    const left = [dir];
+    while (left.length) {
+        const current = left.pop();
+        let names;
+        try {
+            names = fs.readdirSync(current);
+        }
+        catch {
+            continue;
+        }
+        for (const name of names) {
+            const file = path.join(current, name), stat = lstat(file);
+            if (stat?.isDirectory())
+                left.push(file);
+            else
+                total += stat?.size ?? 0;
+        }
+    }
+    return total;
+}
+// The markers of this host's checkouts; the run and exec records beside them have a dot in their name.
+function markers(paths) {
+    let names;
+    try {
+        names = fs.readdirSync(path.join(paths.root, "jobs"));
+    }
+    catch (error) {
+        if (error.code === "ENOENT")
+            return [];
+        throw error;
+    }
+    return names.filter(name => name.endsWith(".json") && HOST_ID.test(name.slice(0, -5)))
+        .map(name => ({ jobId: name.slice(0, -5), marker: readMarker(paths.marker(name.slice(0, -5))) }));
+}
+function listCheckouts(paths, request) {
+    const hubId = checkId(request, "hub_id");
+    const checkouts = markers(paths).filter(({ marker }) => marker?.hub_id === hubId).map(({ jobId, marker }) => {
+        const checkout = paths.checkout(jobId);
+        return {
+            job_id: jobId, repo_key: marker.repo_key, created: marker.created,
+            bytes: lstat(checkout)?.isDirectory() ? treeBytes(checkout) : 0, running: aliveIn(paths, jobId),
+        };
+    });
+    return { type: "sync_list", checkouts };
 }
 function removeCheckout(paths, request) {
     const jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
@@ -594,6 +663,8 @@ function removeCheckout(paths, request) {
         throw new HostError("not_owned", `Job ${jobId} on this host does not belong to this hub, so nothing was removed.`);
     if (present && !present.isDirectory())
         throw new HostError("not_owned", `${checkout} is not a folder, so nothing was removed. Check it and delete it by hand.`);
+    if (aliveIn(paths, jobId))
+        throw new HostError("busy", `Something is still running in the checkout of job ${jobId}, so nothing was removed.`);
     removeTree(checkout);
     if (fs.existsSync(paths.checkouts))
         for (const name of fs.readdirSync(paths.checkouts))
@@ -607,6 +678,10 @@ function removeCheckout(paths, request) {
     fs.rmSync(markerFile, { force: true });
     fs.rmSync(execRecord(paths, jobId), { force: true });
     fs.rmSync(runRecord(paths, jobId), { force: true });
+    // A marker is written before the managed copy is used, so another job of this repository shows here.
+    // One whose marker cannot be read may be such a job.
+    if (!request.keep_repo && HOST_ID.test(marker.repo_key) && markers(paths).every(other => other.marker?.repo_key && other.marker.repo_key !== marker.repo_key))
+        removeTree(paths.repo(marker.repo_key));
     return { type: "sync_remove", removed: true };
 }
 function send(data) {
@@ -671,6 +746,9 @@ const SYNC_OPS = {
         finally {
             removeTree(temp);
         }
+    },
+    async sync_list(request, { paths }) {
+        await sendReply(listCheckouts(paths, request));
     },
     async sync_remove(request, { paths }) {
         await sendReply(removeCheckout(paths, request));
@@ -1326,7 +1404,7 @@ async function runExec(request, { home, header, paths }) {
         const record = execRecord(paths, jobId);
         await stopEarlierExec(record);
         const token = randomBytes(16).toString("hex");
-        writeMarker(record, { token });
+        writeMarker(record, { token, launcher: process.pid, launcher_start: processStart(process.pid) });
         try {
             result = await runCommand(command, { cwd: checkout, env: { ...env, [EXEC_MARKER]: token }, marker: `${EXEC_MARKER}=${token}`, timeout, inputClosed: header.ended });
         }

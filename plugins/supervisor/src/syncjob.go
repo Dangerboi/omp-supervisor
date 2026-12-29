@@ -100,9 +100,16 @@ type jobSync struct {
 	Unsent string `json:"unsent,omitempty"`
 	// HostLive marks that the host may still run this job's omp: it is stopped before collecting.
 	HostLive bool `json:"host_live,omitempty"`
+	// Landed marks work the user's branch has taken, so the checkout is not needed any more.
+	Landed bool `json:"landed,omitempty"`
+	// Removed is when the host's checkout was deleted.
+	Removed time.Time `json:"removed,omitempty"`
+	// Kept says why the last removal of the checkout did not happen.
+	Kept string `json:"kept,omitempty"`
 
 	cancel   context.CancelFunc
 	launched chan struct{}
+	removing bool
 }
 
 func syncArg(args map[string]any) (*syncSpec, error) {
@@ -170,7 +177,7 @@ func (j *Job) syncViewLocked() map[string]any {
 	}
 	view := map[string]any{"host": j.Machine, "base": st.Base}
 	for key, value := range map[string]string{
-		"phase": st.Phase, "checkout": st.Checkout, "result": st.Result, "branch": st.ResultBranch, "error": st.Error,
+		"phase": st.Phase, "checkout": st.Checkout, "result": st.Result, "branch": st.ResultBranch, "error": st.Error, "kept": st.Kept,
 	} {
 		if value != "" {
 			view[key] = value
@@ -178,6 +185,12 @@ func (j *Job) syncViewLocked() map[string]any {
 	}
 	if st.Changed != nil {
 		view["changed"] = *st.Changed
+	}
+	if st.Landed {
+		view["landed"] = true
+	}
+	if !st.Removed.IsZero() {
+		view["removed"] = st.Removed.UTC().Format(time.RFC3339)
 	}
 	if st.Phase == syncReconnecting {
 		view["attempts"], view["last_error"] = st.Attempts, st.LastError

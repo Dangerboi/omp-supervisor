@@ -134,6 +134,12 @@ func (tail *Job) continuationSpecLocked() jobSpec {
 
 func launchContinuation(tail *Job, spec jobSpec) (*Job, error) {
 	tailID := tail.ID
+	tail.mu.RLock()
+	gone := tail.checkoutGoneLocked()
+	tail.mu.RUnlock()
+	if gone != nil {
+		return nil, gone
+	}
 	child, err := startJob(spec)
 	if err != nil {
 		return nil, fmt.Errorf("continuing job %s failed to launch: %v", tailID, err)
