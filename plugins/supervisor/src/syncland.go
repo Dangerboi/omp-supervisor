@@ -122,7 +122,7 @@ func (s *JobStore) startLandingLocked(j *Job) func() {
 	ctx, cancel := context.WithCancel(context.Background())
 	st := j.Sync
 	st.cancel, st.Phase = cancel, syncLanding
-	frame := firstNonEmpty(st.FrameBase, st.SetupBase, st.Base)
+	frame := st.frame()
 	next := &landState{State: landMerging, FrameBase: frame, FrameResult: st.Result}
 	if st.Landing != nil {
 		// A move a restart cut off, which runLanding takes up first; too late to cancel.
@@ -239,12 +239,10 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		out.handed = tries > 0
 		return out
 	}
-	root := st.Root
-	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-		if st.Land == landApply {
-			return landWait("the folder %s does not exist any more", root)
-		}
-		root = st.CommonDir
+	root := st.gitRoot()
+	// Writing into the folder needs the folder itself.
+	if st.Land == landApply && root != st.Root {
+		return landWait("the folder %s does not exist any more", st.Root)
 	}
 	if st.Land == landApply && st.Attached && !sessionThere(ctx, j) {
 		return landWait("%s, so nothing was changed in %s", j.noSession(), st.Root)
@@ -354,14 +352,12 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 			return landWait("%s has uncommitted or ignored content the landing would overwrite: %s", t.Worktree, namedPaths(overlap))
 		}
 		if st.Check != "" {
-			combined, err := combinedCommit(ctx, root, j.ID, t.Tip, tree)
+			combined, err := hubCommit(ctx, root, "", "omp-supervisor check of "+j.ID, tree, nil, t.Tip)
 			if err != nil {
 				return landWait("the combined commit could not be made: %v", err)
 			}
 			outcome := s.checkLanding(ctx, j, &st, root, t.Tip, tree, combined)
-			if err := dropSnapshot(context.WithoutCancel(ctx), root, landCheckStem+j.ID); err != nil {
-				log.Printf("job %s: the ref of the checked commit could not be removed: %v", j.ID, err)
-			}
+			dropCheckRef(ctx, root, j.ID)
 			if outcome != nil && outcome.distrusted {
 				st.Check = ""
 				continue
@@ -590,18 +586,11 @@ func checkSendSafe(ctx context.Context, root string, st *jobSync, commit string,
 	return checkSnapshotSafe(ctx, snap, cfg, false)
 }
 
-// combinedCommit holds the merged tree so that it can be sent to the host, under the ref that
-// writeBundle sends.
-func combinedCommit(ctx context.Context, root, jobID, parent, tree string) (string, error) {
-	commit, err := gitOutput(ctx, root, []string{
-		"GIT_AUTHOR_NAME=omp-supervisor", "GIT_AUTHOR_EMAIL=omp-supervisor@localhost",
-		"GIT_COMMITTER_NAME=omp-supervisor", "GIT_COMMITTER_EMAIL=omp-supervisor@localhost",
-	}, "commit-tree", "--no-gpg-sign", "-m", "omp-supervisor check of "+jobID, "-p", parent, tree)
-	if err != nil {
-		return "", err
+// dropCheckRef removes the ref that held the commit a job's check was sent.
+func dropCheckRef(ctx context.Context, root, jobID string) {
+	if err := dropSnapshot(context.WithoutCancel(ctx), root, landCheckStem+jobID); err != nil {
+		log.Printf("job %s: the ref of the checked commit could not be removed: %v", jobID, err)
 	}
-	_, err = gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+landCheckStem+jobID+"/base", commit)
-	return commit, err
 }
 
 // checkLanding runs setup and check in a checkout of the combined commit on the job's host. nil
@@ -645,9 +634,6 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 		unknown := func(err error) *landOutcome {
 			return fail("%s; whether %s fails without the job's change too could not be told: %v", why, st.Branch, err)
 		}
-		if _, err := gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+landCheckStem+j.ID+"/base", tip); err != nil {
-			return unknown(err)
-		}
 		if _, err = s.sendCheckCommit(ctx, j, st, root, tip); err == nil {
 			tipWhy, _, err = s.runCheckSteps(ctx, j, st, target, "landing: "+st.Branch+" without the job's change")
 		}
@@ -670,17 +656,19 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 	return &out
 }
 
-// sendCheckCommit puts commit, which the ref of the job's check checkout holds, into a new checkout
-// on the job's host.
+// sendCheckCommit puts commit into a new checkout on the job's host. dropCheckRef is the caller's.
 func (s *JobStore) sendCheckCommit(ctx context.Context, j *Job, st *jobSync, root, commit string) (target *remoteMachine, err error) {
 	j.mu.RLock()
 	machine := j.Machine
 	j.mu.RUnlock()
 	id := landCheckStem + j.ID
+	// The bundle is made from this ref.
+	if _, err := gitOutput(ctx, root, nil, "update-ref", jobRef(id, "base"), commit); err != nil {
+		return nil, err
+	}
 	// The same rule as for collecting: what can change is tried again within the limit.
 	sendCtx, sent := context.WithTimeout(ctx, syncCollectLimit)
 	defer sent()
-	var refused error
 	err = retryHost(sendCtx, j.ID, "sending the commit to check", func() (err error) {
 		if target, err = syncTarget(machine); err != nil {
 			return err
@@ -700,27 +688,13 @@ func (s *JobStore) sendCheckCommit(ctx context.Context, j *Job, st *jobSync, roo
 		if err := s.save(j); err != nil {
 			return fmt.Errorf("the landing could not be saved: %w", err)
 		}
-		have, err := hostSyncHave(sendCtx, target, st.RepoKey)
-		if err != nil {
-			return err
-		}
-		if refused = checkSendSafe(sendCtx, root, st, commit, have); refused != nil {
-			return nil
-		}
-		needed, err := bundleNeeded(sendCtx, root, commit, have)
-		if err != nil {
-			return err
-		}
-		var bundle func(io.Writer) error
-		if needed {
-			bundle = func(w io.Writer) error { return writeBundle(sendCtx, root, id, commit, have, w) }
-		}
-		_, err = hostSyncReceive(sendCtx, target, syncReceive{RepoKey: st.RepoKey, JobID: id, HubID: hub, Base: commit, Branch: st.Branch, HostCopy: st.HostCopy}, bundle)
-		return err
+		return sendCommit(sendCtx, target, root, st.RepoKey, id, commit,
+			func(have []string) error { return checkSendSafe(sendCtx, root, st, commit, have) },
+			func(bundle func(io.Writer) error) error {
+				_, err := hostSyncReceive(sendCtx, target, syncReceive{RepoKey: st.RepoKey, JobID: id, HubID: hub, Base: commit, Branch: st.Branch, HostCopy: st.HostCopy}, bundle)
+				return err
+			})
 	})
-	if err == nil {
-		err = refused
-	}
 	return target, err
 }
 
@@ -791,7 +765,7 @@ func (s *JobStore) removeLandCheckout(ctx context.Context, j *Job) error {
 	if err == nil {
 		// A command a killed hub left running would keep the checkout busy; a host without one refuses this.
 		_, _ = hostJobStop(ctx, target, landCheckStem+id, "")
-		err = hostSyncRemove(ctx, target, landCheckStem+id)
+		err = s.removeFromHost(ctx, target, landCheckStem+id)
 	}
 	if err != nil {
 		log.Printf("job %s: its check checkout stays on %s for now: %v", id, machine, sanitizeSecretString(err.Error()))
@@ -837,9 +811,7 @@ func (s *JobStore) dropLandLeftovers(j *Job) {
 	root := j.Sync.CommonDir
 	j.mu.RUnlock()
 	s.removeLandCheckout(context.Background(), j)
-	if err := dropSnapshot(context.Background(), root, landCheckStem+j.ID); err != nil {
-		log.Printf("job %s: the ref of the checked commit could not be removed: %v", j.ID, err)
-	}
+	dropCheckRef(context.Background(), root, j.ID)
 }
 
 // takeUpMove settles a move a restart cut off. false says there is none, or that it wrote nothing:
@@ -855,10 +827,7 @@ func (s *JobStore) takeUpMove(j *Job) (landOutcome, bool) {
 	if st.Land == landApply {
 		return s.takeUpApply(j, st, l)
 	}
-	root := st.Root
-	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-		root = st.CommonDir
-	}
+	root := st.gitRoot()
 	ctx, cancel := context.WithTimeout(context.Background(), landMoveLimit)
 	defer cancel()
 	moved, err := finishMove(ctx, root, st.Branch, l.Commit, l.Worktree)
