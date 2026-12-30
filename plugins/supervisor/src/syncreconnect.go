@@ -146,7 +146,7 @@ func (s *JobStore) reconnect(ctx context.Context, j *Job) {
 		case <-time.After(delay):
 		}
 		j.mu.Lock()
-		if j.Status != "running" || j.Sync.Pending != nil {
+		if j.Status != "running" || j.Sync.Pending != nil || claimsNothing() {
 			j.mu.Unlock()
 			return
 		}
@@ -162,6 +162,10 @@ func (s *JobStore) reconnect(ctx context.Context, j *Job) {
 		}
 		if err == nil {
 			s.save(j)
+			return
+		}
+		// Neither a failed try nor giving up is recorded by a stopping hub.
+		if claimsNothing() {
 			return
 		}
 		switch {
@@ -244,7 +248,8 @@ func stopHostAgent(ctx context.Context, target *remoteMachine, checkoutID, launc
 func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 	j.mu.Lock()
 	st := j.Sync
-	if j.Status != "running" || st.Pending != nil || st.Phase != syncReconnecting {
+	// The stop may have begun while the host was asked: the next start asks it again.
+	if j.Status != "running" || st.Pending != nil || st.Phase != syncReconnecting || claimsNothing() {
 		j.mu.Unlock()
 		return nil
 	}

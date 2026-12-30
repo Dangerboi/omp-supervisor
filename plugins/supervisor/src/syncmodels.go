@@ -380,9 +380,14 @@ var (
 	hubStopLimit = 3 * time.Second
 )
 
+// claimsNothing says that the hub is stopping, and every claimer asks it: such a hub takes up
+// nothing that waits on record and records no failure to start, so the next start finds it all
+// pending.
+func claimsNothing() bool { return hubStopping.Load() }
+
 // closeGatewayOnStop ends the gateway's servers when the hub is told to stop, on a system where they
 // would outlive it. It does not take longer than hubStopLimit or wait past a second signal, and
-// nothing is launched meanwhile.
+// nothing is claimed or launched meanwhile.
 func closeGatewayOnStop(stopped <-chan os.Signal, exit func(int)) {
 	<-stopped
 	modelGatewayMu.Lock()

@@ -67,7 +67,8 @@ func continueFinishedJob(jobID, mode, text string, source *PromptSource, caller 
 		"session_id":       child.SessionID,
 		"log_path":         child.LogPath,
 	}
-	if child.phaseLocked() == syncPreparing {
+	// The plugin takes up what a synced job is continued as, whatever its phase.
+	if child.Sync != nil {
 		resp["sync"] = child.syncViewLocked()
 	}
 	child.mu.RUnlock()

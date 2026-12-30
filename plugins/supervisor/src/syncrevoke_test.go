@@ -272,6 +272,10 @@ func TestAFollowUpOfAnAttachedJobIsAppliedForTheSameSession(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("steer: %v", out)
 	}
+	// It has no agent and uses the host's login, so it was started before the answer.
+	if out["sync"] == nil {
+		t.Fatalf("receipt of a synced continuation: %v", out)
+	}
 	next := e.job(out)
 	read(next)
 	e.lands(next)

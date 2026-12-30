@@ -150,6 +150,9 @@ func (s *ScheduleStore) pendingFor(jobID string) []*Schedule {
 }
 
 func (s *ScheduleStore) claimPending(jobID string, canceled bool) []*Schedule {
+	if claimsNothing() {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []*Schedule
@@ -192,6 +195,12 @@ func (s *ScheduleStore) markFired(sch *Schedule, childJobID string, err error) {
 	if !ok {
 		stored = sch
 		s.items[sch.ID] = stored
+	}
+	// Claimed before the stop began, so it goes back to where the next start looks.
+	if err != nil && claimsNothing() {
+		stored.Status = "pending"
+		s.saveLocked(stored)
+		return
 	}
 	stored.FiredAt = time.Now()
 	if err != nil {

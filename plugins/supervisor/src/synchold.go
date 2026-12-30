@@ -272,6 +272,11 @@ func (s *JobStore) releaseHeld(ctx context.Context, j *Job, held heldLaunch, hos
 func (s *JobStore) startReleased(spec jobSpec, decided *Job, remote *remoteMachine) error {
 	release := spec.release
 	j := release.job
+	// The stop may have begun while the host was asked.
+	if claimsNothing() {
+		hubGateway().Revoke(j.ID)
+		return errStillWaiting
+	}
 	// The user may have answered while the host was asked.
 	if session := sessionKey(spec.Caller, spec.RootSessionID); spec.canAnswer() && s.skips().has(session, spec.Machine) {
 		hubGateway().Revoke(j.ID)

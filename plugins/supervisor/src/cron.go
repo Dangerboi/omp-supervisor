@@ -322,7 +322,7 @@ func (s *CronStore) dueLocked(c *Cron, now time.Time) (string, time.Time) {
 }
 
 func (s *CronStore) maybeStartLocked(c *Cron, now time.Time) {
-	if !c.Enabled || c.Done {
+	if !c.Enabled || c.Done || claimsNothing() {
 		return
 	}
 	trigger, scheduledFor := s.dueLocked(c, now)
@@ -342,6 +342,7 @@ func (s *CronStore) maybeStartLocked(c *Cron, now time.Time) {
 	if s.activeCountLocked() >= s.maxConcurrent {
 		return
 	}
+	before := *c
 	attempt := 1
 	switch trigger {
 	case "retry":
@@ -356,6 +357,11 @@ func (s *CronStore) maybeStartLocked(c *Cron, now time.Time) {
 	}
 	run := CronRun{Trigger: trigger, ScheduledFor: scheduledFor, StartedAt: now, Status: "running", Attempt: attempt}
 	job, err := cronStartJob(c.spec(run))
+	if err != nil && claimsNothing() {
+		// Refused because the stop began: the run is still due.
+		*c = before
+		return
+	}
 	c.RunCount++
 	c.LastRunAt = now
 	c.UpdatedAt = now

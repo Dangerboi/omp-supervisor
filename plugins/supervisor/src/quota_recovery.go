@@ -125,6 +125,9 @@ func (s *JobStore) resumeAfterQuota(j *Job) {
 
 func (s *JobStore) launchQuotaResume(j *Job) (int, error) {
 
+	if claimsNothing() {
+		return 0, nil
+	}
 	continuationMu.Lock()
 	unlock := sync.OnceFunc(continuationMu.Unlock)
 	defer unlock()
@@ -256,7 +259,7 @@ func mergeModelRules(rules, added []modelRule) []modelRule {
 
 func (s *JobStore) failQuotaResume(j *Job, attempt int, err error) {
 	j.mu.Lock()
-	if !j.quotaPausedLocked() || j.Retry.RecoveryAttempt != attempt {
+	if claimsNothing() || !j.quotaPausedLocked() || j.Retry.RecoveryAttempt != attempt {
 		j.mu.Unlock()
 		return
 	}

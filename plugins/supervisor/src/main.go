@@ -1559,7 +1559,7 @@ func startJob(spec jobSpec) (*Job, error) {
 		return nil, fmt.Errorf("prompt is required")
 	}
 	// A job already on record still gets its omp: refusing that would record the job as failed.
-	if hubStopping.Load() && spec.attach == nil && spec.release == nil {
+	if claimsNothing() && spec.attach == nil && spec.release == nil {
 		return nil, fmt.Errorf("the Supervisor is stopping, so nothing was launched")
 	}
 	if err := spec.checkCompletion(); err != nil {
