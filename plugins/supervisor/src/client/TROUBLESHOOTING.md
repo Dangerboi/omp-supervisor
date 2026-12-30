@@ -123,6 +123,8 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 - **`fails without the job's change too`**: fix the check or the branch first, then steer the job. The hub remembers this for the branch tip until it restarts.
 - **`after <n> repair tries`**: the agent did not solve it. Merge the branch by hand, or steer the job with advice.
 - **`the job's checkout on <host> could not be prepared for a repair`**: the reason follows. The work is on its branch.
+- **`the files for a repair were not sent`**: the secret scan or the size limit found something in what you committed since the launch. Remove it, or merge the branch yourself.
+- **`a conflict git left no markers for is unsolved`**: the agent did not change the named files, so neither side was chosen. Merge the branch and pick the content yourself.
 - **`the <name> hook`** or signing failed: run the hook or your signing setup by hand in the repo.
 - **`kept moving`**: the branch changed during every check. Steer the job when it is quieter.
 - **`the combined commit could not be sent`** with `gitleaks found secrets` or `over the limit`: something you committed since the launch must not or cannot go to the host. Remove it, or merge the branch yourself.

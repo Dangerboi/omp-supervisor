@@ -33,7 +33,8 @@ const reply = (id, out) => Response.json({ jsonrpc: "2.0", id, result: { content
 async function harness(hub) {
   const calls = [], hooks = new Map(), tools = {};
   const pi = {
-    on: (event, fn) => hooks.set(event, fn), getSessionName: () => "landing", registerCommand() {},
+    on: (event, fn) => hooks.set(event, fn), getSessionName: () => "landing",
+    registerCommand() {},
     registerTool: spec => { tools[spec.name] = spec; },
     typebox: { Type: new Proxy({}, { get: () => (...args) => ({ args }) }) },
     getAllTools: () => [{ name: "read" }],
@@ -131,4 +132,11 @@ test("work the job's agent did not repair is handed to this session with what to
   expect(line).toContain("`git diff feed123..supervisor/sub_s`");
   expect(line).toContain("`git merge-tree --write-tree --merge-base=feed123 main supervisor/sub_s`");
   expect(line).toContain("ask the user");
+});
+
+test("a job that is being repaired says which try it is on", async () => {
+  const sync = { phase: "repairing", base: "abc", landing: { state: "repairing", branch: "main", verified: false, tries: 2 } };
+  const h = await harness(name => name === "capabilities" ? synced : { job_id: "sub_s", status: "running", sync });
+  const res = await h.run({ op: "spawn", message: "task", sync: true });
+  expect(res.content[0].text).toContain("(status running, repairing (try 2))");
 });

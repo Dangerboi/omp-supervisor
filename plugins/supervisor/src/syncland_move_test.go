@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -263,5 +264,35 @@ func TestLandingWaitsForTheStateOfTheStartBranch(t *testing.T) {
 				t.Fatalf("index %q", got)
 			}
 		})
+	}
+}
+
+func TestLandingSaysWhenTheMoveCannotBeRead(t *testing.T) {
+	old := landStep
+	// Registered first, so it runs after every task that reads it is gone.
+	t.Cleanup(func() { landStep = old })
+	e := newLandEnv(t)
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	broken := filepath.Join(bin, "broken")
+	writeScript(t, filepath.Join(bin, "git"), `case "$*" in *"merge-base --is-ancestor"*) if [ -e `+shellQuote(broken)+` ]; then exit 128; fi;; esac
+exec `+shellQuote(real)+` "$@"
+`)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	landStep = func(step string) {
+		if step == "index" {
+			writeRepoFile(t, bin, "broken", "")
+		}
+	}
+	job := e.run("[write new.txt]")
+	e.waits(job, "could not be read")
+	job.mu.RLock()
+	defer job.mu.RUnlock()
+	// The commit stays on record: the branch may well hold it.
+	if job.Sync.Landing.Commit != e.git("rev-parse", "main") {
+		t.Fatalf("kept %q", job.Sync.Landing.Commit)
 	}
 }

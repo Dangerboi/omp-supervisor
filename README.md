@@ -334,12 +334,14 @@ To follow up, send `steer` or `message` to the finished job. It continues in the
 
 A job that ends `done` is merged onto the current tip of the branch it started from and committed there as one commit. Your uncommitted edits from the snapshot are not part of it. The commit has your identity, the job's title and the trailers `Supervisor-Job:` and `Checks: passed`, `Checks: passed, before the hooks changed files` or `Checks: none (unverified)`.
 
-- **Checks:** with a `check` command, the hub runs `setup` and then `check` on the job's host, in a fresh checkout of the merged files, each for at most 30 minutes. Without one the work lands as unverified. Before the merged files are sent, the secret scan and the size limit run again over what the host does not have yet, such as commits you made since the launch. A finding keeps the work from landing; `sync.allow_large` does not apply here.
+- **Checks:** with a `check` command, the hub runs `setup` and then `check` on the job's host, in a fresh checkout of the merged files, each for at most 30 minutes. Without one the work lands as unverified. Before files are sent, the secret scan and the size limit run again over what the host does not have yet, such as commits you made since the launch. A finding keeps the work from landing; `sync.allow_large` does not apply here.
 - **Hooks and signing:** `pre-commit`, `prepare-commit-msg` and `commit-msg` run on the hub's machine, for at most 5 minutes together. The commit is signed when `commit.gpgsign` is on. Neither gets a terminal. Hooks run in a temporary worktree that has no ignored files, so a hook that needs something like `node_modules` refuses every landing. A hooks folder inside the repo (`core.hooksPath`) is used as it was before the job: a job that changes it, or a file a hook there links to, does not land. A hook can still run other files that the job changed, as it does when an agent on your machine commits.
 - **Your worktree:** if the branch is checked out, staged, unstaged and untracked work stays as it is. If the landing touches a file you have changed or not committed, nothing lands. While the branch moves, the hub holds the worktree's `index.lock`, so `git switch`, `add` and `commit` wait or fail for that moment. If git is busy there, the hub tries again for 20 seconds. A cancel does not stop the move. If the hub restarts during it, the next start finishes or undoes it; files you changed meanwhile keep your content and the result names them.
 - **Order:** one landing per repo at a time. If the branch moves during the checks, the hub merges and checks again, up to 3 times.
 
-A job that failed, was cancelled or passed its deadline never lands. Its work is on `supervisor/<job id>`.
+`sync.landed` says whether the work is on the branch; `status` `done` does not. `cancel` during a landing stops it and the work waits on its branch. Once the branch is moving, the cancel is too late.
+
+A job that failed, was cancelled or passed its deadline never lands. Its work is on `supervisor/<job id>`. A job that changed nothing has no branch, and `sync.landing.reason` says so.
 
 The work of a job that ended `done` waits on that branch, with the reason in `sync.landing.reason`, when:
 
@@ -351,15 +353,12 @@ The work of a job that ended `done` waits on that branch, with the reason in `sy
 - The branch already holds the change.
 - The scan or the size check found something in what would be sent to the host.
 
-A job that changed nothing has no branch, and `sync.landing.reason` says so.
-
-`sync.landed` says whether the work is on the branch; `status` `done` does not. `cancel` during a landing stops it and the work waits on its branch. Once the branch is moving, the cancel is too late.
-
 ##### Repair
 
 After a merge conflict or a failed check, the job's agent is resumed in its session to fix its own change, and the result is landed again.
 
 - **What it gets:** its checkout moves to the tip of the start branch merged with its change, with conflict markers after a conflict. It is told the conflicting files or the last output of the check. Your uncommitted edits are not there; ignored files stay.
+- **Conflicts without markers:** for a binary file, or a file one side deleted, git leaves one side and no markers. The agent is told which files these are. One it leaves as it got it counts as unsolved.
 - **Its branch:** after a finished repair, `supervisor/<job id>` moves on to the new result, with the earlier commits and the branch tip in its history. A repair that is cancelled or does not finish leaves the branch as it was; what the checkout held then comes back as an extra commit.
 - **Tries:** 2 by default (`repair_tries`). They count toward the job's `maxTime` and `maxCost`. A repair that ends in an error, at the deadline or at the cost limit leaves the job `done` with its work waiting. `cancel` ends it as `canceled`.
 - **No repair:** when the check also fails on the branch without the job's change, or a conflict is in files you had uncommitted when the job started.

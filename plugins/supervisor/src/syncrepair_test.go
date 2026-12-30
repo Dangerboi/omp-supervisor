@@ -396,3 +396,82 @@ func TestRepairTriesAreTheUsersToSet(t *testing.T) {
 		}
 	}
 }
+
+func TestRepairWhoseFilesMayNotBeSentGoesToTheParent(t *testing.T) {
+	fakeGitleaks(t, leakingGitleaks)
+	e := newRepairEnv(t)
+	writeRepoFile(t, e.repo, "shared.txt", "one\n")
+	commitAll(t, e.repo, "start")
+	writePrivateRepos(t, map[string]any{e.repo: map[string]any{"enabled": true, "secret_scan": true}})
+	job := e.heldJob("[write shared.txt]")
+	writeRepoFile(t, e.repo, "key", secretLine())
+	writeRepoFile(t, e.repo, "shared.txt", "theirs\n")
+	theirs := commitAll(t, e.repo, "theirs")
+	e.release(job)
+	result := e.handed(job, 0, "gitleaks found secrets", "shared.txt")
+	if reason, _ := landView(t, result)["reason"].(string); strings.Contains(reason, scanSecret()) {
+		t.Fatalf("reason %q", reason)
+	}
+	if e.ops("sync_set") != 0 || e.ops("sync_receive") != 1 || len(e.repairPrompts()) != 0 || e.git("rev-parse", "main") != theirs {
+		t.Fatalf("%d checkouts set, %d transfers, %d prompts", e.ops("sync_set"), e.ops("sync_receive"), len(e.repairPrompts()))
+	}
+}
+
+// binaryConflict starts a job whose change to a binary file conflicts, which leaves no markers.
+func (e *syncEnv) binaryConflict() (job *Job, theirs string) {
+	e.t.Helper()
+	writeRepoFile(e.t, e.repo, ".gitattributes", "*.bin binary\n")
+	writeRepoFile(e.t, e.repo, "data.bin", "one\n")
+	commitAll(e.t, e.repo, "start")
+	job = e.heldJob("[write data.bin]")
+	writeRepoFile(e.t, e.repo, "data.bin", "theirs\n")
+	theirs = commitAll(e.t, e.repo, "theirs")
+	e.release(job)
+	return job, theirs
+}
+
+func TestConflictWithoutMarkersLandsOnlyWhenTheFileWasDecided(t *testing.T) {
+	t.Run("decided", func(t *testing.T) {
+		e := newRepairEnv(t)
+		e.onRepair(`echo both > data.bin`)
+		job, _ := e.binaryConflict()
+		e.lands(job)
+		if got := e.git("show", "main:data.bin"); got != "both" {
+			t.Fatalf("data.bin %q", got)
+		}
+		if prompt := e.repairPrompts()[0]; !strings.Contains(prompt, "left no markers in these files, which hold one side only: data.bin") {
+			t.Fatalf("prompt: %s", prompt)
+		}
+	})
+	t.Run("left as given", func(t *testing.T) {
+		e := newRepairEnv(t)
+		e.onRepair(`echo x >> notes.txt`)
+		job, theirs := e.binaryConflict()
+		e.handed(job, 2, "no markers", "data.bin")
+		if e.git("rev-parse", "main") != theirs {
+			t.Fatalf("main moved: %s", e.git("log", "-p", "-1", "main"))
+		}
+		// Going on with the job does not decide it either.
+		res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[write other.txt]"})
+		if res.IsError {
+			t.Fatalf("steer: %v", out)
+		}
+		e.handed(e.job(out), 2, "data.bin")
+		if e.git("rev-parse", "main") != theirs {
+			t.Fatalf("main moved: %s", e.git("log", "-p", "-1", "main"))
+		}
+	})
+}
+
+func TestNoRepairOnceLandingIsTurnedOff(t *testing.T) {
+	e := newRepairEnv(t)
+	e.configure(map[string]any{"check": `if [ -e new.txt ]; then : > "$HOME/checking"; while [ ! -e "$HOME/go" ]; do sleep 0.02; done; exit 3; fi`})
+	job := e.run("[write new.txt]")
+	e.waitFile("checking")
+	e.configure(map[string]any{"land": "branch"})
+	e.hostFile("go", "")
+	e.waits(job, "no repair was tried", "exit code 3")
+	if len(e.repairPrompts()) != 0 || e.ops("sync_set") != 0 {
+		t.Fatalf("%d repair prompts, %d checkouts set", len(e.repairPrompts()), e.ops("sync_set"))
+	}
+}

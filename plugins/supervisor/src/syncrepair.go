@@ -25,12 +25,35 @@ const (
 
 // repairFailure is a conflict or a failed check that the job's author can be asked to fix.
 type repairFailure struct {
-	// reason is for the result, detail for the author. failed is what a failure of the repair itself
-	// goes back to; empty means reason.
-	reason, detail, failed string
+	// reason is for the result, detail for the author. failed and failedDetail are those of the
+	// conflict or check that a later failure of the repair itself goes back to; empty means these.
+	reason, detail, failed, failedDetail string
 	// tip and tree are the branch tip and the merged tree the author gets.
 	tip, tree string
 	conflicts bool
+	// markerless are conflicted files that hold one side and no markers.
+	markerless []string
+}
+
+// unsolvedConflict are files git left no markers in: one that stays as Given holds it was not
+// decided by anyone, so it must not land.
+type unsolvedConflict struct {
+	Given string   `json:"given"`
+	Paths []string `json:"paths"`
+}
+
+// untouched names the files that result holds as the repair was given them.
+func (u *unsolvedConflict) untouched(ctx context.Context, root, result string) ([]string, error) {
+	if u == nil {
+		return nil, nil
+	}
+	out, err := gitOutput(ctx, root, []string{"GIT_LITERAL_PATHSPECS=1"},
+		append([]string{"diff-tree", "-r", "-z", "--no-renames", "--name-only", u.Given, result, "--"}, u.Paths...)...)
+	if err != nil {
+		return nil, err
+	}
+	changed := splitNUL(out)
+	return slices.DeleteFunc(slices.Clone(u.Paths), func(path string) bool { return slices.Contains(changed, path) }), nil
 }
 
 func repairable(f repairFailure) landOutcome { return landOutcome{repair: &f} }
@@ -42,12 +65,20 @@ func (s *jobSync) repairTries() int {
 	return *s.RepairTries
 }
 
-func conflictFailure(branch, tip, tree string, conflicts []landConflict) repairFailure {
+func conflictFailure(ctx context.Context, root, branch, tip, tree string, conflicts []landConflict) (repairFailure, error) {
+	marked, err := markedFiles(ctx, root, tip, tree)
+	if err != nil {
+		return repairFailure{}, err
+	}
 	paths := make([]string, len(conflicts))
+	var markerless []string
 	var detail strings.Builder
 	fmt.Fprintf(&detail, "merging it onto %s conflicts in these files, with git's message for each:", branch)
 	for i, c := range conflicts {
 		paths[i] = c.Path
+		if !slices.Contains(marked, c.Path) && !slices.Contains(markerless, c.Path) {
+			markerless = append(markerless, c.Path)
+		}
 		if i < maxNamedWarnings {
 			fmt.Fprintf(&detail, "\n- %s: %s", c.Path, firstNonEmpty(c.Message, c.Kind))
 		}
@@ -57,8 +88,8 @@ func conflictFailure(branch, tip, tree string, conflicts []landConflict) repairF
 	}
 	return repairFailure{
 		reason: fmt.Sprintf("it has a conflict with %s in %s", branch, namedPaths(paths)),
-		detail: detail.String(), tip: tip, tree: tree, conflicts: true,
-	}
+		detail: detail.String(), tip: tip, tree: tree, conflicts: true, markerless: markerless,
+	}, nil
 }
 
 func repairPrompt(branch, check string, f *repairFailure, try, of int) string {
@@ -73,7 +104,10 @@ func repairPrompt(branch, check string, f *repairFailure, try, of int) string {
 	}
 	b.WriteString(". Your earlier commits are in its history. Uncommitted edits the user had when you started are not there, and ignored files are as you left them.\n\nFix only your own change, so that it ")
 	if f.conflicts {
-		b.WriteString("merges with these files. Resolve every conflict marker; where git's message names a file without markers, check which version is there.")
+		b.WriteString("merges with these files. Resolve every conflict marker.")
+		if len(f.markerless) > 0 {
+			fmt.Fprintf(&b, " Git left no markers in these files, which hold one side only: %s. Write into each what should land, or delete it; one you leave exactly as it is counts as unsolved.", strings.Join(f.markerless, ", "))
+		}
 	} else {
 		b.WriteString("passes the check with these files.")
 	}
@@ -91,7 +125,7 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	passed := j.deadlinePassedLocked(time.Now())
 	j.mu.RUnlock()
 
-	// The head of a reason is what survives its limit, so why no repair comes first.
+	// Why there is no repair comes first: the start of a reason survives its limit.
 	handed := func(why string, args ...any) (bool, landOutcome) {
 		if why != "" {
 			why = fmt.Sprintf(why, args...) + ": "
@@ -102,9 +136,15 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	}
 	canceled := func() (bool, landOutcome) { return false, landWait("%s", landCanceledBy) }
 	limit := st.repairTries()
+	// The check can take long, and the user may have turned landing off since it started.
+	private, err := enabledEntry(st.CommonDir)
 	switch {
 	case ctx.Err() != nil:
 		return canceled()
+	case err != nil:
+		return false, landWait("%v: %s", err, f.reason)
+	case private.land != nil && *private.land == "branch":
+		return false, landWait(`"land" is "branch" in the private entry of the repository, so no repair was tried: %s`, f.reason)
 	case limit == 0:
 		return handed("")
 	case tries >= limit:
@@ -113,7 +153,7 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 		return handed("the job's agent cannot be resumed, as it has no session")
 	case passed:
 		return handed("no time is left for a repair")
-	case st.Checkout == "" || !st.Removed.IsZero():
+	case st.Checkout == "" || !st.Removed.IsZero() || !st.Removing.IsZero():
 		return handed("the job's checkout is gone")
 	}
 
@@ -156,6 +196,7 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 		sendCtx, stop = context.WithDeadline(sendCtx, deadline)
 		defer stop()
 	}
+	var refused error
 	err = retryHost(sendCtx, j.ID, "setting the checkout for a repair", func() error {
 		target, err := syncTarget(machine)
 		if err != nil {
@@ -164,6 +205,10 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 		have, err := hostSyncHave(sendCtx, target, st.RepoKey)
 		if err != nil {
 			return err
+		}
+		// Not sent, and asking again would find the same.
+		if refused = checkSendSafe(sendCtx, root, &st, commit, have); refused != nil {
+			return nil
 		}
 		needed, err := bundleNeeded(sendCtx, root, commit, have)
 		if err != nil {
@@ -175,8 +220,11 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 		}
 		return hostSyncSet(sendCtx, target, syncSet{RepoKey: st.RepoKey, JobID: st.CheckoutID, Base: st.Base, Commit: commit, Subdir: st.Subdir}, bundle)
 	})
-	if ctx.Err() != nil && err != nil {
+	if ctx.Err() != nil && (err != nil || refused != nil) {
 		return canceled()
+	}
+	if err == nil && refused != nil {
+		return handed("the files for a repair were not sent to %s (%s)", machine, hostText(refused.Error()))
 	}
 	if err != nil {
 		return handed("the job's checkout on %s could not be prepared for a repair (%s)", machine, hostText(err.Error()))
@@ -199,8 +247,14 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	l.State, l.Given, l.Report = landRepairing, "", j.Report
 	l.Reason, _ = headCut(sanitizeSecretString(f.reason), maxLandReason)
 	l.Failed, _ = headCut(sanitizeSecretString(firstNonEmpty(f.failed, f.reason)), maxLandReason)
+	// What the prompt promises is kept whole for a later try: the reason's limit is far below it.
+	l.FailedDetail, _ = headCut(sanitizeSecretString(firstNonEmpty(f.failedDetail, f.detail)), maxRepairOutput+maxLandReason)
 	if f.conflicts {
 		l.Given = commit
+	}
+	cur.Unsolved = nil
+	if len(f.markerless) > 0 {
+		cur.Unsolved = &unsolvedConflict{Given: commit, Paths: f.markerless}
 	}
 	cur.Pending, cur.Unfinished, cur.LaunchID = nil, nil, newLaunchID()
 	cur.Unsent = syncPromptPrefix + "\n\n" + repairPrompt(cur.Branch, cur.Check, f, l.Tries, limit)

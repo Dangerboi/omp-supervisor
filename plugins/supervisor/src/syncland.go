@@ -227,12 +227,25 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		if len(conflicts) > 0 {
 			return s.landConflicted(ctx, root, &st, t.Tip, tree, conflicts)
 		}
-		if l.Tries > 0 && (len(marked) > 0 || l.Given == l.FrameResult) {
-			what := "the repair changed nothing"
-			if l.Given != l.FrameResult {
-				what = "the result still holds conflict markers in " + namedPaths(marked)
-			}
-			return repairable(repairFailure{reason: what + " after this: " + l.Failed, detail: what + ". Before it, " + l.Failed, failed: l.Failed, tip: t.Tip, tree: tree, conflicts: true})
+		untouched, err := st.Unsolved.untouched(ctx, root, l.FrameResult)
+		if err != nil {
+			return landWait("the repaired result could not be read: %v", err)
+		}
+		var what string
+		switch {
+		case l.Tries > 0 && l.Given == l.FrameResult:
+			what = "the repair changed nothing"
+		case l.Tries > 0 && len(marked) > 0:
+			what = "the result still holds conflict markers in " + namedPaths(marked)
+		case len(untouched) > 0:
+			what = "a conflict git left no markers for is unsolved: " + namedPaths(untouched) + " is as the repair was given it"
+		}
+		if what != "" {
+			return repairable(repairFailure{
+				reason: what + ", after this: " + l.Failed, detail: what + ". Before it, " + l.FailedDetail,
+				failed: l.Failed, failedDetail: l.FailedDetail,
+				tip: t.Tip, tree: tree, conflicts: true, markerless: untouched,
+			})
 		}
 		tipTree, err := gitOutput(ctx, root, nil, "rev-parse", t.Tip+"^{tree}")
 		if err != nil {
@@ -310,7 +323,11 @@ func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync,
 			return landWait("the work depends on uncommitted edits you had when it started, in %s", namedPaths(both))
 		}
 	}
-	return repairable(conflictFailure(st.Branch, tip, tree, conflicts))
+	f, err := conflictFailure(ctx, root, st.Branch, tip, tree, conflicts)
+	if err != nil {
+		return landWait("the conflict could not be read: %v", err)
+	}
+	return repairable(f)
 }
 
 func (s *JobStore) setLanding(j *Job, state string) {

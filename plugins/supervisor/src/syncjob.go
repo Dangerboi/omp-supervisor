@@ -128,6 +128,8 @@ type jobSync struct {
 	Landing    *landState `json:"landing,omitempty"`
 	// RepairTries is how often the author may repair a failed landing; nil takes the default.
 	RepairTries *int `json:"repair_tries,omitempty"`
+	// Unsolved outlives the job: a continuation must not land what nobody decided either.
+	Unsolved *unsolvedConflict `json:"unsolved,omitempty"`
 	// LandCheckout says the host may still hold the checkout the check ran in.
 	LandCheckout bool `json:"land_checkout,omitempty"`
 	// Landed marks work the user's branch has taken, so the checkout is not needed any more.
@@ -212,12 +214,12 @@ func (spec jobSpec) childPrompt() string {
 }
 
 func (s *jobSync) next() *jobSync {
-	frame := s.FrameBase
+	frame, unsolved := s.FrameBase, s.Unsolved
 	if s.Landing != nil && s.Landing.Held {
-		frame = s.Landing.FrameResult
+		frame, unsolved = s.Landing.FrameResult, nil
 	}
 	return &jobSync{
-		SetupBase: s.SetupBase, FrameBase: frame, Land: s.Land, RepairTries: s.RepairTries,
+		SetupBase: s.SetupBase, FrameBase: frame, Land: s.Land, RepairTries: s.RepairTries, Unsolved: unsolved,
 		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
 		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind, HostCopy: s.HostCopy,
 		Setup: s.Setup, Check: s.Check, EnvFile: s.EnvFile, Agent: s.Agent, Access: s.Access, PickID: s.PickID,
