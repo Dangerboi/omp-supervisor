@@ -1570,8 +1570,11 @@ function taskSpawns(input) {
     return new Set(names).size === names.length ? input.tasks : null;
 }
 
-const needsThisMachine = item => item.isolated === true || item.tools?.length > 0 || item.outputSchema !== undefined
-    || item.schemaMode !== undefined || item.effort !== undefined || item.model !== undefined;
+// A spawn may move only with these keys set, so that a parameter the hub does not carry is not lost.
+// solutionSpace only helps omp pick an effort, and i is omp's note of what the call is for.
+const MOVABLE_KEYS = new Set(["name", "agent", "task", "solutionSpace", "wake", "context", "tasks", "i"]);
+const needsThisMachine = input => Object.entries(input).some(([key, value]) => value !== undefined && !MOVABLE_KEYS.has(key)
+    && !(key === "isolated" && !value) && !(key === "tools" && !value?.length));
 
 // The hub is asked nothing about a folder whose private entry is not on.
 async function repoTurnedOn(cwd) {
@@ -1742,7 +1745,7 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         if (!sessionId || await taskNeedsApproval(pi, ctx, input)) return;
         const eligible = [];
         for (const item of spawns) {
-            if (needsThisMachine(item) || tracker.keptHere.has(spawnKey(item.agent, item.task))) continue;
+            if (needsThisMachine(input) || needsThisMachine(item) || tracker.keptHere.has(spawnKey(item.agent, item.task))) continue;
             const found = await remoteAgentDefinition(pi, ctx, item.agent || "task", {});
             if (!found.error && !found.blocking && !found.structured) eligible.push({ item, ...found });
         }
