@@ -564,7 +564,7 @@ func removeCheckoutCall(ctx context.Context, args map[string]any, id string) (*m
 		err = globalStore.removeCheckout(target, listed, key, true)
 	}
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("the checkout of job %s on %s stays: %s", id, key.machine, sanitizeSecretString(err.Error()))), nil
+		return toolError(ctx, hostSaid{fmt.Errorf("the checkout of job %s on %s stays: %s", id, key.machine, sanitizeSecretString(err.Error()))}), nil
 	}
 	return jsonToolResult(ctx, map[string]any{"job_id": id, "host": key.machine, "removed": true})
 }
