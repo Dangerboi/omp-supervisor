@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"os/exec"
 	"path"
@@ -337,10 +338,19 @@ func dirtyOverlap(ctx context.Context, t *target, changedPaths []string) ([]stri
 	if err != nil {
 		return nil, err
 	}
+	ignoreCase, err := gitOutput(ctx, t.Worktree, nil, "config", "--type=bool", "--get", "core.ignorecase")
+	if err != nil && gitExitCode(err) != 1 {
+		return nil, err
+	}
+	fold := func(p string) string { return p }
+	if ignoreCase == "true" {
+		// Else a rename that changes only the case finds its own file in the way.
+		fold = strings.ToLower
+	}
 	tracked := map[string]bool{} // true for a gitlink
 	for _, entry := range splitNUL(staged) {
 		if meta, path, ok := strings.Cut(entry, "\t"); ok {
-			tracked[path] = strings.HasPrefix(meta, "160000 ")
+			tracked[fold(path)] = strings.HasPrefix(meta, "160000 ")
 		}
 	}
 
@@ -351,7 +361,7 @@ func dirtyOverlap(ctx context.Context, t *target, changedPaths []string) ([]stri
 			hit = path[i] == '/' && dirty[path[:i]]
 		}
 		if !hit {
-			if hit, err = untrackedInTheWay(t.Worktree, path, tracked); err != nil {
+			if hit, err = untrackedInTheWay(t.Worktree, path, tracked, fold); err != nil {
 				return nil, err
 			}
 		}
@@ -364,7 +374,7 @@ func dirtyOverlap(ctx context.Context, t *target, changedPaths []string) ([]stri
 }
 
 // untrackedInTheWay finds what status leaves out: ignored files.
-func untrackedInTheWay(worktree, path string, tracked map[string]bool) (bool, error) {
+func untrackedInTheWay(worktree, path string, tracked map[string]bool, fold func(string) string) (bool, error) {
 	full := func(p string) string { return filepath.Join(worktree, filepath.FromSlash(p)) }
 	for i := range len(path) {
 		if path[i] != '/' {
@@ -378,7 +388,7 @@ func untrackedInTheWay(worktree, path string, tracked map[string]bool) (bool, er
 			return false, err
 		}
 		if !info.IsDir() {
-			_, ok := tracked[path[:i]]
+			_, ok := tracked[fold(path[:i])]
 			return !ok, nil
 		}
 	}
@@ -389,7 +399,7 @@ func untrackedInTheWay(worktree, path string, tracked map[string]bool) (bool, er
 	if err != nil {
 		return false, err
 	}
-	gitlink, ok := tracked[path]
+	gitlink, ok := tracked[fold(path)]
 	if !info.IsDir() {
 		return !ok, nil
 	}
@@ -405,7 +415,7 @@ func untrackedInTheWay(worktree, path string, tracked map[string]bool) (bool, er
 		if err != nil {
 			return err
 		}
-		if _, ok := tracked[filepath.ToSlash(rel)]; !ok {
+		if _, ok := tracked[fold(filepath.ToSlash(rel))]; !ok {
 			found = true
 			return filepath.SkipAll
 		}
@@ -558,6 +568,16 @@ func runLandHooks(ctx context.Context, o landOptions, tree, gitDir, msgFile stri
 	if err != nil && gitExitCode(err) != 1 {
 		return err
 	}
+	if filepath.IsAbs(hooks) {
+		inside, err := inWorktree(ctx, o.Root, hooks)
+		if err != nil {
+			return err
+		}
+		if inside != "" {
+			hooks = inside
+			config = []string{"-c", "core.hooksPath=" + filepath.Join(tree, inside)}
+		}
+	}
 	if hooks != "" && !filepath.IsAbs(hooks) {
 		changed, err := landChangedPaths(ctx, o.Root, o.Parent, o.Tree)
 		if err != nil {
@@ -589,6 +609,48 @@ func runLandHooks(ctx context.Context, o landOptions, tree, gitDir, msgFile stri
 		}
 	}
 	return nil
+}
+
+// inWorktree returns path relative to the worktree of the repository it is in, or "" when it is in
+// none or in the git dir.
+func inWorktree(ctx context.Context, root, path string) (string, error) {
+	list, err := gitOutput(ctx, root, nil, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return "", err
+	}
+	common, err := gitOutput(ctx, root, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	// The folder itself may be a link the job can change, so only what leads to it is resolved.
+	resolved := func(p string) string {
+		if dir, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+			return filepath.Join(dir, filepath.Base(p))
+		}
+		return p
+	}
+	under := func(dir string) string {
+		rel, err := filepath.Rel(resolved(dir), resolved(path))
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return ""
+		}
+		return rel
+	}
+	if under(common) != "" {
+		return "", nil
+	}
+	found := ""
+	for _, field := range strings.Split(list, "\x00") {
+		top, ok := strings.CutPrefix(field, "worktree ")
+		if !ok {
+			continue
+		}
+		// Worktrees may hold each other; the innermost leaves the shortest path.
+		if rel := under(top); rel != "" && (found == "" || len(rel) < len(found)) {
+			found = rel
+		}
+	}
+	return found, nil
 }
 
 // userHooksDir finds a relative hooks folder that the merged files do not hold: in the job's
@@ -707,6 +769,274 @@ func gitOutputUser(ctx context.Context, dir string, args ...string) (string, err
 	var out strings.Builder
 	err := runUserGit(ctx, dir, nil, nil, &out, io.Discard, args...)
 	return strings.TrimSuffix(out.String(), "\n"), err
+}
+
+// landStep is where a test stands, or dies, between the steps of a move.
+var landStep = func(string) {}
+
+var errLandHeadMoved = errors.New("the branch was checked out or switched away from during the landing")
+
+// landPartialError is a move that left files of the landing in a worktree. It is never tried again,
+// and its message ends with the commands that finish and undo it.
+type landPartialError struct{ message string }
+
+func (e *landPartialError) Error() string { return e.message }
+
+// moveBranch puts commit, whose parent is t.Tip, on the branch. The branch is named, never
+// "whatever HEAD is", and git alone writes the files.
+func moveBranch(ctx context.Context, t *target, commit string) error {
+	// The branch may have moved, or been checked out elsewhere, since t was read.
+	now, err := landTarget(ctx, t.Root, t.Branch)
+	if err != nil {
+		return err
+	}
+	if now.Tip != t.Tip {
+		return &landTipMovedError{t.Branch, t.Tip, now.Tip}
+	}
+	if now.Worktree != t.Worktree {
+		return errLandHeadMoved
+	}
+	if now.Worktree != "" {
+		return moveCheckedOut(ctx, t, commit)
+	}
+	landStep("nowhere")
+	if err := t.setRef(ctx, t.Root, commit); err != nil {
+		return err
+	}
+	landStep("ref")
+	// A worktree that switched to the branch in between holds the old files. Where git refuses, the
+	// landing's warning names them.
+	if after, err := landTarget(ctx, t.Root, t.Branch); err == nil && after.Worktree != "" {
+		if err := bringOver(ctx, after.Worktree, t.Tip, commit); err != nil {
+			log.Printf("the files of %s were not brought to %s: %v", after.Worktree, commit, err)
+		}
+	}
+	return nil
+}
+
+func (t *target) setRef(ctx context.Context, dir, commit string) error {
+	ref := "refs/heads/" + t.Branch
+	_, err := gitOutput(ctx, dir, nil, "update-ref", "-m", "omp-supervisor: land", ref, commit, t.Tip)
+	if err != nil {
+		got, readErr := gitCommit(context.WithoutCancel(ctx), dir, ref)
+		switch {
+		case readErr != nil:
+		case got == commit:
+			return nil
+		case got != t.Tip:
+			return &landTipMovedError{t.Branch, t.Tip, got}
+		}
+	}
+	return err
+}
+
+func onBranch(ctx context.Context, worktree, branch string) (bool, error) {
+	head, err := gitOutput(ctx, worktree, nil, "symbolic-ref", "-q", "HEAD")
+	if err != nil && gitExitCode(err) != 1 {
+		return false, err
+	}
+	return head == "refs/heads/"+branch, nil
+}
+
+// moveCheckedOut takes the worktree's files from the tip to the commit as `git merge --ff-only`
+// does, then moves the ref. Where HEAD changed in between, or the ref cannot move, it takes the
+// files back.
+func moveCheckedOut(ctx context.Context, t *target, commit string) error {
+	wt := t.Worktree
+	if on, err := onBranch(ctx, wt, t.Branch); err != nil {
+		return err
+	} else if !on {
+		return errLandHeadMoved
+	}
+	changed, err := landChangedPaths(ctx, t.Root, t.Tip, commit)
+	if err != nil {
+		return err
+	}
+	overlap, err := dirtyOverlap(ctx, t, changed)
+	if err != nil {
+		return err
+	}
+	if len(overlap) > 0 {
+		return &landOverwriteError{overlap}
+	}
+	landStep("head")
+	// A refusal comes before git writes anything; a failure after a clean rehearsal may not.
+	if err := moveGit(ctx, wt, "read-tree", "-n", "-m", "-u", t.Tip, commit); err != nil {
+		return err
+	}
+	if err := bringOver(ctx, wt, t.Tip, commit); err != nil {
+		fresh, cancel := context.WithTimeout(context.WithoutCancel(ctx), landCleanupLimit)
+		defer cancel()
+		written, readErr := dirtyOverlap(fresh, t, changed)
+		if readErr == nil && len(written) == 0 {
+			return err
+		}
+		return partialMove(fresh, t, commit, written, errors.Join(err, readErr))
+	}
+	landStep("files")
+	on, err := onBranch(ctx, wt, t.Branch)
+	if err == nil && !on {
+		err = errLandHeadMoved
+	}
+	if err == nil {
+		err = t.setRef(ctx, wt, commit)
+		landStep("ref")
+	}
+	if err == nil {
+		return nil
+	}
+	// Also after a move that ran out of time.
+	back, cancel := context.WithTimeout(context.WithoutCancel(ctx), landMoveLimit)
+	defer cancel()
+	if backErr := bringOver(back, wt, commit, t.Tip); backErr != nil {
+		left, readErr := dirtyOverlap(back, t, changed)
+		return partialMove(back, t, commit, left, errors.Join(err, backErr, readErr))
+	}
+	return err
+}
+
+// bringOver takes index and files from one commit to another: git keeps staged and flagged
+// entries, applies filters and sparse rules, and takes and frees the index lock.
+func bringOver(ctx context.Context, worktree, from, to string) error {
+	// Without this a changed stat alone makes git refuse.
+	if err := moveGit(ctx, worktree, "update-index", "-q", "--refresh"); err != nil {
+		return err
+	}
+	return moveGit(ctx, worktree, "read-tree", "-m", "-u", "--no-recurse-submodules", from, to)
+}
+
+// moveGit runs a git command of a move in a process group of its own, so that what kills the hub's
+// does not cut it off halfway. Its messages go to a file: a pipe to a dead hub would kill it.
+func moveGit(ctx context.Context, dir string, args ...string) error {
+	said, err := os.CreateTemp("", "omp-land-git-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(said.Name())
+	defer said.Close()
+	cmd := exec.CommandContext(ctx, "git", append([]string{
+		"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
+		"-c", "gc.auto=0",
+	}, args...)...)
+	cmd.Dir = dir
+	for _, kv := range os.Environ() {
+		if name, _, _ := strings.Cut(kv, "="); !gitLocalEnv[name] {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "SSH_ASKPASS_REQUIRE=never")
+	cmd.Stderr = said
+	detachFromTerminal(cmd)
+	endGently(cmd)
+	cmd.WaitDelay = 10 * time.Second
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		data, _ := os.ReadFile(said.Name())
+		text, _ := tailCut(strings.TrimSpace(string(data)), maxGitStderrBytes)
+		return &gitError{command: args[0], stderr: text, err: err}
+	}
+	return nil
+}
+
+func indexLock(ctx context.Context, worktree string) (string, error) {
+	return gitOutput(ctx, worktree, nil, "rev-parse", "--path-format=absolute", "--git-path", "index.lock")
+}
+
+// partialMove says what is left in the worktree and how to finish or undo it by hand.
+func partialMove(ctx context.Context, t *target, commit string, paths []string, cause error) error {
+	wt := shellQuote(t.Worktree)
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s may hold part of the landing", t.Worktree)
+	if cause != nil {
+		fmt.Fprintf(&b, " (%v)", cause)
+	}
+	if len(paths) > 0 {
+		fmt.Fprintf(&b, "; git reports these files there: %s", namedPaths(paths))
+	}
+	restore := fmt.Sprintf("git -C %s diff --name-only --no-renames %s %s | git -C %s --literal-pathspecs restore --source=%s --staged --worktree --pathspec-from-file=-",
+		wt, t.Tip, commit, wt, commit)
+	fmt.Fprintf(&b, ". Save edits of your own in them first.")
+	if lock, err := indexLock(ctx, t.Worktree); err == nil {
+		if _, err := os.Lstat(lock); err == nil {
+			fmt.Fprintf(&b, " Remove %s once no git command runs there.", lock)
+		}
+	}
+	fmt.Fprintf(&b, " To finish, run `%s` and then `git -C %s update-ref refs/heads/%s %s %s`. To undo, run that first command and then `git -C %s read-tree -m -u %s %s`.",
+		restore, wt, t.Branch, commit, t.Tip, wt, commit, t.Tip)
+	return &landPartialError{b.String()}
+}
+
+// indexHolds reports whether the worktree's index has each of paths as commit does.
+func indexHolds(ctx context.Context, worktree, commit string, paths []string) (bool, error) {
+	out, err := gitOutput(ctx, worktree, nil, "diff-index", "--cached", "--name-only", "-z", "--no-renames", commit)
+	if err != nil {
+		return false, err
+	}
+	differs := map[string]bool{}
+	for _, path := range splitNUL(out) {
+		differs[path] = true
+	}
+	return !slices.ContainsFunc(paths, func(p string) bool { return differs[p] }), nil
+}
+
+// finishMove takes up a move of the branch to commit that a restart cut off in worktree. moved says
+// the branch holds the commit. Otherwise, without an error, nothing was written and the landing can
+// start again.
+func finishMove(ctx context.Context, root, branch, commit, worktree string) (moved bool, err error) {
+	if moved, err = landedOn(root, branch, commit); moved || err != nil || worktree == "" {
+		return moved, err
+	}
+	if _, err := os.Stat(worktree); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	lock, err := indexLock(ctx, worktree)
+	if err != nil {
+		return false, err
+	}
+	// The git of the move outlives the hub.
+	locked := func() bool { _, err := os.Lstat(lock); return err == nil }
+	for deadline := time.Now().Add(landRecoverWait); locked() && time.Now().Before(deadline); {
+		time.Sleep(landRetryDelay)
+	}
+	if moved, err = landedOn(root, branch, commit); moved || err != nil {
+		return moved, err
+	}
+	tip, err := gitCommit(ctx, root, commit+"^")
+	if err != nil {
+		return false, err
+	}
+	t := &target{Root: root, Branch: branch, Tip: tip, Worktree: worktree}
+	changed, err := landChangedPaths(ctx, root, tip, commit)
+	if err != nil {
+		return false, err
+	}
+	on, err := onBranch(ctx, worktree, branch)
+	if err != nil {
+		return false, err
+	}
+	if on && !locked() {
+		if held, err := indexHolds(ctx, worktree, commit, changed); err != nil {
+			return false, err
+		} else if held {
+			now, err := gitCommit(ctx, root, "refs/heads/"+branch)
+			if err != nil {
+				return false, err
+			}
+			if now == tip {
+				if err := t.setRef(ctx, worktree, commit); err != nil {
+					return false, partialMove(ctx, t, commit, changed, err)
+				}
+				return true, nil
+			}
+		}
+	}
+	paths, err := dirtyOverlap(ctx, t, changed)
+	if err != nil || len(paths) == 0 && !locked() {
+		return false, err
+	}
+	return false, partialMove(ctx, t, commit, paths, nil)
 }
 
 func containsLanding(ctx context.Context, root, branch, commit string) (bool, error) {

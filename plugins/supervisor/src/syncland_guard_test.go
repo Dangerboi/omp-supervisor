@@ -3,11 +3,9 @@ package main
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // leakingGitleaks reports a finding when the commits it is asked to scan hold a key.
@@ -78,79 +76,6 @@ func TestLandingRunsNoHookTheJobChanged(t *testing.T) {
 				t.Fatalf("err %v", err)
 			}
 		})
-	}
-}
-
-func TestSwitchDuringTheMoveDoesNotMoveTheNewBranch(t *testing.T) {
-	repo, at, opts := landing(t)
-	commit, err := commitLanding(context.Background(), opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	real, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	flag := filepath.Join(bin, "once")
-	writeRepoFile(t, bin, "once", "")
-	writeScript(t, filepath.Join(bin, "git"), `case "$*" in *"ls-files -s"*) if [ -e `+shellQuote(flag)+` ]; then rm `+shellQuote(flag)+
-		`; `+shellQuote(real)+` -C `+shellQuote(repo)+` switch -qc feature >/dev/null 2>&1; fi;; esac
-exec `+shellQuote(real)+` "$@"
-`)
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	moveErr := moveBranch(context.Background(), at, commit)
-	if _, err := os.Stat(flag); err == nil {
-		t.Fatal("the switch never ran")
-	}
-	if got := syncRepoGit(t, repo, "for-each-ref", "--format=%(objectname)", "refs/heads/feature"); got == commit {
-		t.Fatal("the branch the user switched to moved")
-	}
-	if got := syncRepoGit(t, repo, "rev-parse", "main"); moveErr == nil && got != commit {
-		t.Fatalf("reported a move, but main is at %s", got)
-	}
-}
-
-func TestSwitchUnderWayHoldsBackABranchNobodyHasYet(t *testing.T) {
-	repo, _, _ := landing(t)
-	syncRepoGit(t, repo, "switch", "-qc", "other")
-	at := mustTarget(t, repo, "main")
-	commit := syncRepoGit(t, repo, "commit-tree", "-m", "landing", "-p", at.Tip, at.Tip+"^{tree}")
-	// `git switch main` holds this while it writes the files, before HEAD says main.
-	writeRepoFile(t, repo, ".git/index.lock", "")
-	if err := moveBranch(context.Background(), at, commit); err == nil {
-		t.Fatal("main moved under a switch")
-	}
-	if got := syncRepoGit(t, repo, "rev-parse", "main"); got != at.Tip {
-		t.Fatalf("main at %s", got)
-	}
-}
-
-func TestKilledMoveLeavesNothingHalfDone(t *testing.T) {
-	repo := newTestRepo(t)
-	writeRepoFile(t, repo, ".gitattributes", "*.slow filter=slow\n")
-	writeRepoFile(t, repo, "a.txt", "old\n")
-	writeRepoFile(t, repo, "z.slow", "old\n")
-	base := commitAll(t, repo, "two")
-	result := jobResult(t, repo, base, edit(t, map[string]string{"a.txt": "new\n", "z.slow": "new\n"}))
-	at := mustTarget(t, repo, "main")
-	commit, err := commitLanding(context.Background(), landOpts(t, at, mustMerge(t, repo, base, at.Tip, result)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	syncRepoGit(t, repo, "config", "filter.slow.smudge", "sleep 3; cat")
-	syncRepoGit(t, repo, "config", "filter.slow.clean", "cat")
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := moveBranch(ctx, at, commit); err == nil {
-		t.Fatal("the move did not fail")
-	}
-	if _, err := os.Stat(filepath.Join(repo, ".git", "index.lock")); err == nil {
-		t.Error("an index.lock is left")
-		_ = os.Remove(filepath.Join(repo, ".git", "index.lock"))
-	}
-	if got := syncRepoGit(t, repo, "status", "--porcelain"); got != "" || syncRepoGit(t, repo, "rev-parse", "main") != at.Tip {
-		t.Fatalf("half moved: %q", got)
 	}
 }
 

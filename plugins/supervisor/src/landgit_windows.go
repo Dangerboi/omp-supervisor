@@ -8,3 +8,6 @@ import "os/exec"
 func detachFromTerminal(cmd *exec.Cmd) {
 	configureChildProcess(cmd)
 }
+
+// endGently has no gentler way here than the one detachFromTerminal set.
+func endGently(*exec.Cmd) {}

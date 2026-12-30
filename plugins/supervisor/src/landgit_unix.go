@@ -16,3 +16,8 @@ func detachFromTerminal(cmd *exec.Cmd) {
 		return nil
 	}
 }
+
+// endGently makes cancelling send TERM to the group first, on which git removes its index lock.
+func endGently(cmd *exec.Cmd) {
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+}

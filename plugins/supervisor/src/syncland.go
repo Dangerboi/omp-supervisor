@@ -38,6 +38,8 @@ var (
 	landLockWait = 20 * time.Second
 	// landRetryDelay is the pause between two tries of a move.
 	landRetryDelay = 200 * time.Millisecond
+	// landRecoverWait is how long a restart waits for the git of a move to let go of the index.
+	landRecoverWait = 2 * time.Minute
 	// landMoved is where a test stands between the move of the branch and the end of the job.
 	landMoved = func() {}
 )
@@ -52,6 +54,9 @@ type landState struct {
 	Verified    bool   `json:"verified,omitempty"`
 	// HooksChanged says the hooks changed files after the check.
 	HooksChanged bool `json:"hooks_changed,omitempty"`
+	// Worktree is where the move of Commit writes files, "" where the branch is checked out
+	// nowhere. A restart looks there.
+	Worktree string `json:"worktree,omitempty"`
 	// Tries counts the repairs by the job's author, and Given is the conflicted commit the last one got.
 	Tries int    `json:"tries,omitempty"`
 	Given string `json:"given,omitempty"`
@@ -112,6 +117,9 @@ func (s *JobStore) startLandingLocked(j *Job) func() {
 	frame := firstNonEmpty(st.FrameBase, st.SetupBase, st.Base)
 	next := &landState{State: landMerging, FrameBase: frame, FrameResult: st.Result, Since: frame}
 	if st.Landing != nil {
+		// A move a restart cut off, which runLanding takes up first; too late to cancel.
+		next.Commit, next.Worktree, next.moving = st.Landing.Commit, st.Landing.Worktree, st.Landing.Commit != ""
+		next.Verified, next.HooksChanged = st.Landing.Verified, st.Landing.HooksChanged
 		next.Tries, next.Given = st.Landing.Tries, st.Landing.Given
 		next.Failed, next.FailedDetail = st.Landing.Failed, st.Landing.FailedDetail
 	}
@@ -129,7 +137,10 @@ func (s *JobStore) runLanding(ctx context.Context, j *Job, wait func(context.Con
 	if err != nil {
 		outcome = landWait("%s, while waiting for another landing in this repository", landCanceledBy)
 	} else {
-		outcome = s.land(ctx, j)
+		var taken bool
+		if outcome, taken = s.takeUpMove(j); !taken {
+			outcome = s.land(ctx, j)
+		}
 		release()
 	}
 	if outcome.repair != nil {
@@ -363,7 +374,7 @@ func (s *JobStore) moveLanding(ctx context.Context, j *Job, t *target, commit st
 		j.mu.Unlock()
 		return landWait("%s", landCanceledBy), false
 	}
-	l.moving, l.Commit, l.Verified, l.HooksChanged = true, commit, verified, hooksChanged
+	l.moving, l.Commit, l.Verified, l.HooksChanged, l.Worktree = true, commit, verified, hooksChanged, t.Worktree
 	j.mu.Unlock()
 	// A restart looks for this commit on the branch, so it is saved before the branch moves.
 	if err := s.save(j); err != nil {
@@ -384,7 +395,8 @@ func (s *JobStore) moveLanding(ctx context.Context, j *Job, t *target, commit st
 		j.mu.RUnlock()
 		var moved *landTipMovedError
 		var blocked *landOverwriteError
-		final := on || asked || errors.Is(err, errLandHeadMoved) || errors.As(err, &moved) || errors.As(err, &blocked)
+		var partial *landPartialError
+		final := on || asked || errors.Is(err, errLandHeadMoved) || errors.As(err, &moved) || errors.As(err, &blocked) || errors.As(err, &partial)
 		return !final, err
 	})
 	var unknown *landUnknownError
@@ -398,7 +410,10 @@ func (s *JobStore) moveLanding(ctx context.Context, j *Job, t *target, commit st
 		l.moving, l.Commit = false, ""
 		j.mu.Unlock()
 		var moved *landTipMovedError
+		var partial *landPartialError
 		switch {
+		case errors.As(err, &partial):
+			return landWait("%v", err), false
 		case asked:
 			return landWait("%s", landCanceledBy), false
 		case err == nil, errors.As(err, &moved), errors.Is(err, errLandHeadMoved):
@@ -431,15 +446,6 @@ func retryMove(ctx context.Context, call func() (again bool, err error)) error {
 		case <-time.After(landRetryDelay):
 		}
 	}
-}
-
-// retryLocked retries call while a worktree's index is locked.
-func retryLocked(ctx context.Context, call func() error) error {
-	return retryMove(ctx, func() (bool, error) {
-		err := call()
-		var locked *landLockedError
-		return errors.As(err, &locked), err
-	})
 }
 
 // landedOn reports whether the branch holds commit, with time of its own.
@@ -711,74 +717,81 @@ func (s *JobStore) removeLandCheckout(ctx context.Context, j *Job) error {
 	return nil
 }
 
-// recoverLanding takes up a landing a restart cut off, before anything else touches the repository:
-// the branch is looked at first, and what has to start again takes its place in line at once.
+// recoverLanding takes up a landing a restart cut off. It takes its place in line at once, and
+// what became of a move is looked at there, so the hub's start waits for nothing.
 func (s *JobStore) recoverLanding(j *Job) {
-	j.mu.RLock()
-	st := *j.Sync
-	var l landState
-	if st.Landing != nil {
-		l = *st.Landing
-	}
-	j.mu.RUnlock()
-
-	root := st.Root
-	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-		root = st.CommonDir
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), landMoveLimit)
-	defer cancel()
-	var found recoveredMove
-	var moveErr error
-	if l.Commit != "" {
-		found, moveErr = recoverMove(ctx, root, st.CommonDir, st.Branch, l.Commit)
-	}
-	on, err := landedOn(root, st.Branch, l.Commit)
-	var outcome *landOutcome
-	switch {
-	case on:
-		outcome = &landOutcome{landed: true, commit: l.Commit, verified: l.Verified, hooksChanged: l.HooksChanged}
-		if len(found.left) > 0 {
-			s.addWarning(j, fmt.Sprintf("The work landed, and in %s these files hold your content and were left as they are: %s", found.worktree, namedPaths(found.left)))
-		}
-		if moveErr != nil {
-			s.addWarning(j, fmt.Sprintf("The work landed, but the Supervisor restarted while it moved %s and %s could not be brought up to date: %v. Check `git status` there.", st.Branch, found.worktree, moveErr))
-		}
-	case err != nil:
-		out := landWait("whether %s got the commit %s could not be read: %v", st.Branch, l.Commit, err)
-		out.commit, out.unknown = l.Commit, true
-		outcome = &out
-	case moveErr != nil:
-		out := landWait("the Supervisor restarted while it moved %s, and %s may hold part of the work: %v. Check `git status` there.", st.Branch, found.worktree, moveErr)
-		outcome = &out
-	case st.Pending.Status != "done":
-		out := landWait("%s", landCanceledBy)
-		outcome = &out
-	}
-	if outcome != nil {
-		if st.Landing == nil {
-			j.mu.Lock()
+	j.mu.Lock()
+	if j.Sync.Pending.Status != "done" && (j.Sync.Landing == nil || j.Sync.Landing.Commit == "") {
+		if j.Sync.Landing == nil {
 			j.Sync.Landing = &landState{}
-			j.mu.Unlock()
 		}
-		ended := s.finishLanding(j, *outcome)
+		j.mu.Unlock()
+		ended := s.finishLanding(j, landWait("%s", landCanceledBy))
 		goSync(func() {
 			if ended {
 				s.publishSync(j)
 			} else {
 				s.save(j)
 			}
-			s.removeLandCheckout(context.Background(), j)
-			if err := dropSnapshot(context.Background(), root, landCheckStem+j.ID); err != nil {
-				log.Printf("job %s: the ref of the checked commit could not be removed: %v", j.ID, err)
-			}
+			s.dropLandLeftovers(j)
 		})
 		return
 	}
-	j.mu.Lock()
 	run := s.startLandingLocked(j)
 	j.mu.Unlock()
-	goSync(run)
+	goSync(func() {
+		s.dropLandLeftovers(j)
+		run()
+	})
+}
+
+func (s *JobStore) dropLandLeftovers(j *Job) {
+	j.mu.RLock()
+	root := j.Sync.CommonDir
+	j.mu.RUnlock()
+	s.removeLandCheckout(context.Background(), j)
+	if err := dropSnapshot(context.Background(), root, landCheckStem+j.ID); err != nil {
+		log.Printf("job %s: the ref of the checked commit could not be removed: %v", j.ID, err)
+	}
+}
+
+// takeUpMove settles a move a restart cut off. false says there is none, or that it wrote nothing:
+// the landing starts from the beginning.
+func (s *JobStore) takeUpMove(j *Job) (landOutcome, bool) {
+	j.mu.RLock()
+	st := *j.Sync
+	l := *st.Landing
+	j.mu.RUnlock()
+	if l.Commit == "" {
+		return landOutcome{}, false
+	}
+	root := st.Root
+	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		root = st.CommonDir
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), landMoveLimit)
+	defer cancel()
+	moved, err := finishMove(ctx, root, st.Branch, l.Commit, l.Worktree)
+	var partial *landPartialError
+	switch {
+	case moved:
+		if tip, err := gitCommit(ctx, root, l.Commit+"^"); err == nil {
+			s.warnUnclean(ctx, j, &target{Root: root, Branch: st.Branch, Tip: tip}, l.Commit)
+		}
+		return landOutcome{landed: true, commit: l.Commit, verified: l.Verified, hooksChanged: l.HooksChanged}, true
+	case errors.As(err, &partial):
+		return landWait("the Supervisor restarted while it moved %s. %v", st.Branch, err), true
+	case err != nil:
+		out := landWait("whether %s got the commit %s could not be read: %v", st.Branch, l.Commit, err)
+		out.commit, out.unknown = l.Commit, true
+		return out, true
+	case st.Pending.Status != "done":
+		return landWait("%s", landCanceledBy), true
+	}
+	j.mu.Lock()
+	j.Sync.Landing.Commit, j.Sync.Landing.Worktree, j.Sync.Landing.moving = "", "", false
+	j.mu.Unlock()
+	return landOutcome{}, false
 }
 
 // markedFiles names the files to which the change adds a whole conflict: a single marker line, such

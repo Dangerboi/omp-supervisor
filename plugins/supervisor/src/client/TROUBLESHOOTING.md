@@ -130,7 +130,8 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 - **`the combined commit could not be sent`** with `gitleaks found secrets` or `over the limit`: something you committed since the launch must not or cannot go to the host. Remove it, or merge the branch yourself.
 - **`the change touches ..., which belongs to the hooks folder`**: read the change on the branch, then merge it yourself.
 - **`the hooks cannot run: the worktree the job started in is gone`**: merge the branch yourself in a worktree that has the hooks.
-- **`index.lock exists`**: another git command ran in the repo for more than 20 seconds, or one was interrupted and left the file. Remove the file it names once no git command runs.
+- **`index.lock': File exists`**: another git command ran in the repo for more than 20 seconds, or one was interrupted and left the file. Remove the file it names once no git command runs.
+- **`may hold part of the landing`**: git was cut off while it updated your files, or could not take them back. Save your own edits in the named files, then run the commands in the reason to finish or undo the update. Remove `index.lock` first if the reason says so.
 
 ### No check command was saved
 

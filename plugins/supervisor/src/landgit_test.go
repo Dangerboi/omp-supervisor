@@ -444,7 +444,10 @@ func TestMoveBranchFollowsAWorktreeThatSwitchedBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	syncRepoGit(t, repo, "switch", "-qc", "newer")
-	if err := moveBranch(context.Background(), at, commit); err != nil {
+	if err := moveBranch(context.Background(), at, commit); !errors.Is(err, errLandHeadMoved) {
+		t.Fatalf("moveBranch = %v", err)
+	}
+	if err := moveBranch(context.Background(), mustTarget(t, repo, "main"), commit); err != nil {
 		t.Fatal(err)
 	}
 	if main, newer := syncRepoGit(t, repo, "rev-parse", "main"), syncRepoGit(t, repo, "rev-parse", "newer"); main != commit || newer != at.Tip {
