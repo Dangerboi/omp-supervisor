@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -48,11 +47,8 @@ func newSessionID() string {
 // ompTakesSessionID reports whether a host's `omp --version` line names 19.4.2 or newer, the first
 // with --session-id. The launcher decides the same way.
 func ompTakesSessionID(version string) bool {
-	var major, minor, patch int
-	if _, err := fmt.Sscanf(strings.TrimPrefix(version, "omp/"), "%d.%d.%d", &major, &minor, &patch); err != nil {
-		return false
-	}
-	return slices.Compare([]int{major, minor, patch}, []int{19, 4, 2}) >= 0
+	_, atLeast := ompAtLeast(version, [3]int{19, 4, 2})
+	return atLeast
 }
 
 // endCostCapLocked ends a synced job omp refuses to spend more on. omp itself keeps running.

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -99,7 +100,6 @@ type gatewayLease struct {
 	Token string
 
 	gateway *modelGateway
-	jobID   string
 	client  *gatewayClient
 }
 
@@ -269,7 +269,7 @@ func (m *modelGateway) Acquire(ctx context.Context, jobID string, models []strin
 	if err := m.awaitToken(ctx, addr, token, jobID, client); err != nil {
 		return nil, err
 	}
-	return &gatewayLease{Addr: addr, Token: token, gateway: m, jobID: jobID, client: client}, nil
+	return &gatewayLease{Addr: addr, Token: token, gateway: m, client: client}, nil
 }
 
 // Prune drops the entries of jobs that are over. live must not call back into
@@ -906,6 +906,19 @@ func gatewayChildEnv(extra []string) []string {
 	return append(env, extra...)
 }
 
+// ompAtLeast returns the first x.y.z that text names, "" for none, and whether it is min or newer.
+func ompAtLeast(text string, min [3]int) (string, bool) {
+	v := ompVersionPattern.FindStringSubmatch(text)
+	if v == nil {
+		return "", false
+	}
+	var got [3]int
+	for i := range got {
+		got[i], _ = strconv.Atoi(v[i+1])
+	}
+	return v[0], slices.Compare(got[:], min[:]) >= 0
+}
+
 func (m *modelGateway) checkOmp(ctx context.Context) (string, error) {
 	bin, err := m.locate()
 	if err != nil {
@@ -915,17 +928,10 @@ func (m *modelGateway) checkOmp(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if v := ompVersionPattern.FindStringSubmatch(out); v != nil {
-		for i, want := range gatewayMinOmp {
-			got, _ := strconv.Atoi(v[i+1])
-			if got < want {
-				return "", fmt.Errorf("omp %s on the hub's machine is too old for `omp auth-gateway serve --clients`: run `omp update` (needs %d.%d.%d or later)",
-					v[0], gatewayMinOmp[0], gatewayMinOmp[1], gatewayMinOmp[2])
-			}
-			if got > want {
-				break
-			}
-		}
+	// An unreadable version is taken to be new enough.
+	if version, atLeast := ompAtLeast(out, gatewayMinOmp); version != "" && !atLeast {
+		return "", fmt.Errorf("omp %s on the hub's machine is too old for `omp auth-gateway serve --clients`: run `omp update` (needs %d.%d.%d or later)",
+			version, gatewayMinOmp[0], gatewayMinOmp[1], gatewayMinOmp[2])
 	}
 	return bin, nil
 }
