@@ -429,9 +429,10 @@ func TestCancelDuringALandingStopsTheCheck(t *testing.T) {
 			tip := e.git("rev-parse", "main")
 			job := e.run("[write new.txt]")
 			pid := e.hostPID("check.pid")
-			for range times {
+			for n := range times {
 				_, out := callTool(t, handleCancel, map[string]any{"job_id": job.ID})
-				if out["canceled"] != true {
+				// The first cancel may have ended the job by the time of the second.
+				if out["canceled"] != true && (n == 0 || out["status"] != "canceled") {
 					t.Fatalf("cancel: %v", out)
 				}
 			}
