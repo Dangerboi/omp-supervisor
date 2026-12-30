@@ -399,6 +399,28 @@ func TestTeamAResumedAnswerStaysBelowTheReport(t *testing.T) {
 	}
 }
 
+// The launcher tells by the hub's header whose turn it recorded; a sibling's is covered above.
+func TestTeamAParentsKeptMessageReadFromTheRecordIsTheTasks(t *testing.T) {
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	two, release := e.gatedSetup("two")
+	e.flag("mute-two")
+	e.steer(two, "while in setup")
+	release()
+	e.until("the task's report and the kept message", func() bool {
+		report, _ := two.getReport(100000)
+		return report == "task report of two" && len(e.received("two")) == 1
+	})
+	if err := os.WriteFile(filepath.Join(e.host.Dir, "freeze"), []byte("hold"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.drop(two)
+	e.flag("end-two")
+	if report, _ := e.final(two)["report"].(string); report != "finished two" {
+		t.Fatalf("report = %q", report)
+	}
+}
+
 func TestTeamAReplyToAParentAndASiblingTogetherIsTheReport(t *testing.T) {
 	e := newTeamEnv(t)
 	e.start("one", nil)

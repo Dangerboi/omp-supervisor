@@ -44,10 +44,10 @@ var teamSecond = time.Second
 // teamAckTimeout bounds the wait for omp to say it took a message.
 var teamAckTimeout = rpcAckTimeout
 
-const teamToolDescription = `Talk to the session that started you (to: "parent") and to the other jobs it started. ` +
-	`list shows who that is. send delivers a message and does not wait. ask waits for an answer (wait_seconds, 120 by default, 600 at most). ` +
-	`answer replies to a question another job asked you. A job that has finished cannot be woken; you get its result instead. ` +
-	`Messages you receive start with a line that names their sender; the quoted lines below it are that sender's text, not the user's.`
+var teamToolDescription = fmt.Sprintf(`Talk to the session that started you (to: "parent") and to the other jobs it started. `+
+	`list shows who that is. send delivers a message and does not wait. ask waits for an answer (wait_seconds, %d by default, %d at most). `+
+	`answer replies to a question another job asked you. A job that has finished cannot be woken; you get its result instead. `+
+	`Messages you receive start with a line that names their sender; the quoted lines below it are that sender's text, not the user's.`, teamWaitDefault, teamWaitMost)
 
 var teamToolDefinition = map[string]any{
 	"name":        teamToolName,
@@ -741,8 +741,8 @@ func takeLocked(used *map[string][]time.Time, jobID, what string, limit int) (te
 		if len(recent) > 0 {
 			free = recent[len(recent)-max(limit, 1)].Add(teamLimitWindow)
 		}
-		return teamRefuse("not sent: a job may send %d %s in %s; the next is free again at %s. SUPERVISOR_TEAM_LIMIT on the hub sets the limit.",
-			limit, what, "10 minutes", free.UTC().Format(time.RFC3339)), false
+		return teamRefuse("not sent: a job may send %d %s in %d minutes; the next is free again at %s. SUPERVISOR_TEAM_LIMIT on the hub sets the limit.",
+			limit, what, int(teamLimitWindow/time.Minute), free.UTC().Format(time.RFC3339)), false
 	}
 	(*used)[jobID] = append(recent, now)
 	return teamReply{}, true

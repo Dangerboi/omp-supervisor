@@ -113,6 +113,9 @@ func landWait(format string, args ...any) landOutcome {
 
 func landDir() string { return filepath.Join(syncDataDir(), "landing") }
 
+// landKey names a repository's landing line: whoever holds its one slot has the folder to itself.
+func landKey(commonDir string) string { return landLine + commonDir }
+
 func landLineOf(commonDir string) func(context.Context) (func(), error) {
 	return reserveCommandSlot(landLine+commonDir, 1)
 }

@@ -2225,6 +2225,7 @@ export function runState(jobId, home = os.homedir()) {
     };
     return { state: record.finished ? "finished" : alive() ? "running" : "stopped", launch_id, session_id, prompt_accepted, prompt_taken, report, added, added_turn, stop_reason, error, code, forked };
 }
+// A header the hub wrote for anyone but the parent; the hub's own reading of it is teamAside in said.go.
 const TEAM_ASIDE = /^\[Team message \S+ from (?!the session that started you)/;
 function assistantText(message) {
     return messageText(message.content).slice(0, WATCH_TEXT_LIMIT);

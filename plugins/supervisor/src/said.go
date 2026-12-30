@@ -49,6 +49,7 @@ func (j *Job) setSaidLocked(s said) { j.Report, j.Added = s.Report, s.Added }
 const teamFromParent = " from the session that started you"
 
 // teamAside reports a message the hub sent that asks nothing of the job's task: any but the parent's.
+// The launcher reads the same header for its own record: TEAM_ASIDE in client/omp-rpc-host.mjs.
 func teamAside(text string) bool {
 	rest, ok := strings.CutPrefix(text, teamHeader)
 	id, from, _ := strings.Cut(rest, " ")
