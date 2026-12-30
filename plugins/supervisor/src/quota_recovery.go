@@ -239,6 +239,9 @@ func (s *JobStore) claimQuotaResume(j *Job, attempt, pid int, tools []string, ru
 
 	j.Tools = tools
 	j.ModelRules = mergeModelRules(j.ModelRules, rules)
+	if j.Sync != nil {
+		j.Sync.syncLink = syncLink{HostLive: true}
+	}
 	j.mu.Unlock()
 	if err := s.save(j); err != nil {
 		return true, fmt.Errorf("persisting the continuation failed: %w", err)
