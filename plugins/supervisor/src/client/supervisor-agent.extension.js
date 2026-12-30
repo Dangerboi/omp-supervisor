@@ -2475,7 +2475,10 @@ async function targetAdd(tokens, endpoint) {
         return `${out.join("\n")}\nCannot read ${machinesFilePath()}: ${errorMessage(error)}`;
     }
     const previous = machines[name] && typeof machines[name] === "object" ? machines[name] : {};
+    // How the old entry was reached, and what backend it named, are this command's to say.
+    const { proxyCommand: _proxy, factoryComputer: _factory, sshOptions: _options, kind: _kind, options: _backend, ...kept } = previous;
     machines[name] = {
+        ...kept,
         sshHost,
         description: typeof previous.description === "string" && previous.description ? previous.description : `${probe.hostname} (${probe.platform}/${probe.arch}), added by /supervisor target add`,
         hostname: probe.hostname,
@@ -2485,10 +2488,7 @@ async function targetAdd(tokens, endpoint) {
         ...(proxyCommand ? { proxyCommand } : {}),
         ...(factoryComputer ? { factoryComputer } : {}),
         ...(sshOptions.length ? { sshOptions } : {}),
-        ...(previous.maxCommands ? { maxCommands: previous.maxCommands } : {}),
-        ...Object.fromEntries(["limits", "group", "tags", "via"].filter(key => previous[key] !== undefined).map(key => [key, previous[key]])),
         home: toPosix(probe.home),
-        ...(previous.default === true ? { default: true } : {}),
     };
     writeJsonFile(machinesFilePath(), machines);
     out.push(`${previous.sshHost ? "replaced" : "added"} ${name} in ${machinesFilePath()}: ${command}`);
