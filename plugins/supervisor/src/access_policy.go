@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -687,6 +688,8 @@ type launchGrant struct {
 	Caller callerIdentity
 
 	Tools []string
+	// Team says that no tool cap keeps the hub's team tool from the job.
+	Team bool
 
 	ModelRules []modelRule
 
@@ -732,6 +735,15 @@ func (policy *accessPolicy) authorize(check launchCheck) (launchGrant, error) {
 	}
 	if grant.Tools, err = grantTools(caller, check.Machine, check.Policy, rule, check.Tools); err != nil {
 		return grant, err
+	}
+	grant.Team = (check.Policy == nil || check.Policy.Tools == nil || containsString(check.Policy.Tools, teamToolName)) &&
+		(rule == nil || rule.Tools == nil || containsString(rule.Tools, teamToolName))
+	// A cap names team like omp's tools, but the hub registers it: omp refuses it in --tools.
+	if containsString(grant.Tools, teamToolName) {
+		grant.Tools = slices.DeleteFunc(slices.Clone(grant.Tools), func(tool string) bool { return tool == teamToolName })
+		if len(grant.Tools) == 0 {
+			return grant, fmt.Errorf("team is the Supervisor's own tool: the job needs at least one tool of omp beside it")
+		}
 	}
 	omp := check.Backend == nil
 	selector := strings.TrimSpace(check.Selector)

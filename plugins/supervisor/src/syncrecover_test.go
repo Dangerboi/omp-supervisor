@@ -383,7 +383,7 @@ func TestPhaseIsNotWorkingBeforeOmpGetsItsLaunch(t *testing.T) {
 		t.Fatalf("phase before omp was started: %s", phase)
 	}
 	res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "more"})
-	if message, _ := out["__error_text"].(string); !res.IsError || !strings.Contains(message, "still preparing") {
+	if message, _ := out["note"].(string); res.IsError || out["kept"] != true || !strings.Contains(message, "preparing") {
 		t.Fatalf("steer: %v", out)
 	}
 	callTool(t, handleCancel, map[string]any{"job_id": job.ID})

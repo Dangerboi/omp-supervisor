@@ -200,7 +200,7 @@ func TestCancelAndDeadlineEndTheWholeSetupTree(t *testing.T) {
 	}{
 		"cancel": {"canceled", func(e *syncEnv, job *Job) {
 			res, out := callTool(e.t, handleSteer, map[string]any{"job_id": job.ID, "text": "x"})
-			if message, _ := out["__error_text"].(string); !res.IsError || !strings.Contains(message, "setup") {
+			if message, _ := out["note"].(string); res.IsError || out["kept"] != true || !strings.Contains(message, "setup") {
 				e.t.Fatalf("steer during setup: %v", out)
 			}
 			callTool(e.t, handleCancel, map[string]any{"job_id": job.ID})

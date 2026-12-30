@@ -75,7 +75,7 @@ function act(text) {
   streaming = true;
   fs.mkdirSync(sessions, { recursive: true });
   fs.writeFileSync(path.join(sessions, "2000_" + session + ".jsonl"), "");
-  log("started.jsonl", { name, session, pid: process.pid });
+  log("started.jsonl", { name, session, pid: process.pid, args: argv });
   watch();
 }
 process.on("SIGTERM", () => process.exit(143));
@@ -98,6 +98,16 @@ require("readline").createInterface({ input: process.stdin }).on("line", line =>
     if (command.streamingBehavior) {
       // The follow-up is taken up later, or never when the process dies first.
       if (flag("swallow-" + name)) { send(response); return; }
+      // The acknowledgement is slow to come.
+      if (flag("slow-" + name)) {
+        const wait = setInterval(() => {
+          if (flag("slow-" + name)) return;
+          clearInterval(wait);
+          send(response);
+          userEntry(command.message);
+        }, 5);
+        return;
+      }
       send(response);
       userEntry(command.message);
       return;
@@ -561,6 +571,172 @@ func TestTeamToolIsRefusedToAJobThatWasNotGivenIt(t *testing.T) {
 	}
 }
 
+// steer is the session that started the job writing to it.
+func (e teamEnv) steer(job *Job, text string) map[string]any {
+	e.t.Helper()
+	res, out := callTool(e.t, handleSteer, map[string]any{"job_id": job.ID, "text": text, "mode": "steer", "caller_root_session_id": teamRoot})
+	if res.IsError {
+		e.t.Fatalf("steer %q: %v", text, out)
+	}
+	return out
+}
+
+// gatedSetup starts the named job with a setup command that waits for release.
+func (e teamEnv) gatedSetup(name string) (job *Job, release func()) {
+	e.t.Helper()
+	gate := filepath.Join(e.host.Home, "setup-done")
+	entry, _ := json.Marshal(map[string]any{e.repo: map[string]any{"enabled": true, "secret_scan": false, "land": "branch",
+		"setup": "while [ ! -e " + gate + " ]; do sleep 0.02; done"}})
+	if err := os.WriteFile(os.Getenv("SUPERVISOR_REPOS_FILE"), entry, 0600); err != nil {
+		e.t.Fatal(err)
+	}
+	spec := e.args("[as " + name + "] work")
+	spec["title"], spec["root_session_id"], spec["parent_session_id"] = name, teamRoot, teamRoot
+	_, receipt := callTool(e.t, handleRun, spec)
+	job = e.job(receipt)
+	e.until("setup", func() bool { _, phase := syncState(job); return phase == syncSetup })
+	return job, func() { e.flag("setup-done") }
+}
+
+func TestTeamParentMessageForAJobThatIsNotThereYetIsKept(t *testing.T) {
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	two, release := e.gatedSetup("two")
+	if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "from one"}); failed {
+		t.Fatal(text)
+	}
+	phases := []string{syncWaiting, syncPreparing, syncReconnecting, syncSetup}
+	for _, phase := range phases {
+		two.mu.Lock()
+		two.Sync.Phase = phase
+		two.mu.Unlock()
+		out := e.steer(two, "while "+phase)
+		if out["kept"] != true || out["delivered"] != false || !strings.Contains(out["note"].(string), phase) {
+			t.Fatalf("%s: %v", phase, out)
+		}
+	}
+	release()
+	e.until("the messages", func() bool { return len(e.received("two")) >= 5 })
+	time.Sleep(200 * time.Millisecond)
+	got := e.received("two")
+	if len(got) != 5 || !strings.HasSuffix(got[0], "> from one") {
+		t.Fatalf("delivered = %q", got)
+	}
+	for i, phase := range phases {
+		if !strings.HasSuffix(got[i+1], "\nwhile "+phase) || !strings.Contains(got[i+1], "from the session that started you") {
+			t.Errorf("message %d = %q", i+1, got[i+1])
+		}
+	}
+	// The job's own prompt came first.
+	for _, frame := range e.records("frames.jsonl") {
+		command := frame["command"].(map[string]any)
+		if frame["name"] != "two" || command["message"] == nil {
+			continue
+		}
+		if command["streamingBehavior"] != nil {
+			t.Fatalf("a kept message went ahead of the prompt: %v", command)
+		}
+		break
+	}
+}
+
+func TestTeamParentMessageForAReconnectingJobIsKeptAcrossARestart(t *testing.T) {
+	e := newTeamEnv(t)
+	one := e.start("one", nil)
+	e.cut("job_state", "gone")
+	e.cut("launch", "gone")
+	e.drop(one)
+	e.until("the reconnect", func() bool { _, phase := syncState(one); return phase == syncReconnecting })
+	if out := e.steer(one, "come back"); out["kept"] != true {
+		t.Fatal(out)
+	}
+	e.restart()
+	e.uncut("job_state")
+	e.uncut("launch")
+	e.until("the message", func() bool { return len(e.received("one")) == 1 })
+	if got := e.received("one")[0]; !strings.HasSuffix(got, "\ncome back") {
+		t.Fatalf("delivered = %q", got)
+	}
+}
+
+func TestTeamParentMessageDoesNotOvertakeAKeptOne(t *testing.T) {
+	e := newTeamEnv(t)
+	two, release := e.gatedSetup("two")
+	e.steer(two, "first")
+	e.flag("slow-two")
+	release()
+	e.until("the first to be on its way", func() bool { return len(e.received("two")) == 1 && two.teamReachable() })
+	if out := e.steer(two, "second"); out["kept"] != true {
+		t.Fatal(out)
+	}
+	if err := os.Remove(filepath.Join(e.host.Home, "slow-two")); err != nil {
+		t.Fatal(err)
+	}
+	e.until("both", func() bool { return len(e.received("two")) == 2 })
+	if got := e.received("two"); !strings.HasSuffix(got[1], "\nsecond") {
+		t.Fatalf("delivered = %q", got)
+	}
+}
+
+func TestTeamSaysWhatItNeverDeliveredToACanceledJob(t *testing.T) {
+	e := newTeamEnv(t)
+	two, _ := e.gatedSetup("two")
+	e.steer(two, "you will never see this")
+	callTool(t, handleCancel, map[string]any{"job_id": two.ID})
+	e.final(two)
+	e.until("the warning", func() bool {
+		_, result := callTool(t, handleResult, map[string]any{"job_id": two.ID})
+		data, _ := json.Marshal(result["sync"].(map[string]any)["warnings"])
+		return strings.Contains(string(data), "not delivered") && strings.Contains(string(data), "you will never see this")
+	})
+}
+
+func TestTeamToolFollowsTheAccessPolicysToolCap(t *testing.T) {
+	for _, c := range []struct {
+		name, policy string
+		agent        map[string]any
+		tool         bool
+	}{
+		{"agent definition narrows", "", map[string]any{"name": "helper", "tools": []any{"read"}}, true},
+		{"cap without team", `{"anonymous":{"tools":["read","bash"]}}`, nil, false},
+		{"cap with team", `{"anonymous":{"tools":["read","team"]}}`, nil, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newTeamEnv(t)
+			if c.policy != "" {
+				file := filepath.Join(t.TempDir(), "policy.json")
+				if err := os.WriteFile(file, []byte(c.policy), 0600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("SUPERVISOR_POLICY_FILE", file)
+			}
+			args := map[string]any{}
+			if c.agent != nil {
+				args["sync"] = map[string]any{"agent": c.agent}
+			}
+			e.start("one", args)
+			registered := false
+			for _, entry := range e.records("frames.jsonl") {
+				registered = registered || entry["command"].(map[string]any)["type"] == "set_host_tools"
+			}
+			if registered != c.tool {
+				t.Fatalf("tool registered = %v", registered)
+			}
+			// team is the hub's tool: omp would refuse it in --tools.
+			for _, arg := range e.records("started.jsonl")[0]["args"].([]any) {
+				if list, ok := strings.CutPrefix(arg.(string), "--tools="); ok && slices.Contains(strings.Split(list, ","), "team") {
+					t.Fatalf("omp was given %s", arg)
+				}
+			}
+			if !c.tool {
+				if text, failed := e.call("one", map[string]any{"op": "list"}); !failed {
+					t.Fatalf("a call was served: %s", text)
+				}
+			}
+		})
+	}
+}
+
 func TestTeamFinishedSiblingGivesItsResultAndIsNotWoken(t *testing.T) {
 	e := newTeamEnv(t)
 	e.start("one", nil)
@@ -579,7 +755,7 @@ func TestTeamFinishedSiblingGivesItsResultAndIsNotWoken(t *testing.T) {
 	}
 }
 
-func TestTeamResultOfASiblingHidesHostsTheCallerMayNotUse(t *testing.T) {
+func TestTeamHidesHostsOnlyInWhatAHostSaid(t *testing.T) {
 	e := newTeamEnv(t)
 	one := e.start("one", nil)
 	two := e.start("two", nil)
@@ -597,6 +773,7 @@ func TestTeamResultOfASiblingHidesHostsTheCallerMayNotUse(t *testing.T) {
 	if err := os.WriteFile(machines, data, 0600); err != nil {
 		t.Fatal(err)
 	}
+	// What an agent wrote is its own text.
 	for to, from := range map[string]string{"parent": "one", "one": "two"} {
 		if text, failed := e.call(from, map[string]any{"op": "send", "to": to, "message": "I am near secretbox"}); failed {
 			t.Fatal(text)
@@ -606,17 +783,19 @@ func TestTeamResultOfASiblingHidesHostsTheCallerMayNotUse(t *testing.T) {
 	one.mu.RLock()
 	mail := strings.Join(one.Sync.Mail, " ")
 	one.mu.RUnlock()
-	if got := e.received("one")[0] + mail; strings.Contains(got, "secretbox") {
-		t.Fatalf("a hidden host is named: %q", got)
+	if !strings.Contains(e.received("one")[0], "near secretbox") || !strings.Contains(mail, "near secretbox") {
+		t.Fatalf("an agent's text was rewritten: %q %q", e.received("one")[0], mail)
 	}
 	e.flag("end-two")
 	e.final(two)
-	two.mu.Lock()
-	two.Report = "ran near secretbox.example"
-	two.mu.Unlock()
-	text, _ := e.call("one", map[string]any{"op": "send", "to": "two", "message": "?"})
-	if !strings.Contains(text, "ran near") || strings.Contains(text, "secretbox") {
-		t.Fatalf("a hidden host is named: %q", text)
+	for _, from := range []string{"", "sync-host"} {
+		two.mu.Lock()
+		two.Report, two.ReportFrom = "ran near secretbox.example", from
+		two.mu.Unlock()
+		text, _ := e.call("one", map[string]any{"op": "send", "to": "two", "message": "?"})
+		if !strings.Contains(text, "ran near") || strings.Contains(text, "secretbox") == (from != "") {
+			t.Fatalf("report quoting %q: %q", from, text)
+		}
 	}
 }
 
@@ -689,7 +868,7 @@ func TestTeamHostWithoutHostToolsIsNamedInAWarning(t *testing.T) {
 	e.until("the warning", func() bool {
 		one.mu.RLock()
 		defer one.mu.RUnlock()
-		return len(one.Sync.Warnings) > 0 && strings.Contains(strings.Join(one.Sync.Warnings, " "), "team tool")
+		return strings.Contains(strings.Join(noteTexts(one.Sync.Warnings), " "), "team tool")
 	})
 }
 

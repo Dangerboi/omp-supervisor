@@ -2019,6 +2019,15 @@ func startJob(spec jobSpec) (*Job, error) {
 	}
 
 	var child *rpcChild
+	if spec.Sync != nil {
+		worker := job
+		if spec.attach != nil {
+			worker = spec.attach.job
+		}
+		worker.mu.Lock()
+		worker.Sync.NoTeam = !grant.Team
+		worker.mu.Unlock()
+	}
 	if spec.attach != nil {
 		if child, err = store.attachWorker(spec, grant.ModelRules, cmd, cancelFn, stdin, stdout, logFile, stderrFile); err != nil {
 			if forwarded != nil {

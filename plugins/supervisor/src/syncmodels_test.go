@@ -738,16 +738,15 @@ func TestTwoContinuationsAtOnceGiveOneJob(t *testing.T) {
 	a, b := e.steer(first.ID), e.steer(first.ID)
 	one := e.soon(a, "a continuation did not answer")
 	two := e.soon(b, "a continuation did not answer")
-	if one.refused {
+	if one.out["kept"] == true {
 		one, two = two, one
 	}
-	if one.refused || !two.refused || count() != before+1 {
+	if one.refused || two.refused || count() != before+1 {
 		t.Fatalf("%d new jobs: %v and %v", count()-before, one.out, two.out)
 	}
-	// The second one reaches the job the first one made.
-	message, _ := two.out["__error_text"].(string)
-	if id, _ := one.out["job_id"].(string); !strings.Contains(message, id) || !strings.Contains(message, "still preparing") {
-		t.Errorf("the second continuation was told: %s", message)
+	// The second message is kept for the job the first one made.
+	if two.out["job_id"] != one.out["job_id"] || two.out["kept"] != true {
+		t.Errorf("the second continuation was told: %v", two.out)
 	}
 	globalStore.cancelSyncJob(e.job(one.out))
 }

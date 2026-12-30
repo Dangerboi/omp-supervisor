@@ -171,7 +171,7 @@ The session stores only job IDs, wave names, and event cursors, so resuming a se
 
 ### Steering, continuing, and deadlines
 
-- **Mid-run steering:** `steer` (alias `message`) delivers input to a running RPC job. Set `mode` to `steer` (default, interrupts the current turn), `aside` (lands at a step boundary without aborting the active tool batch), or `follow_up` (runs when the agent would otherwise finish). `aside` needs an `omp` build that supports it for jobs; stock `omp` does not report that support, so use `steer` or `follow_up` there. Print-mode jobs and jobs whose hub restarted cannot be steered mid-run. A [synced job](#running-a-job-on-a-copy-of-your-files) can be steered again once it has reconnected.
+- **Mid-run steering:** `steer` (alias `message`) delivers input to a running RPC job. Set `mode` to `steer` (default, interrupts the current turn), `aside` (lands at a step boundary without aborting the active tool batch), or `follow_up` (runs when the agent would otherwise finish). `aside` needs an `omp` build that supports it for jobs; stock `omp` does not report that support, so use `steer` or `follow_up` there. Print-mode jobs and jobs whose hub restarted cannot be steered mid-run. A message to a [synced job](#running-a-job-on-a-copy-of-your-files) that is preparing, in setup, waiting for a host or reconnecting is kept and delivered once when its agent takes input.
 - **Continuing finished jobs:** Sending `steer` or `message` to a finished `omp` job (`done`, `error`, or `canceled`) launches a new job that resumes the original session (`-r`), inheriting machine, `cwd`, model selector, effort, tool limits, and `maxTime`. Sending to an older link in a continuation chain walks forward to the newest link.
 - **Deadlines and `extend`:** Remote `omp` jobs and agent backend jobs default to `maxTime: "6h"` (local `omp` jobs without `max_time` have no limit). Valid durations run from `1s` to `24h`. Use `extend` with `to` and either `maxTime` (new total limit from start, such as `8h`) or `add` (added to the current deadline, such as `2h`). When a deadline expires, the Supervisor aborts the job with status `error`, exit code `124`, and `termination_reason` set to `timed_out`.
 
@@ -254,7 +254,7 @@ The work is in your repo only once the status is final.
 
 #### Messages between jobs
 
-A synced job can message the session that started it and the other jobs that session started, and nobody else. Its agent gets a `team` tool; subagents of the job do not. The hub knows the sender by the connection the call came in on, so no argument can change it, and a host that cannot reach the hub works too. A job without `sync` has no such tool, and neither has a job that works out [proposed commands](#proposed-commands). A job sees only jobs of its own session and caller.
+A synced job can message the session that started it and the other jobs that session started, and nobody else. Its agent gets a `team` tool; subagents of the job do not. The hub knows the sender by the connection the call came in on, so no argument can change it, and a host that cannot reach the hub works too. A job without `sync` has no such tool, and neither has a job that works out [proposed commands](#proposed-commands). A job sees only jobs of its own session and caller. When a tool cap of the access policy applies to the job (`tools` of the caller in `policy.json`, or `policy.tools` of the machine), every such list must name `team`, or the job gets no tool; the tools an agent definition lists do not matter.
 
 | Call | What happens |
 | --- | --- |
@@ -270,7 +270,9 @@ A synced job can message the session that started it and the other jobs that ses
 - A job may send 30 messages and ask 10 questions in 10 minutes (`SUPERVISOR_TEAM_LIMIT`, `messages/questions`). A receiver holds at most 20 messages that it has not read. A message is at most 32 KiB.
 - A continued job stays in the same family: its old id and name reach the new one.
 
-**Edits to the same files.** While two or more jobs of your session work on one repo, the hub compares their changed files every minute, and with your folder's uncommitted edits. Each side is told once per file, as a follow-up that interrupts nothing. Nothing is blocked or landed by it.
+**Messages from you to a job that cannot take them yet.** `steer` on a synced job that is preparing, in setup, waiting for a host or reconnecting answers `kept: true`. The message is delivered once, after the job's first prompt and in order with other kept messages, also across a hub restart. If the job ends first, its `sync.warnings` say that it was not delivered. While the job's work is collected or landed, `steer` is refused.
+
+**Edits to the same files.** While two or more synced jobs of one caller work on one repo, whichever session started them, the hub compares their changed files every minute, and with the uncommitted edits of the folder each was started from. Each side is told once per file, as a follow-up that interrupts nothing; a notice names the other job by title and id, and another session by its name. This lets no job list or message a job of another session. Nothing is blocked or landed by it.
 
 #### Let the hub choose the host
 
@@ -942,7 +944,7 @@ Example machine `policy` block in `machines.json` (works on an SSH host, a backe
 | Machine access | Machine `policy.callers` (names, `*` for any named caller, `anonymous`) and caller `machines` (IDs or `*`/`?` globs) | Both must allow the launch. `machines` hides inaccessible targets, and `models`, `sessions`/`session`, and backend inventories on disallowed machines are refused. |
 | Models | Machine `policy.models` and caller `models[<machine>]` (falling back to `models["*"]`) | Every applicable list must match. `@role` entries allow the role as configured on the destination; `provider/model` globs match the concrete model behind any route prefix. Explicit `fallback` entries must match concrete patterns even when a role is allowed. Unresolved roles run under the model guard. |
 | Supervisor tools | Caller `ops` (tool names, `spawn` for `run`, `cron:<action>`, `subagents:<action>`) | `tools/list` hides unlisted tools and calls to them are refused. |
-| Job tools | Machine `policy.tools` and caller `tools` | Acts as a cap. Requested `tools` must stay within every cap; omitting `tools` applies the intersection of all caps as `omp --tools`. |
+| Job tools | Machine `policy.tools` and caller `tools` | Acts as a cap. Requested `tools` must stay within every cap; omitting `tools` applies the intersection of all caps as `omp --tools`. `team`, the [messaging](#messages-between-jobs) tool of synced jobs, is named here like the others. |
 | Backend options | Machine `policy.options` and caller `options` | Allowlist of spawn `options` keys. Omit `secret_env` and `github_token_env` to prevent callers from forwarding hub host variables to vendors. |
 | Backend model IDs | Machine `policy.model_ids` | Maps a vendor model ID (or `default` for the vendor's default pick) to a `provider/model` policy ID. |
 

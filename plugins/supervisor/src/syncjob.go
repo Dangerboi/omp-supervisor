@@ -163,6 +163,8 @@ type jobSync struct {
 	Notice hostNote `json:"notice"`
 	// Mail holds the job's messages for a parent session that is not registered.
 	Mail []string `json:"team_mail,omitempty"`
+	// NoTeam is set when a tool cap of the access policy leaves the job without the team tool.
+	NoTeam bool `json:"no_team,omitempty"`
 	// CollectedLate marks work that came back after the job's end was reported.
 	CollectedLate bool `json:"collected_late,omitempty"`
 	// Removing is when a removal of the host's checkout began that is not known to have left it whole.

@@ -66,8 +66,8 @@ func (h *teamHub) ringLocked(from, to string) []string {
 }
 
 // teamAnswerText is an answer as the asker reads it.
-func teamAnswerText(who, receiver, answer string) string {
-	return "answer from " + who + " (written by an agent, not the user):\n" + teamQuote(namesShownTo(receiver, answer))
+func teamAnswerText(who, answer string) string {
+	return "answer from " + who + " (written by an agent, not the user):\n" + teamQuote(answer)
 }
 
 func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) teamReply {
@@ -98,7 +98,7 @@ func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) team
 		}
 		switch standing, _ := peer.job.teamStanding(); standing {
 		case "finished":
-			return teamFinished(peer, teamWakeRule)
+			return teamFinished(peer, teamWakeRule, caller)
 		case "deaf":
 			return teamRefuse("%s runs in print mode and takes no messages", peer.label())
 		}
@@ -107,7 +107,7 @@ func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) team
 
 	id := teamID("tm_")
 	about := ", question " + q.ID
-	text := teamCompose(id, from, caller, about, args.Message)
+	text := teamCompose(id, from, about, args.Message)
 	if parent == nil {
 		head, body, _ := strings.Cut(text, "]\n")
 		text = head + ` Answer with the team tool: op "answer", question "` + q.ID + `". They wait at most ` + seconds(wait) + ".]\n" + body
@@ -179,7 +179,7 @@ func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) team
 				return teamRefuse("the parent session could not answer: %s", sanitizeSecretString(d.Error))
 			case d.Status == "acked":
 				h.mu.Lock()
-				q.Answer = teamAnswerText(who, caller, d.Result)
+				q.Answer = teamAnswerText(who, d.Result)
 				h.saveLocked()
 				h.mu.Unlock()
 				return h.hand(q.ID, teamReply{text: q.Answer})
@@ -199,7 +199,7 @@ func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) team
 				return h.hand(q.ID, teamReply{text: late})
 			}
 			h.forget(q.ID)
-			return teamFinished(peer, "finished without answering.")
+			return teamFinished(peer, "finished without answering.", caller)
 		}
 	}
 }
@@ -295,10 +295,7 @@ func (s *JobStore) teamAnswer(sender *Job, question, answer string) teamReply {
 		h.saveLocked()
 		return teamRefuse("not sent: the job that asked has finished")
 	}
-	asker.mu.RLock()
-	caller := asker.Caller
-	asker.mu.RUnlock()
-	text := teamAnswerText(from.label(), caller, answer)
+	text := teamAnswerText(from.label(), answer)
 	h.st.Messages = slices.DeleteFunc(h.st.Messages, func(m *teamMessage) bool { return m.Question == q.ID })
 	if waiting := h.waiters[q.ID]; waiting != nil {
 		q.Answer = text
@@ -363,12 +360,9 @@ func (h *teamHub) watchStep(id string) bool {
 	if d != nil && d.Status != "acked" && d.Status != "failed" {
 		return false
 	}
-	asker.mu.RLock()
-	caller := asker.Caller
-	asker.mu.RUnlock()
 	why := errors.New("the parent session is gone")
 	if d != nil && d.Status == "acked" {
-		h.lateLocked(q, teamAnswerText("the parent session", caller, d.Result))
+		h.lateLocked(q, teamAnswerText("the parent session", d.Result))
 		return true
 	}
 	if d != nil {

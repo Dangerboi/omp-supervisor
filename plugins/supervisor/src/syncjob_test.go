@@ -650,7 +650,7 @@ func TestSyncedJobThatCannotBePreparedRanNothing(t *testing.T) {
 			status := "error"
 			if cancel {
 				status = "canceled"
-				if res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "x"}); !res.IsError || !strings.Contains(out["__error_text"].(string), "preparing") {
+				if res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "x"}); res.IsError || out["kept"] != true || !strings.Contains(out["note"].(string), "preparing") {
 					t.Fatalf("steer while preparing: %v", out)
 				}
 				_, out := callTool(t, handleCancel, map[string]any{"job_id": job.ID})

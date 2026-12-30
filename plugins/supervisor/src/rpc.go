@@ -1588,21 +1588,10 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 
 		return nil, fmt.Errorf("job %s is paused until %s waiting for its provider quota to reset and continues automatically then; cancel it first to send this message to a fresh continuation instead", jobID, resumeAt.UTC().Format(time.RFC3339))
 	}
+	if globalStore.teamHolds(jobID, phase) {
+		return globalStore.keepSteer(job, phase, mode, text, source)
+	}
 	switch phase {
-	case syncWaiting:
-		return nil, fmt.Errorf("job %s is waiting for its host to answer; send the message again once status shows sync.phase working", jobID)
-	case syncPreparing:
-		return nil, fmt.Errorf("job %s is still preparing its checkout on the host; send the message again once status shows sync.phase working", jobID)
-	case syncSetup:
-		return nil, fmt.Errorf("job %s is still running setup on the host; send the message again once status shows sync.phase working", jobID)
-	case syncReconnecting:
-		job.mu.RLock()
-		repairing := job.Sync.repairingLocked()
-		job.mu.RUnlock()
-		if repairing {
-			return nil, fmt.Errorf("job %s's agent is being resumed to repair its work; send the message again in a moment", jobID)
-		}
-		return nil, fmt.Errorf("job %s lost the connection to its host and is reconnecting; send the message again once status shows sync.phase working", jobID)
 	case syncLanding:
 		return nil, fmt.Errorf("job %s's agent has finished and its work is being landed; send the message again once the job is final, which continues it in the same checkout", jobID)
 	case syncCollecting:

@@ -205,7 +205,8 @@ git fetch <sshHost>:<folder> HEAD:refs/heads/recovered
 
 ### Messages, warnings and checkouts
 
-- **`is still preparing its checkout`**, **`is still running setup`**, **`is reconnecting`** or **`its work is being collected`** as the answer to `steer`: send the message again when `sync.phase` is `working`, or when the job is final.
+- **`its work is being collected`** or **`being landed`** as the answer to `steer`: send the message again when the job is final.
+- **`kept: true`** as the answer to `steer`: the job cannot take input yet. The message is delivered when it can; do not send it again.
 - **`busy`** from the host: another operation holds the checkout. The hub retries it; try again later if a command of yours got this answer.
 - **`the checkout of job <id> ... was removed`**: the job cannot be continued. The error names the branch that holds its work. Start a new run.
 - **`caller session is not a parent of this job`**: the `remote` tool only removes checkouts of its own session's jobs. Use `/supervisor checkouts rm <job id>`.
@@ -218,11 +219,12 @@ git fetch <sshHost>:<folder> HEAD:refs/heads/recovered
 - **A checkout is listed as `stays: ...`**: the reason follows. If it holds work that cannot be brought back, copy what you need from the host. Then delete `~/.omp/supervisor-host/checkouts/<id>` and `~/.omp/supervisor-host/jobs/<id>.json` there, where `<id>` is the folder the row names, else the job id. For an `ovnfs` checkout, run `ovnfs rm <name>` in place of the first.
 - **`this hub cannot list or remove checkouts yet`**: update the hub to a release newer than 0.13.0.
 - **The job has no `team` tool, with the warning `this host's omp has no RPC host tools`**: update `omp` on the host.
+- **The job has no `team` tool and no warning**: a `tools` cap in `policy.json` or `machines.json` applies to it and does not name `team`.
 - **The agent's `team` call is denied**: the host's `tools.approvalMode` asks before tools run. The hub answers every prompt with no, so set it to `yolo` there or launch with `yolo: true`.
 - **`not sent: a job may send ...`**: the sender reached its limit; the message says when it is free again. `SUPERVISOR_TEAM_LIMIT` sets it.
 - **`already has 20 messages waiting`**: the receiver has not read them, usually because it is reconnecting or paused.
 - **A message for you is not in your session**: your session was not registered when it was sent. Read `sync.messages` in the job's `result`.
-- **No warning about two jobs editing one file**: both must be synced jobs of one session and repo that are working, and the host's launcher must be current (`/supervisor target add` updates it).
+- **No warning about two jobs editing one file**: both must be synced jobs of one caller and repo that are working, and the host's launcher must be current (`/supervisor target add` updates it).
 
 ## Delivery is not proof of completed work
 

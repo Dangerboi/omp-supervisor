@@ -659,7 +659,7 @@ func TestFrozenConnectionStopsTheOldOmpBeforeResuming(t *testing.T) {
 	if notice != completionWaiting || !isProcessAlive(e.omps()[0].PID) {
 		t.Fatalf("notice=%s, old omp alive=%v", notice, isProcessAlive(e.omps()[0].PID))
 	}
-	if res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "more"}); !res.IsError || !strings.Contains(out["__error_text"].(string), "reconnecting") {
+	if res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "more"}); res.IsError || out["kept"] != true || !strings.Contains(out["note"].(string), "reconnecting") {
 		t.Fatalf("steer while reconnecting: %v", out)
 	}
 

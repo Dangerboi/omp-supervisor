@@ -55,6 +55,59 @@ func TestTeamWarnsBothJobsAboutAFileOnceAndOnlyForIt(t *testing.T) {
 	}
 }
 
+func TestTeamWarnsJobsOfAnotherSessionAndNamesTheSessions(t *testing.T) {
+	fastOverlaps(t)
+	e := newTeamEnv(t)
+	parent := e.parent("aside")
+	if _, _, err := globalAgents.register(registration{Name: "second window", SessionID: "root-session-2", Machine: "hub-test"}, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	one := e.startWith("one", "[write shared.txt]", nil)
+	other := e.startWith("other", "[write shared.txt]", map[string]any{"root_session_id": "root-session-2", "parent_session_id": "root-session-2"})
+	e.until("both notices", func() bool {
+		return len(e.notices("one", "shared.txt")) == 1 && len(e.notices("other", "shared.txt")) == 1
+	})
+	got := e.notices("one", "shared.txt")[0]
+	if !strings.Contains(got, `job `+other.ID+` ("other")`) || !strings.Contains(got, `session "second window"`) {
+		t.Errorf("one was told %q", got)
+	}
+	if text, failed := e.call("one", map[string]any{"op": "send", "to": other.ID, "message": "hi"}); !failed {
+		t.Errorf("a job of another session was messaged: %s", text)
+	}
+	if err := os.WriteFile(filepath.Join(e.repo, "shared.txt"), []byte("the user's\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.until("the folder's notice", func() bool { return len(e.notices("one", "uncommitted")) == 1 })
+	if got := e.notices("one", "uncommitted")[0]; !strings.Contains(got, `session "parent"`) {
+		t.Errorf("one was told %q", got)
+	}
+	var told []*Delivery
+	e.until("the session's notice", func() bool {
+		told = append(told, globalAgents.claimQueue(parent)...)
+		return len(told) == 1
+	})
+	if !strings.Contains(told[0].Text, one.ID) {
+		t.Errorf("the session was told %q", told[0].Text)
+	}
+}
+
+func TestTeamComparesEachJobWithTheWorktreeItCameFrom(t *testing.T) {
+	fastOverlaps(t)
+	e := newTeamEnv(t)
+	tree := filepath.Join(t.TempDir(), "tree")
+	syncRepoGit(t, e.repo, "worktree", "add", "-q", "-b", "side", tree)
+	e.startWith("one", "[write shared.txt]", nil)
+	e.startWith("two", "[write shared.txt]", map[string]any{"cwd": tree})
+	if err := os.WriteFile(filepath.Join(tree, "shared.txt"), []byte("the user's\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.until("the notice", func() bool { return len(e.notices("two", "uncommitted")) == 1 })
+	e.rounds(4)
+	if got := e.notices("one", "uncommitted"); len(got) != 0 {
+		t.Errorf("a job from another worktree was told %q", got)
+	}
+}
+
 func TestTeamCountsTheUsersOwnEditsInTheFolder(t *testing.T) {
 	fastOverlaps(t)
 	e := newTeamEnv(t)
@@ -92,17 +145,12 @@ func TestTeamComparesNothingForOneJobOrJobsThatDoNotShare(t *testing.T) {
 	fastOverlaps(t)
 	e := newTeamEnv(t)
 	e.startWith("one", "[write shared.txt]", nil)
-	// Another session's job of the same repository is not of the family.
-	e.startWith("stranger", "[write shared.txt]", map[string]any{"root_session_id": "root-session-2", "parent_session_id": "root-session-2"})
 	time.Sleep(300 * time.Millisecond)
 	if n := e.ops("changed_files"); n != 0 {
 		t.Fatalf("the hosts were asked %d times", n)
 	}
 	two := e.startWith("two", "[write shared.txt]", nil)
 	e.until("the notice", func() bool { return len(e.notices("two", "shared.txt")) == 1 })
-	if got := e.notices("stranger", "shared.txt"); len(got) != 0 {
-		t.Errorf("another session was told %q", got)
-	}
 	e.flag("end-two")
 	e.final(two)
 	time.Sleep(100 * time.Millisecond)
@@ -161,15 +209,18 @@ func TestTeamLeavesTheFolderAloneWhileAJobLands(t *testing.T) {
 	}
 }
 
-func TestTeamGroupsAreJobsOfOneRepository(t *testing.T) {
-	job := func(id, repo, status string) *Job {
-		return &Job{ID: id, Status: status, RootSessionID: teamRoot, Sync: &jobSync{CommonDir: repo}}
+func TestTeamGroupsAreJobsOfOneRepositoryAndCaller(t *testing.T) {
+	job := func(id, repo, status, caller, root string) *Job {
+		return &Job{ID: id, Status: status, Caller: caller, RootSessionID: root, Sync: &jobSync{CommonDir: repo}}
 	}
-	store := &JobStore{jobs: map[string]*Job{"a": job("a", "/r1", "running"), "b": job("b", "/r2", "running"), "c": job("c", "/r1", "done")}}
+	store := &JobStore{jobs: map[string]*Job{
+		"a": job("a", "/r1", "running", "", "s1"), "b": job("b", "/r2", "running", "", "s1"),
+		"c": job("c", "/r1", "done", "", "s1"), "other caller": job("e", "/r1", "running", "bot", "s1"),
+	}}
 	if groups := store.teamGroups(); len(groups) != 0 {
 		t.Fatalf("groups = %v", groups)
 	}
-	store.jobs["d"] = job("d", "/r2", "running")
+	store.jobs["d"] = job("d", "/r2", "running", "", "s2")
 	if groups := store.teamGroups(); len(groups) != 1 {
 		t.Fatalf("groups = %v", groups)
 	}

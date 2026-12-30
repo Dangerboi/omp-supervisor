@@ -30,15 +30,16 @@ type launcherKnows struct {
 	asked time.Time
 }
 
-// teamGroups are the jobs that share a family and a repository, where there are at least two.
+// teamGroups are the synced jobs of one caller and repository, where there are at least two. Sessions
+// do not separate them: two windows editing one repository are who most needs the warning.
 func (s *JobStore) teamGroups() map[string][]*Job {
 	groups := map[string][]*Job{}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, j := range s.jobs {
 		j.mu.RLock()
-		if j.Status == "running" && j.teamMemberLocked() && j.Sync.Pending == nil {
-			key := j.RootSessionID + "\x00" + j.Caller + "\x00" + j.Sync.CommonDir
+		if j.Status == "running" && j.Sync != nil && j.Sync.Proposal == nil && j.Backend == "" && j.Sync.Pending == nil {
+			key := j.Caller + "\x00" + j.Sync.CommonDir
 			groups[key] = append(groups[key], j)
 		}
 		j.mu.RUnlock()
@@ -84,6 +85,7 @@ func (h *teamHub) watchOverlaps() {
 
 type teamSide struct {
 	job   *Job
+	root  string
 	base  string
 	files []string
 }
@@ -167,9 +169,9 @@ func (h *teamHub) checkOverlaps(ctx context.Context) {
 			// A landing or repair that began meanwhile moves files of its own.
 			if _, _, after, still := j.working(); still && after == base {
 				j.mu.RLock()
-				snapshot := j.Sync.Base
+				root, snapshot := j.Sync.Root, j.Sync.Base
 				j.mu.RUnlock()
-				sides = append(sides, teamSide{job: j, base: snapshot, files: files})
+				sides = append(sides, teamSide{job: j, root: root, base: snapshot, files: files})
 			}
 		}
 		var user []teamSide
@@ -184,9 +186,18 @@ func (h *teamHub) checkOverlaps(ctx context.Context) {
 // userOverlaps are, per job, the files it changes that the user has edited in the folder since the
 // job's snapshot and not committed.
 func userOverlaps(ctx context.Context, sides []teamSide) []teamSide {
-	sides[0].job.mu.RLock()
-	root := sides[0].job.Sync.Root
-	sides[0].job.mu.RUnlock()
+	// Jobs can come from different worktrees; each is compared with the folder it came from.
+	var out []teamSide
+	for i, side := range sides {
+		if !slices.ContainsFunc(sides[:i], func(other teamSide) bool { return other.root == side.root }) {
+			from := slices.DeleteFunc(slices.Clone(sides), func(other teamSide) bool { return other.root != side.root })
+			out = append(out, folderOverlaps(ctx, side.root, from)...)
+		}
+	}
+	return out
+}
+
+func folderOverlaps(ctx context.Context, root string, sides []teamSide) []teamSide {
 	changed := map[string]bool{}
 	for _, side := range sides {
 		for _, file := range side.files {
@@ -264,10 +275,40 @@ func fileList(files []string) string {
 	return list
 }
 
+// sessionName is what the session that started the job calls itself, if it is registered.
+func sessionName(j *Job) string {
+	j.mu.RLock()
+	session := j.ParentSessionID
+	j.mu.RUnlock()
+	if session == "" || globalAgents == nil {
+		return ""
+	}
+	ag := globalAgents.resolve(session, false)
+	if ag == nil || ag.SessionID != session {
+		return ""
+	}
+	return teamName(firstNonEmpty(ag.Name, ag.Title))
+}
+
+// otherJob names a job to another one, with its session when that is not the reader's own.
+func otherJob(other, reader *Job) string {
+	label := peerOf(other).label()
+	other.mu.RLock()
+	theirs := other.ParentSessionID
+	other.mu.RUnlock()
+	reader.mu.RLock()
+	own := reader.ParentSessionID
+	reader.mu.RUnlock()
+	if name := sessionName(other); name != "" && theirs != own {
+		return fmt.Sprintf("%s of session %q", label, name)
+	}
+	return label
+}
+
 // freshLocked keeps the files of a pair that were not warned about, and marks them.
 func (h *teamHub) freshLocked(j *Job, a, b string, files []string) []string {
 	j.mu.RLock()
-	scope := j.RootSessionID + "\x00" + j.Caller + "\x00" + j.Sync.CommonDir
+	scope := j.Caller + "\x00" + j.Sync.CommonDir
 	j.mu.RUnlock()
 	if h.st.Warned == nil {
 		h.st.Warned = map[string]bool{}
@@ -292,8 +333,8 @@ func (h *teamHub) warn(sides, user []teamSide) {
 			if common = h.freshLocked(a.job, a.job.ID, b.job.ID, common); len(common) == 0 {
 				continue
 			}
-			h.noticeLocked(a.job.ID, "%s also changes %s. Nothing is blocked; agree on who changes what, or expect a conflict.", peerOf(b.job).label(), fileList(common))
-			h.noticeLocked(b.job.ID, "%s also changes %s. Nothing is blocked; agree on who changes what, or expect a conflict.", peerOf(a.job).label(), fileList(common))
+			h.noticeLocked(a.job.ID, "%s also changes %s. Nothing is blocked; expect a conflict unless one of you leaves it alone.", otherJob(b.job, a.job), fileList(common))
+			h.noticeLocked(b.job.ID, "%s also changes %s. Nothing is blocked; expect a conflict unless one of you leaves it alone.", otherJob(a.job, b.job), fileList(common))
 			told = append(told, a.job.ID, b.job.ID)
 		}
 	}
@@ -307,7 +348,11 @@ func (h *teamHub) warn(sides, user []teamSide) {
 		if len(files) == 0 {
 			continue
 		}
-		h.noticeLocked(side.job.ID, "the user's folder has uncommitted edits in %s, which you change too. Your work cannot see them and may conflict with them.", fileList(files))
+		folder := "the user's folder"
+		if name := sessionName(side.job); name != "" {
+			folder = fmt.Sprintf("the folder of session %q", name)
+		}
+		h.noticeLocked(side.job.ID, "%s has uncommitted edits in %s, which you change too. Your work cannot see them and may conflict with them.", folder, fileList(files))
 		told = append(told, side.job.ID)
 		notes = append(notes, note{side.job, files})
 	}
@@ -319,10 +364,7 @@ func (h *teamHub) warn(sides, user []teamSide) {
 	for _, n := range notes {
 		peer := peerOf(n.job)
 		id := teamID("tm_")
-		n.job.mu.RLock()
-		caller := n.job.Caller
-		n.job.mu.RUnlock()
 		h.store.teamToParent(peer, id, teamHeader+id+" from the Supervisor hub. Not written by the user or by an agent.]\n"+
-			namesShownTo(caller, fmt.Sprintf("%s changes %s, which you have uncommitted edits in. Nothing is blocked; its landing may conflict.", peer.label(), fileList(n.files))))
+			fmt.Sprintf("%s changes %s, which you have uncommitted edits in. Nothing is blocked; its landing may conflict.", peer.label(), fileList(n.files)))
 	}
 }

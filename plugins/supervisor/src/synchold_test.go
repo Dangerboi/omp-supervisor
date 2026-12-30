@@ -96,7 +96,7 @@ func TestAJobForADownHostIsHeldAndStartsWhenItAnswers(t *testing.T) {
 		t.Fatalf("sync: %v", view)
 	}
 	res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "x"})
-	if !res.IsError || !strings.Contains(out["__error_text"].(string), "waiting for its host") {
+	if res.IsError || out["kept"] != true || !strings.Contains(out["note"].(string), "waiting for host") {
 		t.Fatalf("steer: %v", out)
 	}
 	// It takes no place, and other work goes on meanwhile.
