@@ -495,8 +495,8 @@ function unbundle(managed, bundle, quarantine) {
         }
     }
 }
-function checkoutRepo(dir) {
-    return ["-C", dir, `--git-dir=${path.join(dir, ".git")}`, `--work-tree=${dir}`];
+function checkoutRepo(dir, gitDir = path.join(dir, ".git")) {
+    return ["-C", dir, `--git-dir=${gitDir}`, `--work-tree=${dir}`];
 }
 function ensureSubdir(checkout, segments) {
     let current = checkout;
@@ -509,6 +509,15 @@ function ensureSubdir(checkout, segments) {
             throw new HostError("invalid_request", `${segments.join("/")} is not a folder in the snapshot; start the job from another folder.`);
     }
 }
+// Puts the snapshot under HEAD, on the job's branch.
+function setHead(repo, branch, base) {
+    if (branch) {
+        git([...repo, "symbolic-ref", "HEAD", `refs/heads/${branch}`]);
+        git([...repo, "update-ref", `refs/heads/${branch}`, base]);
+    }
+    else
+        git([...repo, "update-ref", "--no-deref", "HEAD", base]);
+}
 function makeCheckout(paths, managed, jobId, base, branch, segments) {
     const temp = makeTemp(path.join(paths.checkouts, `.new-${jobId}.`));
     try {
@@ -516,12 +525,7 @@ function makeCheckout(paths, managed, jobId, base, branch, segments) {
         fs.writeFileSync(path.join(temp, ".git", "objects", "info", "alternates"), `${path.join(managed, "objects").split(path.sep).join("/")}\n`);
         const repo = checkoutRepo(temp);
         configureRepo(repo, symlinksWork(temp));
-        if (branch) {
-            git([...repo, "symbolic-ref", "HEAD", `refs/heads/${branch}`]);
-            git([...repo, "update-ref", `refs/heads/${branch}`, base]);
-        }
-        else
-            git([...repo, "update-ref", "--no-deref", "HEAD", base]);
+        setHead(repo, branch, base);
         git([...LFS_POINTERS, ...repo, "reset", "-q", "--hard"]);
         ensureSubdir(temp, segments);
         const checkout = paths.checkout(jobId);
@@ -537,33 +541,246 @@ function makeCheckout(paths, managed, jobId, base, branch, segments) {
         removeTree(temp);
     }
 }
-function receiveCheckout(paths, request, bundle, bundleBytes) {
+// The oldest ovnfs this launcher was tried with.
+const OVNFS_MINIMUM = [0, 13, 6];
+const OVNFS_KEPT_CORE = /^core\.(repositoryformatversion|filemode|bare|logallrefupdates|symlinks|ignorecase|precomposeunicode|checkstat|trustctime|untrackedcache|fsmonitor)$/;
+function runOvnfs(binary, args, timeout = 60000) {
+    return spawnSync(binary, args, { env: gitEnv(), encoding: "utf8", timeout, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+}
+function ovnfs(binary, args, timeout) {
+    const run = runOvnfs(binary, args, timeout);
+    if (run.status !== 0)
+        throw new HostError("ovnfs", `ovnfs ${args.find(arg => !arg.startsWith("-"))} failed on the host: ${run.error?.message || run.stderr.trim().slice(-500) || `exit ${run.status ?? run.signal}`}`);
+    return run.stdout;
+}
+// A non-interactive ssh login often lacks the folders ovnfs is installed in.
+function ovnfsBinary(home) {
+    for (const binary of ["ovnfs", path.join(home, ".local", "bin", "ovnfs"), path.join(home, "go", "bin", "ovnfs")]) {
+        const run = runOvnfs(binary, ["version"]);
+        if (run.error?.code === "ENOENT")
+            continue;
+        const version = /\bv(\d+)\.(\d+)\.(\d+)/.exec(run.stdout ?? "");
+        if (run.status !== 0 || !version)
+            throw new HostError("ovnfs", `\`${binary} version\` failed on the host.`);
+        for (let i = 0; i < 3; i++) {
+            if (Number(version[i + 1]) > OVNFS_MINIMUM[i])
+                break;
+            if (Number(version[i + 1]) < OVNFS_MINIMUM[i])
+                throw new HostError("ovnfs", `The host's ovnfs ${version[0]} is older than v${OVNFS_MINIMUM.join(".")}; run \`ovnfs update\` there.`);
+        }
+        return binary;
+    }
+    throw new HostError("ovnfs", "ovnfs is not installed on the host.");
+}
+function ovnfsList(binary) {
+    let listed;
+    try {
+        listed = JSON.parse(ovnfs(binary, ["--json", "ls"]));
+    }
+    catch (error) {
+        if (error instanceof HostError)
+            throw error;
+        throw new HostError("ovnfs", "`ovnfs --json ls` answered something else than JSON on the host.");
+    }
+    return listed.checkouts ?? [];
+}
+function within(dir, file) {
+    const relative = path.relative(dir, file);
+    return relative === "" || !relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative);
+}
+// The host's own copy, once it is a checkout of the same repository as the snapshot. Nothing here writes to it;
+// ovnfs keeps its own remotes for the checkouts of a folder there, unless git_remotes is off.
+function ownCopy(folder, home, managed, base) {
+    const resolved = /^~[\\/]/.test(folder) ? path.join(home, folder.slice(2)) : folder;
+    if (!path.isAbsolute(resolved) || !fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory())
+        throw new HostError("ovnfs", `The host's own copy ${folder} does not exist there.`);
+    const copy = fs.realpathSync.native(resolved);
+    const top = tryGit(["-C", copy, "rev-parse", "--show-toplevel"]);
+    if (top.status !== 0 || path.relative(fs.realpathSync.native(top.stdout.trim()), copy) !== "")
+        throw new HostError("ovnfs", `The host's own copy ${folder} is not the top of a git checkout.`);
+    if (tryGit(["-C", copy, "config", "--get", "ovnfs.checkout"]).status === 0)
+        throw new HostError("ovnfs", `The host's own copy ${folder} is itself an ovnfs checkout; name the folder it was opened on.`);
+    const gitDir = `--git-dir=${managed}`;
+    const history = [git([gitDir, "rev-list", "--max-count=1000", base]), git([gitDir, "rev-list", "--max-parents=0", base])].join("\n");
+    // A partial clone would otherwise fetch what it is asked about.
+    const found = git(["-C", copy, "cat-file", "--batch-check"], "git_failed", { GIT_NO_LAZY_FETCH: "1" }, `${history}\n`);
+    if (!/^[0-9a-f]+ commit /m.test(found))
+        throw new HostError("ovnfs", `The host's own copy ${folder} shares no commit with the snapshot: it is another repository.`);
+    return copy;
+}
+// Ignored files that stayed from the host's own copy and are not part of a folder the snapshot ignores whole.
+function ignoredFiles(repo) {
+    const list = extra => git([...repo, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", ...extra]).split("\0").filter(Boolean);
+    const files = [];
+    for (const entry of list(["--directory"])) {
+        if (!entry.endsWith("/"))
+            files.push(entry);
+        // git also folds a folder that only happens to hold ignored files.
+        else if (tryGit([...repo, "check-ignore", "-q", "--no-index", entry]).status !== 0)
+            files.push(...list(["--", `:(literal)${entry}`]));
+    }
+    return files;
+}
+// Turns a fresh ovnfs checkout of the host's copy into the job's checkout, as a git checkout would be.
+function fillOvnfsCheckout(dir, gitDir, copy, managed, base, branch, segments) {
+    // With ovnfs' git_hooks this is a link into the copy, so hooks installed here would land there.
+    if (lstat(path.join(gitDir, "hooks"))?.isSymbolicLink())
+        fs.unlinkSync(path.join(gitDir, "hooks"));
+    // A linked worktree below the copy has a .git file that still leads into the copy's repository.
+    for (const line of git(["-C", copy, "worktree", "list", "--porcelain"]).split("\n")) {
+        if (!line.startsWith("worktree "))
+            continue;
+        const relative = path.relative(copy, path.resolve(line.slice(9)));
+        if (relative && within(copy, path.join(copy, relative)))
+            removeTree(path.join(dir, relative));
+    }
+    // The copy's config, refs and excludes are not the job's.
+    const config = path.join(gitDir, "config");
+    const keys = git(["config", "--file", config, "--name-only", "-z", "--list"]).split("\0").filter(Boolean);
+    const sections = new Set();
+    for (const key of new Set(keys)) {
+        const section = key.slice(0, key.lastIndexOf("."));
+        if (section === "core") {
+            if (!OVNFS_KEPT_CORE.test(key))
+                git(["config", "--file", config, "--unset-all", key]);
+        }
+        else if (section !== "extensions" && section !== "ovnfs")
+            sections.add(section);
+    }
+    for (const section of sections)
+        git(["config", "--file", config, "--remove-section", section]);
+    for (const file of ["info/exclude", "info/attributes", "logs", "ORIG_HEAD", "FETCH_HEAD"])
+        removeTree(path.join(gitDir, file));
+    fs.appendFileSync(path.join(gitDir, "objects", "info", "alternates"), `${path.join(managed, "objects").split(path.sep).join("/")}\n`);
+    const repo = checkoutRepo(dir, gitDir);
+    // Without no-deref a symbolic ref such as origin/HEAD would delete its target a second time.
+    const refs = git([...repo, "for-each-ref", "--format=option no-deref%0adelete %(refname)"]);
+    if (refs)
+        git([...repo, "update-ref", "--stdin"], "git_failed", undefined, `${refs}\n`);
+    configureRepo(repo, symlinksWork(dir));
+    setHead(repo, branch, base);
+    git([...LFS_POINTERS, ...repo, "reset", "-q", "--hard"]);
+    git([...repo, "clean", "-q", "-f", "-f", "-d"]);
+    ensureSubdir(dir, segments);
+    return ignoredFiles(repo);
+}
+function ovnfsName(hubId, jobId) {
+    return `sup-${jobId.toLowerCase().slice(0, 30)}-${createHash("sha256").update(`${hubId}/${jobId}`).digest("hex").slice(0, 10)}`;
+}
+// Removes the job's ovnfs checkout, and only that one: the name alone could be another's.
+function removeOvnfsCheckout(home, record) {
+    const binary = ovnfsBinary(home);
+    const listed = ovnfsList(binary).find(checkout => checkout.name === record.name);
+    // Without an id the checkout was opened by a request that did not finish.
+    if (listed && (record.id ? listed.id === record.id : listed.source === record.copy))
+        ovnfs(binary, ["rm", record.name, "--if-id", listed.id, "--force"]);
+}
+function openOvnfsCheckout(paths, home, folder, managed, marker, branch, segments) {
+    const binary = ovnfsBinary(home);
+    const copy = ownCopy(folder, home, managed, marker.base);
+    const name = ovnfsName(marker.hub_id, marker.job_id);
+    const record = { name, copy };
+    const building = { ...marker, kind: "ovnfs", ovnfs: record, builder: [process.pid, processStart(process.pid)] };
+    writeMarker(paths.marker(marker.job_id), building);
+    try {
+        // --rev writes the committed bytes: without it the files stay as the copy's settings converted them.
+        const { id, path: dir } = JSON.parse(ovnfs(binary, ["--json", "new", "--name", name, "--rev", "HEAD", copy], 600000)).checkout;
+        record.id = id;
+        const gitFile = /^gitdir: (.*)$/m.exec(readOptional(path.join(dir, ".git")))?.[1];
+        const gitDir = gitFile && path.resolve(dir, gitFile);
+        // Everything below writes into this git directory, so it must not be one of the copy's.
+        if (!gitDir || within(copy, fs.realpathSync.native(gitDir)))
+            throw new HostError("ovnfs", `ovnfs gave the checkout of ${folder} no git directory of its own.`);
+        record.git_dir = gitDir;
+        record.path = dir;
+        const ignored = fillOvnfsCheckout(dir, gitDir, copy, managed, marker.base, branch, segments);
+        const warnings = [];
+        if (ignored.length) {
+            const named = ignored.slice(0, 10).map(file => file.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " "));
+            if (ignored.length > named.length)
+                named.push(`and ${ignored.length - named.length} more`);
+            warnings.push(`The job's checkout has ignored files of the host's own copy ${folder}: ${named.join(", ")}.`);
+        }
+        const done = { ...marker, kind: "ovnfs", ovnfs: record, warnings };
+        writeMarker(paths.marker(marker.job_id), done);
+        return done;
+    }
+    catch (error) {
+        try {
+            removeOvnfsCheckout(home, record);
+        }
+        catch (left) {
+            process.stderr.write(`The ovnfs checkout ${name} was not removed: ${left.message}\n`);
+        }
+        writeMarker(paths.marker(marker.job_id), marker);
+        throw error;
+    }
+}
+// Where the checkout of a job is, and where its git directory has to be.
+function checkoutOf(paths, home, jobId, marker) {
+    if (marker?.kind !== "ovnfs") {
+        const dir = paths.checkout(jobId);
+        return { dir, gitDir: path.join(dir, ".git"), present: lstat(dir) };
+    }
+    const { name, id, git_dir: gitDir } = marker.ovnfs;
+    // Listing also starts the daemon, which a restart of the host stops and without which nothing is mounted.
+    const listed = ovnfsList(ovnfsBinary(home)).find(checkout => checkout.name === name && checkout.id === id);
+    const dir = listed?.path ?? marker.ovnfs.path;
+    return { dir, gitDir, present: listed && lstat(dir) };
+}
+// The git directory is the one this launcher made or recorded, not one the agent put in its place.
+function ownGitDir(marker, { dir, gitDir }) {
+    if (marker.kind !== "ovnfs")
+        return Boolean(lstat(gitDir)?.isDirectory());
+    return lstat(path.join(dir, ".git"))?.isFile() === true && /^gitdir: (.*)$/m.exec(readOptional(path.join(dir, ".git")))?.[1] === gitDir
+        && Boolean(lstat(gitDir)?.isDirectory());
+}
+function receiveCheckout(paths, home, request, bundle, bundleBytes) {
     const repoKey = checkId(request, "repo_key"), jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
     const base = checkCommit(request, "base");
     const segments = subdirSegments(request.subdir);
     const branch = request.branch || "";
     if (typeof branch !== "string" || branch && tryGit(["check-ref-format", `refs/heads/${branch}`]).status !== 0)
         throw new HostError("invalid_request", "Invalid branch name");
+    const folder = request.host_copy ?? "";
+    if (typeof folder !== "string" || folder.includes("\0"))
+        throw new HostError("invalid_request", "Invalid host_copy");
     const checkout = paths.checkout(jobId), markerFile = paths.marker(jobId);
     const expected = { hub_id: hubId, job_id: jobId, repo_key: repoKey, base };
-    const existing = readMarker(markerFile);
+    let existing = readMarker(markerFile);
     if (existing && (existing.hub_id !== hubId || existing.repo_key !== repoKey || existing.base !== base))
         throw new HostError("job_exists", `This host already has job ${jobId} from another hub, repository or snapshot. Start a new job.`);
     const present = lstat(checkout);
-    if (present && (!existing || !present.isDirectory()))
+    if (present && (!existing || existing.kind === "ovnfs" || !present.isDirectory()))
         throw new HostError("not_owned", `${checkout} exists and is not this job's checkout. Move it away, then start the job again.`);
     const symlinks = symlinksWork(paths.tmp);
-    const reply = () => ({
-        type: "sync_receive", checkout, cwd: path.join(checkout, ...segments), kind: "git",
-        warnings: symlinks ? [] : ["This host cannot create symlinks, so they are plain files in the checkout. Turn on Developer Mode there to keep them."],
+    const reply = (kind, dir, warnings = []) => ({
+        type: "sync_receive", checkout: dir, cwd: path.join(dir, ...segments), kind,
+        warnings: [...warnings, ...symlinks ? [] : ["This host cannot create symlinks, so they are plain files in the checkout. Turn on Developer Mode there to keep them."]],
     });
     if (present) {
         ensureSubdir(checkout, segments);
-        return reply();
+        return reply("git", checkout, existing.warnings);
+    }
+    if (existing?.kind === "ovnfs") {
+        const [builder, started] = existing.builder ?? [];
+        if (builder !== process.pid && sameProcess(builder, started))
+            throw new HostError("busy", `Another request is still preparing the checkout of job ${jobId} on this host.`);
+        if (!existing.builder) {
+            const made = checkoutOf(paths, home, jobId, existing);
+            if (made.present) {
+                ensureSubdir(made.dir, segments);
+                return reply("ovnfs", made.dir, existing.warnings);
+            }
+        }
+        removeOvnfsCheckout(home, existing.ovnfs);
+        const { kind, ovnfs, builder: _, warnings, ...plain } = existing;
+        existing = plain;
     }
     const marker = existing || { ...expected, created: new Date().toISOString() };
     writeMarker(markerFile, marker);
     const jobRef = `refs/jobs/${jobId}/base`;
+    let made;
     try {
         const managed = managedRepo(paths, repoKey, base);
         const gitDir = `--git-dir=${managed}`;
@@ -572,9 +789,21 @@ function receiveCheckout(paths, request, bundle, bundleBytes) {
         if (tryGit([gitDir, "cat-file", "-e", `${base}^{commit}`]).status !== 0)
             throw new HostError(bundleBytes > 0 ? "bundle_invalid" : "base_missing", `The host does not have the snapshot ${base}. Start the job again so the snapshot is sent.`);
         git([gitDir, "update-ref", jobRef, base]);
-        makeCheckout(paths, managed, jobId, base, branch, segments);
-        // A concurrent request for this job that failed may have removed the marker.
-        writeMarker(markerFile, marker);
+        let warnings = [];
+        if (folder) {
+            try {
+                made = openOvnfsCheckout(paths, home, folder, managed, marker, branch, segments);
+            }
+            catch (error) {
+                warnings = [`ovnfs was not used, the job runs in a git checkout. ${error.message}`];
+            }
+        }
+        if (!made) {
+            makeCheckout(paths, managed, jobId, base, branch, segments);
+            // A concurrent request for this job that failed may have removed the marker.
+            writeMarker(markerFile, { ...marker, warnings });
+            return reply("git", checkout, warnings);
+        }
     }
     catch (error) {
         if (!existing && !lstat(checkout)) {
@@ -584,7 +813,7 @@ function receiveCheckout(paths, request, bundle, bundleBytes) {
         }
         throw error;
     }
-    return reply();
+    return reply("ovnfs", made.ovnfs.path, made.warnings);
 }
 function readOptional(file) {
     try {
@@ -629,17 +858,17 @@ function extraWarning(found, checkout) {
     return `Commits or stashes of the agent that the result does not reach: ${found.length}. They are kept as extra refs of this job: ${list.join("; ")}.${dropped}`;
 }
 // Returns the collect header; a bundle is written to bundleFile when bytes is above 0.
-function collectCheckout(paths, request, bundleFile) {
+function collectCheckout(paths, home, request, bundleFile) {
     const repoKey = checkId(request, "repo_key"), jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
     const base = checkCommit(request, "base");
     const marker = readMarker(paths.marker(jobId));
     if (!marker || marker.hub_id !== hubId || marker.repo_key !== repoKey || marker.base !== base)
         throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} from this hub for that snapshot.`);
-    const checkout = paths.checkout(jobId), gitDir = path.join(checkout, ".git");
+    const where = checkoutOf(paths, home, jobId, marker), { dir: checkout, gitDir } = where;
     const broken = () => new HostError("checkout_broken", `The checkout ${checkout} has no readable git repository or HEAD. Recover the files from that folder on the host.`);
-    if (!lstat(checkout)?.isDirectory() || !lstat(gitDir)?.isDirectory())
+    if (!where.present?.isDirectory() || !ownGitDir(marker, where))
         throw broken();
-    const repo = checkoutRepo(checkout);
+    const repo = checkoutRepo(checkout, gitDir);
     // The agent is stopped by now, so a lock left in the checkout has no owner.
     const locks = ["index.lock", "HEAD.lock"];
     const current = tryGit([...repo, "symbolic-ref", "-q", "HEAD"]).stdout.trim();
@@ -794,14 +1023,16 @@ function listCheckouts(paths, request) {
     const hubId = checkId(request, "hub_id");
     const checkouts = markers(paths).filter(({ marker }) => marker?.hub_id === hubId).map(({ jobId, marker }) => {
         const checkout = paths.checkout(jobId);
+        // An ovnfs checkout is elsewhere and shares its files with the host's copy, so it counts as nothing.
+        const bytes = lstat(checkout)?.isDirectory() ? treeBytes(checkout) : 0;
         return {
-            job_id: jobId, repo_key: marker.repo_key, created: marker.created,
-            bytes: lstat(checkout)?.isDirectory() ? treeBytes(checkout) : 0, running: aliveIn(paths, jobId),
+            job_id: jobId, repo_key: marker.repo_key, created: marker.created, kind: marker.kind ?? "git",
+            bytes, running: aliveIn(paths, jobId),
         };
     });
     return { type: "sync_list", checkouts };
 }
-function removeCheckout(paths, request) {
+function removeCheckout(paths, home, request) {
     const jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
     const markerFile = paths.marker(jobId), checkout = paths.checkout(jobId);
     const marker = readMarker(markerFile), present = lstat(checkout);
@@ -813,6 +1044,8 @@ function removeCheckout(paths, request) {
         throw new HostError("not_owned", `${checkout} is not a folder, so nothing was removed. Check it and delete it by hand.`);
     if (aliveIn(paths, jobId))
         throw new HostError("busy", `Something is still running in the checkout of job ${jobId}, so nothing was removed.`);
+    if (marker.kind === "ovnfs")
+        removeOvnfsCheckout(home, marker.ovnfs);
     removeTree(checkout);
     removeTree(launchDir(paths, jobId));
     if (fs.existsSync(paths.checkouts))
@@ -870,24 +1103,24 @@ const SYNC_OPS = {
         const commits = fs.existsSync(repo) ? git([`--git-dir=${repo}`, "for-each-ref", "--format=%(objectname)"]).split("\n").filter(Boolean) : [];
         await sendReply({ type: "sync_have", commits: [...new Set(commits)] });
     },
-    async sync_receive(request, { paths, header }) {
+    async sync_receive(request, { home, paths, header }) {
         const temp = makeTemp(path.join(paths.tmp, "receive-"));
         let reply;
         try {
             // Read everything before refusing anything, so the hub gets the reply instead of a broken pipe.
             const bundle = path.join(temp, "in.bundle");
-            reply = receiveCheckout(paths, request, bundle, await spoolStdin(bundle, header));
+            reply = receiveCheckout(paths, home, request, bundle, await spoolStdin(bundle, header));
         }
         finally {
             removeTree(temp);
         }
         await sendReply(reply);
     },
-    async sync_collect(request, { paths }) {
+    async sync_collect(request, { home, paths }) {
         const temp = makeTemp(path.join(paths.tmp, "collect-"));
         try {
             const bundle = path.join(temp, "out.bundle");
-            const reply = collectCheckout(paths, request, bundle);
+            const reply = collectCheckout(paths, home, request, bundle);
             await sendReply(reply);
             if (reply.bytes > 0)
                 for await (const chunk of fs.createReadStream(bundle))
@@ -919,8 +1152,8 @@ const SYNC_OPS = {
     async sync_list(request, { paths }) {
         await sendReply(listCheckouts(paths, request));
     },
-    async sync_remove(request, { paths }) {
-        await sendReply(removeCheckout(paths, request));
+    async sync_remove(request, { home, paths }) {
+        await sendReply(removeCheckout(paths, home, request));
     },
     async exec(request, context) {
         await runExec(request, context);
@@ -1120,6 +1353,13 @@ export async function runHost() {
             const at = options.args.indexOf("--session-id");
             if (at >= 0 && !ompAtLeast(binary, [19, 4, 2]))
                 options.args.splice(at, 2);
+            // An ovnfs checkout is only there while ovnfs serves it, which a restart of the host ends.
+            if (input.job_id !== undefined) {
+                const paths = hostPaths(home), jobId = checkId(input, "job_id");
+                const marker = readMarker(paths.marker(jobId));
+                if (marker?.kind === "ovnfs")
+                    checkoutOf(paths, home, jobId, marker);
+            }
             if (!fs.statSync(options.cwd).isDirectory())
                 throw new Error("Working directory is not a directory");
             const gateway = input.gateway === undefined ? undefined : gatewayLaunch(input.gateway);
@@ -1173,13 +1413,16 @@ export async function runHost() {
             if (gateway)
                 env[GATEWAY_TOKEN_ENV] = gateway.token;
             child = spawn(binary, options.args, { cwd: options.cwd, env, stdio: ["pipe", "pipe", run ? "pipe" : "inherit"], detached: process.platform !== "win32", windowsHide: true });
+            // On Windows a spawn that fails also breaks its pipes, which unheard would end the launcher.
+            child.stdout?.on("error", () => { });
+            child.stderr?.on("error", () => { });
             if (run)
                 run.attach(child, gateway?.token);
             else
                 child.stdout.pipe(process.stdout);
             if (routing)
                 openGate(routing.confirmed, gateway.token);
-            child.on("error", error => { process.stderr.write(`OMP launch failed: ${error.message}\n`); process.exitCode = 1; lines?.close(); process.stdin.destroy(); clearTimeout(deadline); closeGate(); });
+            child.on("error", error => { process.stderr.write(`OMP launch failed: ${error.message}${process.platform === "win32" && options.cwd.length >= 248 ? `. Windows cannot start a process in a folder with a path of ${options.cwd.length} characters; start the job from a folder higher up.` : ""}\n`); process.exitCode = 1; lines?.close(); process.stdin.destroy(); clearTimeout(deadline); closeGate(); });
             child.on("exit", code => { clearTimeout(deadline); clearTimeout(killTimer); closeGate(); lines?.close(); process.stdin.destroy(); process.exitCode = timedOut ? 124 : gateFailed ? 1 : code ?? 1; run?.ended(process.exitCode); });
             child.stdin.on("error", stop);
             deadline = setTimeout(() => { timedOut = true; process.stderr.write("Remote agent deadline exceeded\n"); stop(); }, options.timeout);
@@ -1406,7 +1649,7 @@ async function killWindowsTree(roots) {
 }
 // Runs one command, streaming its output, until it ends, its time is up, or the input or connection
 // closes. It returns only when the command's whole process tree is gone.
-function runCommand(command, { cwd, env, marker, timeout, inputClosed, started }) {
+function runCommand(command, { cwd, env, marker, since, timeout, inputClosed, started }) {
     return new Promise((resolve, reject) => {
         const child = process.platform === "win32"
             ? spawn("cmd.exe", ["/d", "/s", "/c", `"${command}"`], { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: true })
@@ -1414,8 +1657,9 @@ function runCommand(command, { cwd, env, marker, timeout, inputClosed, started }
         if (child.pid)
             started(child.pid);
         let stopping, timedOut = false, paused = false;
-        // The group kill misses what left the group; the marker finds it.
-        const stop = () => stopping ??= killTree(child.pid).then(() => stopMarked(marker));
+        // The group kill misses what left the group; the marker finds it. On Windows taskkill misses the
+        // children of a command that already ended; their parent id finds them.
+        const stop = () => stopping ??= killTree(child.pid).then(() => process.platform === "win32" ? killWindowsTree([[child.pid, since]]) : stopMarked(marker));
         const resume = () => {
             paused = false;
             child.stdout.resume();
@@ -1460,8 +1704,8 @@ function runCommand(command, { cwd, env, marker, timeout, inputClosed, started }
         });
     });
 }
-function changedTracked(checkout) {
-    const run = tryGit([...checkoutRepo(checkout), "diff", "--name-only", "-z", "HEAD"]);
+function changedTracked(checkout, gitDir) {
+    const run = tryGit([...checkoutRepo(checkout, gitDir), "diff", "--name-only", "-z", "HEAD"]);
     const names = run.status === 0 ? run.stdout.split("\0").filter(Boolean) : [];
     return names.length > 10 ? [...names.slice(0, 10), `and ${names.length - 10} more`] : names;
 }
@@ -1819,15 +2063,23 @@ function newRun(file, sessionId = "", stopping) {
         closed = new Promise(resolve => child.on("close", resolve));
         if (child.pid) {
             record.omp = child.pid;
-            record.omp_start = processStart(child.pid);
+            // Asking Windows for omp's start time takes seconds, in which this launcher may be killed. Its
+            // own start time, no later than omp's, is what finds omp's children until then.
+            if (process.platform === "win32") {
+                record.omp_start = record.launcher_start;
+                save();
+            }
+            record.omp_start = processStart(child.pid) || record.omp_start;
             save();
         }
     };
     const ended = async (code) => {
         record.exit_code = code;
         save();
-        // What the agent left in the background ends with it.
-        await Promise.all([stopMarked(`${RUN_MARKER}=${token}`), closed]);
+        // What the agent left in the background ends with it. Windows shows no marker, and what still runs
+        // there keeps the checkout from being removed.
+        const left = process.platform === "win32" ? killWindowsTree([[record.omp, record.omp_start]]) : stopMarked(`${RUN_MARKER}=${token}`);
+        await Promise.all([left, closed]);
         // Output that never reached the hub makes this a lost connection, whatever omp's exit code.
         if (lost)
             process.exit(255);
@@ -1836,8 +2088,8 @@ function newRun(file, sessionId = "", stopping) {
 }
 async function runExec(request, { home, header, paths }) {
     const jobId = ownedJob(paths, request);
-    const checkout = paths.checkout(jobId);
-    if (!lstat(checkout)?.isDirectory())
+    const { dir: checkout, gitDir, present } = checkoutOf(paths, home, jobId, readMarker(paths.marker(jobId)));
+    if (!present?.isDirectory())
         throw new HostError("unknown_checkout", `The checkout ${checkout} is gone.`);
     const { command = "", timeout_ms: timeout } = request;
     if (typeof command !== "string" || command.includes("\0"))
@@ -1853,16 +2105,16 @@ async function runExec(request, { home, header, paths }) {
         const owner = { token, launcher: process.pid, launcher_start: processStart(process.pid) };
         writeMarker(record, owner);
         // Windows finds a command's processes by their parent ids, not by the token.
-        const started = child => writeMarker(record, { ...owner, child, child_start: processStart(child) });
+        const started = child => writeMarker(record, { ...owner, child, child_start: processStart(child) || owner.launcher_start });
         try {
-            result = await runCommand(command, { cwd: checkout, env: { ...env, [EXEC_MARKER]: token }, marker: `${EXEC_MARKER}=${token}`, timeout, inputClosed: header.ended, started });
+            result = await runCommand(command, { cwd: checkout, env: { ...env, [EXEC_MARKER]: token }, marker: `${EXEC_MARKER}=${token}`, since: owner.launcher_start, timeout, inputClosed: header.ended, started });
         }
         finally {
             if (readMarker(record)?.token === token)
                 fs.rmSync(record, { force: true });
         }
     }
-    await sendReply({ type: "exec", ...result, changed_tracked: command ? changedTracked(checkout) : [] });
+    await sendReply({ type: "exec", ...result, changed_tracked: command ? changedTracked(checkout, gitDir) : [] });
     process.stdin.destroy();
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)

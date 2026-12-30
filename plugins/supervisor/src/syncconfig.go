@@ -25,6 +25,7 @@ type repoConfig struct {
 	Setup, Check, EnvFile string
 	Needs                 []string
 	SecretScan            bool
+	HostCopies            map[string]string
 	MaxNewMB              int
 	Source                string
 }
@@ -37,6 +38,7 @@ type configKeys struct {
 	setup, check        map[string]string
 	needs               []string
 	envFile             *string
+	hostCopies          map[string]string
 	maxNewMB            *int
 }
 
@@ -108,6 +110,18 @@ func parseConfigKeys(raw json.RawMessage, where string, committed bool) (*config
 				keys.enabled = &flag
 			} else {
 				keys.secretScan = &flag
+			}
+		case "host_copies":
+			if committed {
+				return nil, fmt.Errorf("%s: %q cannot be set by a committed file; folders of the user's hosts belong in the private %s", where, name, reposFile())
+			}
+			const want = `an object of a folder on that host for each machine name`
+			if err = decodeValue(value, &keys.hostCopies, want); err == nil {
+				for _, folder := range keys.hostCopies {
+					if folder == "" || strings.ContainsAny(folder, "\x00\r\n") {
+						err = fmt.Errorf("must be %s", want)
+					}
+				}
 			}
 		case "setup":
 			keys.setup, err = decodeCommand(value)
@@ -235,7 +249,7 @@ func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*
 	if err != nil {
 		return nil, err
 	}
-	cfg := &repoConfig{SecretScan: true, MaxNewMB: defaultMaxNewMB, Source: file}
+	cfg := &repoConfig{SecretScan: true, MaxNewMB: defaultMaxNewMB, Source: file, HostCopies: private.hostCopies}
 	layers := []*configKeys{private}
 	if committed != nil {
 		layers = []*configKeys{committed, private}

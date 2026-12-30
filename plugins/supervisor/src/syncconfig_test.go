@@ -101,6 +101,10 @@ func TestRepoConfigRefusesBadFilesNamingFileAndKey(t *testing.T) {
 		"two names of one repo": {private: entry(`{"enabled":true},` + mustJSON(repo+"/") + `:{}`), want: []string{"both name"}},
 		"another repo's entry":  {private: entry(`{"enabled":true},"/elsewhere":{"setpu":"x"}`), want: []string{`"/elsewhere"`, `unknown key "setpu"`}},
 
+		"host copies as text": {private: entry(`{"enabled":true,"host_copies":"/code/repo"}`), want: []string{repo, `"host_copies"`, "machine"}},
+		"empty host copy":     {private: entry(`{"enabled":true,"host_copies":{"vm":""}}`), want: []string{`"host_copies"`}},
+
+		"committed host copies": {committed: `{"host_copies":{"vm":"/code/repo"}}`, want: []string{committedConfigName, `"host_copies"`, "private"}},
 		"committed not JSON":    {committed: `nope`, want: []string{committedConfigName, "not valid JSON"}},
 		"committed enables":     {committed: `{"enabled":true}`, want: []string{committedConfigName, `"enabled"`}},
 		"committed stops scan":  {committed: `{"secret_scan":false}`, want: []string{committedConfigName, `"secret_scan"`}},

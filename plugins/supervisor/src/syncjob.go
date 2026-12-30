@@ -83,6 +83,7 @@ type jobSync struct {
 	EnvFile      string   `json:"env_file,omitempty"`
 	Checkout     string   `json:"checkout,omitempty"`
 	Kind         string   `json:"kind,omitempty"`
+	HostCopy     string   `json:"host_copy,omitempty"`
 	Pending      *syncEnd `json:"pending,omitempty"`
 	Result       string   `json:"result,omitempty"`
 	ResultBranch string   `json:"result_branch,omitempty"`
@@ -171,7 +172,7 @@ func (spec jobSpec) childPrompt() string {
 func (s *jobSync) next() *jobSync {
 	return &jobSync{
 		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
-		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind,
+		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind, HostCopy: s.HostCopy,
 		Setup: s.Setup, Check: s.Check, EnvFile: s.EnvFile, Agent: s.Agent, Access: s.Access, PickID: s.PickID,
 	}
 }
@@ -195,7 +196,7 @@ func (j *Job) syncViewLocked() map[string]any {
 	}
 	view := map[string]any{"host": j.Machine, "base": st.Base}
 	for key, value := range map[string]string{
-		"phase": st.Phase, "checkout": st.Checkout, "result": st.Result, "branch": st.ResultBranch, "error": st.Error, "kept": st.Kept,
+		"phase": st.Phase, "checkout": st.Checkout, "kind": st.Kind, "result": st.Result, "branch": st.ResultBranch, "error": st.Error, "kept": st.Kept,
 	} {
 		if value != "" {
 			view[key] = value
@@ -347,7 +348,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		From: spec.Sync.From, Phase: syncPreparing,
 		Root: snap.Root, CommonDir: snap.CommonDir, Subdir: snap.Subdir, Branch: snap.Branch, Head: snap.Head, Base: snap.Base,
 		RepoKey: syncRepoKey(hub, snap.CommonDir), CheckoutID: job.ID,
-		Setup: config.Setup, Check: config.Check, EnvFile: config.EnvFile,
+		Setup: config.Setup, Check: config.Check, EnvFile: config.EnvFile, HostCopy: config.HostCopies[spec.Machine],
 		Warnings: warnings,
 		Agent:    kept,
 		Access:   access,
@@ -460,6 +461,7 @@ func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remot
 	j.mu.RLock()
 	id, root, base, repoKey, branch, subdir := j.ID, j.Sync.Root, j.Sync.Base, j.Sync.RepoKey, j.Sync.Branch, j.Sync.Subdir
 	logPath := j.LogPath
+	hostCopy := j.Sync.HostCopy
 	j.mu.RUnlock()
 
 	hub, err := hubID()
@@ -478,7 +480,7 @@ func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remot
 	if needed {
 		bundle = func(w io.Writer) error { return writeBundle(ctx, root, id, base, have, w) }
 	}
-	checkout, err := hostSyncReceive(ctx, remote, syncReceive{RepoKey: repoKey, JobID: id, HubID: hub, Base: base, Branch: branch, Subdir: subdir}, bundle)
+	checkout, err := hostSyncReceive(ctx, remote, syncReceive{RepoKey: repoKey, JobID: id, HubID: hub, Base: base, Branch: branch, Subdir: subdir, HostCopy: hostCopy}, bundle)
 	if err != nil {
 		return err
 	}

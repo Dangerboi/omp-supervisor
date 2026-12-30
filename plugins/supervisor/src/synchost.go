@@ -63,6 +63,8 @@ type syncReceive struct {
 	Base    string `json:"base"`
 	Branch  string `json:"branch"`
 	Subdir  string `json:"subdir"`
+	// HostCopy is the host's own copy of the repository, which the checkout is made from with ovnfs.
+	HostCopy string `json:"host_copy,omitempty"`
 }
 
 type hostCheckout struct {

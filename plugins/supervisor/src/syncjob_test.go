@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -913,5 +914,25 @@ func TestCapabilitiesReportSyncOnRunOnly(t *testing.T) {
 	schedule, _ := operations["schedule"].(map[string]any)
 	if res.IsError || run["sync"] != true || schedule["sync"] != nil {
 		t.Fatalf("capabilities: %v", out)
+	}
+}
+
+// The host's own copy of the private entry reaches the launcher, which here finds no such folder: the job
+// runs in a git checkout and both the kind and the reason are reported.
+func TestSyncedJobNamesTheHostsOwnCopyToTheHost(t *testing.T) {
+	bin := t.TempDir()
+	fake := "#!/bin/sh\n[ \"$1\" = version ] && echo 'ovnfs v0.13.6' && exit 0\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "ovnfs"), []byte(fake), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	e := newSyncEnv(t)
+	missing := filepath.Join(e.host.Home, "no-copy")
+	e.configure(map[string]any{"host_copies": map[string]string{e.host.Alias: missing, "elsewhere": "/elsewhere"}})
+
+	view := syncOf(t, e.final(e.run("hello")))
+	warnings := fmt.Sprint(view["warnings"])
+	if view["kind"] != "git" || !strings.Contains(warnings, "ovnfs was not used") || !strings.Contains(warnings, missing) {
+		t.Fatalf("sync: %v", view)
 	}
 }
