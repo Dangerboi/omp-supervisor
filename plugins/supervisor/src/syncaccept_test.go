@@ -184,3 +184,19 @@ func TestOnlyItsOwnMessageSaysThePromptIsTaken(t *testing.T) {
 		t.Fatal("the prompt is in the session and counts as not taken")
 	}
 }
+
+// omp can change a prompt's text before it stores it; a reply shows that it has it.
+func TestAReplyAfterTheAnswerSaysThePromptIsTaken(t *testing.T) {
+	job := &Job{Steerable: true, Sync: &jobSync{Unsent: "the task"}}
+	child := &rpcChild{job: job, pending: map[string]chan rpcFrame{}, initialPromptID: "sup-1", initialPrompt: "the task"}
+	child.handleFrame(teamTestFrame("assistant", "before the answer"))
+	if job.Sync.Unsent == "" {
+		t.Fatal("a reply before omp's answer counts")
+	}
+	succeeded := true
+	child.handleFrame(rpcFrame{Type: "response", ID: "sup-1", Command: "prompt", Success: &succeeded})
+	child.handleFrame(teamTestFrame("assistant", "a reply"))
+	if job.Sync.Unsent != "" {
+		t.Fatal("omp replied and the prompt counts as not taken")
+	}
+}

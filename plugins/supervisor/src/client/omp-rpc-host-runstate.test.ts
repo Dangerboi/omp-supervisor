@@ -478,3 +478,15 @@ test("half a text said while omp is being stopped is not recorded", async () => 
 	await run.done;
 	expect(host.record().report).toBe("a whole sentence");
 });
+
+test("a reply after omp's answer says the prompt is taken, also when its text was changed", async () => {
+	const host = newHost();
+	const run = host.launch();
+	await host.started();
+	run.send({ type: "prompt", id: "sup-1", message: "the task" });
+	run.send({ type: "emit", frames: [message("before the answer"), { type: "response", id: "sup-1", command: "prompt", success: true }] });
+	await until("the answer", () => host.record()?.prompt_accepted === true);
+	expect(host.record().prompt_taken).toBeFalsy();
+	run.send({ type: "emit", frames: [{ type: "message_end", message: { role: "user", content: "another wording entirely" } }, message("a reply")] });
+	await until("the reply", () => host.record()?.prompt_taken === true);
+});

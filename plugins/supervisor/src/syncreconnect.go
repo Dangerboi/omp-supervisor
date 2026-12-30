@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	// syncRepeatedLine heads a prompt that omp took and may not have stored.
+	// syncRepeatedLine heads a prompt that omp answered and may not have stored.
 	syncRepeatedLine = "This message was sent before and may already be in the session. If it is, do not do twice what it asks."
 	maxSyncResumes   = 3
 

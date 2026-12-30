@@ -714,3 +714,23 @@ func TestTeamAReportReadsAsBeforeWhileARepairHasSaidNothing(t *testing.T) {
 		t.Fatalf("report = %q", report)
 	}
 }
+
+func TestTeamACutCopyWithASecretNeverReplacesItsText(t *testing.T) {
+	long := "token=" + strings.Repeat("a1", 40) + " " + strings.Repeat("r", 70<<10)
+	job := &Job{Report: long, Added: long, Sync: &jobSync{}}
+	job.takeRecordLocked(hostRun{Report: long[:recordTextLimit], Added: long[:recordTextLimit]})
+	if job.Report != long || job.Added != long {
+		t.Fatalf("%d and %d characters are left", len(job.Report), len(job.Added))
+	}
+}
+
+func TestTeamAFailedRepairWithoutTextStillSaysWhy(t *testing.T) {
+	job := &Job{Status: "error", Sync: &jobSync{
+		Pending: &syncEnd{Status: "error", ExitCode: 3},
+		Landing: &landState{State: landRepairing}, Repair: &repairRecord{Open: true},
+	}}
+	job.endRepairLocked()
+	if reason := job.Sync.Landing.Reason.Text; !strings.Contains(reason, "exit code 3") || strings.Contains(reason, "()") {
+		t.Fatalf("reason = %q", reason)
+	}
+}

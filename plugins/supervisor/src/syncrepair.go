@@ -66,6 +66,8 @@ type repairRecord struct {
 	// Report and Added are the job's from before the repair.
 	Report string `json:"report,omitempty"`
 	Added  string `json:"added,omitempty"`
+	// Keep are the undecided files the author said are right as given, read when its turn ended.
+	Keep []string `json:"keep,omitempty"`
 	// Try counts the repairs the author was resumed for.
 	Try int `json:"try,omitempty"`
 	// Failed is the conflict or failed check the author was last asked to fix, and Detail what it
@@ -113,6 +115,18 @@ func (r *repairRecord) saidOr(report, added string) (string, string) {
 	return cmp.Or(report, r.Report), cmp.Or(added, r.Added)
 }
 
+// keptAsGiven are the files the repair asked about that said decides to leave as they are.
+func (r *repairRecord) keptAsGiven(said string) []string {
+	var kept []string
+	for _, line := range strings.Split(said, "\n") {
+		path, ok := strings.CutPrefix(strings.TrimSpace(line), keepAsGiven)
+		if ok && slices.Contains(r.Undecided, path) {
+			kept = append(kept, path)
+		}
+	}
+	return kept
+}
+
 // closeRepairLocked is the one place a repair stops being open: a turn that ended well was
 // collected. built says its work builds on the repair's commit.
 func (j *Job) closeRepairLocked(built bool) bool {
@@ -123,10 +137,8 @@ func (j *Job) closeRepairLocked(built bool) bool {
 	next := *r
 	next.Open = false
 	if built {
-		// Only the files the repair asked about can be confirmed.
-		for _, line := range strings.Split(j.shownReportLocked(), "\n") {
-			path, ok := strings.CutPrefix(strings.TrimSpace(line), keepAsGiven)
-			if i := slices.Index(next.Undecided, path); ok && i >= 0 {
+		for _, path := range next.Keep {
+			if i := slices.Index(next.Undecided, path); i >= 0 {
 				next.Undecided = slices.Delete(slices.Clone(next.Undecided), i, i+1)
 				next.Confirmed = true
 			}
@@ -135,7 +147,6 @@ func (j *Job) closeRepairLocked(built bool) bool {
 		next.Before = &undecidedFiles{next.Commit, next.Undecided}
 		j.Sync.FrameBase = next.Frame
 	}
-	j.Report, j.Added = next.saidOr(j.Report, j.Added)
 	j.Sync.Repair = &next
 	return true
 }
@@ -463,15 +474,17 @@ func (j *Job) endRepairLocked() {
 			why = "the deadline passed during the repair"
 		default:
 			said, _ := headCut(strings.TrimSpace(j.lastSaidLocked()), maxRepairEndedMessage)
+			if said == "" {
+				said = fmt.Sprintf("exit code %d", end.ExitCode)
+			}
 			why = "the repair did not finish (" + said + ")"
 		}
 		l.Handed = true
 		*end = syncEnd{Status: "done"}
 		j.deadlineMessage = ""
 	}
-	if r.Done {
-		j.Report, j.Added = r.saidOr(j.Report, j.Added)
-	} else {
+	// A turn that ended well has them back already.
+	if !r.Done {
 		j.Added = r.Added
 		if r.Report != "" {
 			j.Report = r.Report

@@ -956,6 +956,12 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 	if r := st.Repair; r != nil && r.Open {
 		turn := *r
 		turn.Done = end.Status == "done"
+		// What the turn said answers the repair and is read now, once. Then what was said before it
+		// comes back where nothing replaced it.
+		if turn.Done && turn.Job == j.ID {
+			turn.Keep = turn.keptAsGiven(j.shownReportLocked())
+			j.Report, j.Added = turn.saidOr(j.Report, j.Added)
+		}
 		st.Repair = &turn
 	}
 	st.Pending, st.Phase = &end, syncCollecting

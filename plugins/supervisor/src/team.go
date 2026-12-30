@@ -394,13 +394,23 @@ func (c *rpcChild) noteAsked(message rpcMessage) {
 	}
 }
 
-// noteTaken records that omp has the launch's prompt in the session: its own message of it has passed.
-// The answer to the prompt comes before omp stores it, and a cut in between loses it.
+// noteTaken records that omp has the launch's prompt in the session: its own message of it has passed,
+// or omp replied after answering the prompt, which holds when it changed the text. The answer comes
+// before omp stores the prompt, and a cut in between loses it.
 func (c *rpcChild) noteTaken(message rpcMessage) {
 	c.mu.Lock()
-	prompt := strings.TrimSpace(c.initialPrompt)
+	prompt, accepted := strings.TrimSpace(c.initialPrompt), c.promptAccepted
 	c.mu.Unlock()
-	if prompt == "" || !strings.Contains(userText(message.Content), prompt) {
+	switch message.Role {
+	case "user":
+		if prompt == "" || !strings.Contains(userText(message.Content), prompt) {
+			return
+		}
+	case "assistant":
+		if !accepted {
+			return
+		}
+	default:
 		return
 	}
 	c.job.mu.Lock()
@@ -443,10 +453,10 @@ func (j *Job) takeRecordLocked(state hostRun) {
 	if state.PromptTaken {
 		j.Sync.Unsent = ""
 	}
-	if report := sanitizeSecretString(state.Report); report != "" && !j.reportPinned && !cutCopy(j.Report, report) {
+	if report := sanitizeSecretString(state.Report); report != "" && !j.reportPinned && !cutCopy(j.Report, state.Report) {
 		j.Report = report
 	}
-	if added := sanitizeSecretString(state.Added); added != "" && !cutCopy(j.Added, added) {
+	if added := sanitizeSecretString(state.Added); added != "" && !cutCopy(j.Added, state.Added) {
 		j.Added = added
 	}
 	j.TurnAdded = state.AddedTurn
@@ -455,10 +465,15 @@ func (j *Job) takeRecordLocked(state hostRun) {
 // recordTextLimit is the length the launcher cuts a text in its record to, WATCH_TEXT_LIMIT there.
 const recordTextLimit = 64 << 10
 
-// cutCopy reports that the host's record holds only the start of full.
+// cutCopy reports that the host's record, as it came, holds only the start of full.
 func cutCopy(full, record string) bool {
+	if len(record) < recordTextLimit {
+		return false
+	}
 	// A cut through a pair of UTF-16 units leaves a replacement character.
-	return len(record) >= recordTextLimit && strings.HasPrefix(sanitizeSecretString(full), strings.TrimRight(record, "\uFFFD"))
+	record = strings.TrimRight(record, "\uFFFD")
+	// full is as omp said it, or already masked by an earlier reading of a record.
+	return strings.HasPrefix(full, record) || strings.HasPrefix(sanitizeSecretString(full), sanitizeSecretString(record))
 }
 
 // lastSaidLocked is what the last turn left, such as why it failed.

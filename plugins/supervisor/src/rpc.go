@@ -26,6 +26,8 @@ type rpcChild struct {
 	seq             int
 	initialPromptID string
 	initialPrompt   string
+	// promptAccepted says omp answered the launch's prompt with success.
+	promptAccepted bool
 	// prompted is closed once the initial prompt is on omp's stdin.
 	prompted                          chan struct{}
 	sends                             int
@@ -834,6 +836,7 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 		ch := c.pending[frame.ID]
 		delete(c.pending, frame.ID)
 		accepted := frame.ID != "" && frame.ID == c.initialPromptID && frame.Success != nil && *frame.Success
+		c.promptAccepted = c.promptAccepted || accepted
 		c.mu.Unlock()
 		if accepted {
 			c.job.mu.Lock()
@@ -869,9 +872,11 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 		var message rpcMessage
 		if json.Unmarshal(frame.Message, &message) == nil {
 			c.noteOutcome(message)
+			if frame.Type == "message_end" {
+				c.noteTaken(message)
+			}
 			if frame.Type == "message_end" && message.Role == "user" {
 				c.noteAsked(message)
-				c.noteTaken(message)
 			}
 			if frame.Type == "message_end" && message.Role == "assistant" {
 				c.noteReplied()

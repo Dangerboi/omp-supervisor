@@ -2272,6 +2272,11 @@ function frameWatcher(record, save, stopping, finished, prompt) {
         }
         if (message?.role !== "assistant")
             return;
+        // A reply after omp's answer shows it has the prompt, also when it changed the text.
+        if (record.prompt_accepted && !record.prompt_taken) {
+            record.prompt_taken = true;
+            keep();
+        }
         asked = false;
         // What omp had of a sentence when this launcher stopped it is not what it said.
         const text = message.stopReason === "aborted" && stopping() ? "" : assistantText(message);
