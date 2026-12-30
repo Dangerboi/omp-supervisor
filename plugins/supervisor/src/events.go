@@ -161,11 +161,11 @@ func handleEvents(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	}
 	after, err := eventInteger(args, "after", 0)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	limit, err := eventInteger(args, "limit", 100)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	if limit < 1 {
 		limit = 1
@@ -193,13 +193,12 @@ func handleEvents(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	job.addExecutionMetadataLocked(out)
 	captureError := job.CaptureError
 	job.mu.RUnlock()
-	viewFor(callerFrom(ctx)).show(out)
 	if !rpc || path == "" {
 		return mcp.NewToolResultError("job has no RPC event log"), nil
 	}
 	page, err := readJobEvents(ctx, path, after, int(limit))
 	if err != nil && (ctx.Err() != nil || !streamClosed || captureError == "") {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 
 	out["from_cursor"] = page.FromCursor
@@ -207,9 +206,5 @@ func handleEvents(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	out["reset"] = page.Reset
 	out["has_more"] = page.HasMore
 	out["events"] = page.Events
-	data, err := json.Marshal(out)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	return mcp.NewToolResultText(string(data)), nil
+	return jsonToolResult(ctx, out)
 }

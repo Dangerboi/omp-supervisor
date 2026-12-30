@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -206,8 +205,7 @@ func (s *ScheduleStore) markFired(sch *Schedule, childJobID string, err error) {
 	if err != nil {
 		stored.Status = "failed"
 		stored.Error = err.Error()
-		var quoting hostFault
-		if errors.As(err, &quoting) {
+		if quotesHost(err) {
 			stored.ErrorFrom = "unknown"
 		}
 	} else {
@@ -328,22 +326,22 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	args := request.GetArguments()
 	source, err := promptSourceArg(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	if args["sync"] != nil {
 		return mcp.NewToolResultError("schedule does not support sync: a queued follow-up would copy the repository as it is when it fires, with nobody to see a refusal. Start the job with run and sync instead"), nil
 	}
 	callerModels, err := callerModelPolicyArg(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	notify, completionTarget, err := completionArgs(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	idempotencyKey, err := idempotencyKeyArg(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	caller := callerFrom(ctx)
 	idempotencyScopeID := ""
@@ -355,10 +353,10 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 		idempotencyScopeID = idempotencyScope(caller)
 		scheduleID, fresh, err := globalIdempotency.begin(ctx, idempotencySchedule, idempotencyScopeID, idempotencyKey, scheduleFingerprint(args))
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		if !fresh {
-			return replaySchedule(scheduleID, idempotencyKey, caller, callerModels)
+			return replaySchedule(ctx, scheduleID, idempotencyKey, caller, callerModels)
 		}
 		reserved = true
 
@@ -386,7 +384,7 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	}
 	parentAgentID := getStringArg(args, "parent_agent_id", "")
 	if err := validateCompletionNotification(notify, effectiveCompletionTarget(notify, completionTarget, parentAgentID), caller); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 
 	target.mu.RLock()
@@ -451,7 +449,7 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 		IdempotencyScope:   idempotencyScopeID,
 	}
 	if err := preflightLaunch(sch.spec()); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	globalSchedules.add(sch)
 	if reserved {
@@ -471,10 +469,10 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	if stored == nil {
 		stored = sch
 	}
-	return scheduleReceipt(stored, targetStatus, false)
+	return scheduleReceipt(ctx, stored, targetStatus, false)
 }
 
-func replaySchedule(scheduleID, key string, caller callerIdentity, callerModels *callerModelPolicy) (*mcp.CallToolResult, error) {
+func replaySchedule(ctx context.Context, scheduleID, key string, caller callerIdentity, callerModels *callerModelPolicy) (*mcp.CallToolResult, error) {
 	stored := globalSchedules.get(scheduleID)
 	if stored == nil {
 		return mcp.NewToolResultError(fmt.Sprintf("idempotency_key %q created schedule %s, which is no longer retained", key, scheduleID)), nil
@@ -482,12 +480,12 @@ func replaySchedule(scheduleID, key string, caller callerIdentity, callerModels 
 	spec := stored.spec()
 	spec.Caller, spec.CallerModels = caller, callerModels
 	if err := preflightLaunch(spec); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	if err := spec.checkCompletion(); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
-	return scheduleReceipt(stored, currentJobStatus(stored.TargetJobID), true)
+	return scheduleReceipt(ctx, stored, currentJobStatus(stored.TargetJobID), true)
 }
 
 func currentJobStatus(jobID string) string {
@@ -500,7 +498,7 @@ func currentJobStatus(jobID string) string {
 	return job.Status
 }
 
-func scheduleReceipt(stored *Schedule, targetStatus string, replay bool) (*mcp.CallToolResult, error) {
+func scheduleReceipt(ctx context.Context, stored *Schedule, targetStatus string, replay bool) (*mcp.CallToolResult, error) {
 	preview, trunc := headCut(stored.Prompt, promptPreviewMaxChars)
 	resp := map[string]any{
 		"schedule_id":    stored.ID,
@@ -528,12 +526,7 @@ func scheduleReceipt(stored *Schedule, targetStatus string, replay bool) (*mcp.C
 		resp["child_job_id"] = stored.ChildJobID
 	}
 	if stored.Error != "" {
-		resp["error"] = viewFor(callerIdentity{Name: stored.Caller}).text(hostNote{stored.ErrorFrom, stored.Error})
+		resp["error"] = viewFor(callerIdentity{Name: stored.Caller}).text(stored.errorNote())
 	}
-
-	jsonBytes, err := json.Marshal(resp)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("marshal error: %v", err)), nil
-	}
-	return mcp.NewToolResultText(string(jsonBytes)), nil
+	return jsonToolResult(ctx, resp)
 }

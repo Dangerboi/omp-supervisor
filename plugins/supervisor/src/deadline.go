@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -242,7 +241,7 @@ func handleExtend(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	}
 	j, err := globalStore.extendDeadline(id, getStringArg(args, "max_time", ""), getStringArg(args, "add", ""))
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	j.mu.RLock()
 	resp := map[string]any{
@@ -251,9 +250,5 @@ func handleExtend(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 		"deadline": j.Deadline.UTC().Format(time.RFC3339),
 	}
 	j.mu.RUnlock()
-	data, err := json.Marshal(resp)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("marshal error: %v", err)), nil
-	}
-	return mcp.NewToolResultText(string(data)), nil
+	return jsonToolResult(ctx, resp)
 }

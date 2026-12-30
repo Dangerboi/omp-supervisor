@@ -410,7 +410,7 @@ func handleMachines(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	}
 	machines, err := listMachineViews(callerFrom(ctx))
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	out := map[string]any{"machines": machines, "count": len(machines)}
 	if globalStore != nil {
@@ -418,5 +418,5 @@ func handleMachines(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 			out["placement_error"] = err.Error()
 		}
 	}
-	return jsonToolResult(out)
+	return jsonToolResult(ctx, out)
 }

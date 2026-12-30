@@ -1687,6 +1687,5 @@ func handleSteer(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	if err != nil {
 		return toolError(ctx, err), nil
 	}
-	viewFor(callerFrom(ctx)).show(resp)
-	return jsonToolResult(resp)
+	return jsonToolResult(ctx, resp)
 }

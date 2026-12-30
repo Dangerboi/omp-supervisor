@@ -222,7 +222,7 @@ func handleAgents(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 
 	views, err := listAgentViews(includeStale, includeGrok)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	filtered := make([]agentView, 0, len(views))
 	for _, v := range views {
@@ -246,7 +246,7 @@ func handleAgents(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 		"registry": registrySummary(),
 		"hint":     "OMP is the default: prompt delivers to registered sessions or local RPC jobs. Only include_grok:true lists configured-only webhook peers; prompt with an exact grok-* ID explicitly selects one. steer/message remain OMP-only.",
 	}
-	return jsonToolResult(resp)
+	return jsonToolResult(ctx, resp)
 }
 
 func registrySummary() map[string]any {
@@ -282,7 +282,7 @@ func handleAgent(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 		if ag := globalAgents.resolve(ref, !isGrokPeerID(ref)); ag != nil {
 			if getBoolArg(args, "revoke", false) {
 				globalAgents.remove(ag.ID)
-				return jsonToolResult(map[string]any{
+				return jsonToolResult(ctx, map[string]any{
 					"agent_id": ag.ID,
 					"revoked":  true,
 					"note":     "registration dropped and its agent token invalidated; the client must register again",
@@ -293,14 +293,14 @@ func handleAgent(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 				if d == nil {
 					return mcp.NewToolResultError("no retained delivery matches this request_id for the agent"), nil
 				}
-				return jsonToolResult(map[string]any{"agent_id": ag.ID, "request": projectDelivery(d, defaultMaxChars, false)})
+				return jsonToolResult(ctx, map[string]any{"agent_id": ag.ID, "request": projectDelivery(d, defaultMaxChars, false)})
 			}
-			return jsonToolResult(agentDetail(ag, now, args))
+			return jsonToolResult(ctx, agentDetail(ag, now, args))
 		}
 	}
 
 	if job := findJobForAgentRef(ref); job != nil {
-		return jsonToolResult(map[string]any{
+		return jsonToolResult(ctx, map[string]any{
 			"agent":          agentViewFromJob(job),
 			"queued":         0,
 			"acked":          0,
@@ -310,21 +310,21 @@ func handleAgent(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	if isGrokPeerID(ref) {
 		views, err := listGrokPeerViews()
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		for _, view := range views {
 			if view.AgentID == ref {
 				if getBoolArg(args, "revoke", false) {
 					return mcp.NewToolResultError("configured webhook peers cannot be revoked as live registrations"), nil
 				}
-				return grokPeerDetail(view, args)
+				return grokPeerDetail(ctx, view, args)
 			}
 		}
 	}
 	return mcp.NewToolResultError(fmt.Sprintf("no live agent matches %q; call agents to list registrations", ref)), nil
 }
 
-func grokPeerDetail(view agentView, args map[string]any) (*mcp.CallToolResult, error) {
+func grokPeerDetail(ctx context.Context, view agentView, args map[string]any) (*mcp.CallToolResult, error) {
 	var asks []grokAsk
 	if globalGrokAsks != nil {
 		asks = globalGrokAsks.forPeer(view.AgentID)
@@ -332,7 +332,7 @@ func grokPeerDetail(view agentView, args map[string]any) (*mcp.CallToolResult, e
 	if requestID := getStringArg(args, "request_id", ""); requestID != "" {
 		for _, a := range asks {
 			if a.ID == requestID {
-				return jsonToolResult(map[string]any{"agent": view, "request": projectGrokAsk(a, 0)})
+				return jsonToolResult(ctx, map[string]any{"agent": view, "request": projectGrokAsk(a, 0)})
 			}
 		}
 		return mcp.NewToolResultError(fmt.Sprintf("no retained ask %q for %s (asks expire after %s)", requestID, view.AgentID, grokAskRetention)), nil
@@ -368,7 +368,7 @@ func grokPeerDetail(view agentView, args map[string]any) (*mcp.CallToolResult, e
 		}
 		resp["requests"] = requests
 	}
-	return jsonToolResult(resp)
+	return jsonToolResult(ctx, resp)
 }
 
 func agentDetail(ag *Agent, now time.Time, args map[string]any) map[string]any {
@@ -524,7 +524,7 @@ func handleAgentPrompt(ctx context.Context, request mcp.CallToolRequest, allowGr
 	args := request.GetArguments()
 	source, err := promptSourceArg(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	ref := agentRef(args)
 	if ref == "" {
@@ -536,7 +536,7 @@ func handleAgentPrompt(ctx context.Context, request mcp.CallToolRequest, allowGr
 	}
 	mode, err := normalizeDeliveryMode(getStringArg(args, "mode", "steer"))
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 
 	waitFor := strings.ToLower(getStringArg(args, "wait_for", "delivered"))
@@ -564,12 +564,12 @@ func handleAgentPrompt(ctx context.Context, request mcp.CallToolRequest, allowGr
 		}
 		resp, err := steerJob(job.ID, mode, text, source, callerFrom(ctx))
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		resp["agent_id"] = job.ID
 		resp["source"] = "job"
 		resp["transport"] = "rpc"
-		return jsonToolResult(resp)
+		return jsonToolResult(ctx, resp)
 	}
 
 	var ag *Agent
@@ -580,7 +580,7 @@ func handleAgentPrompt(ctx context.Context, request mcp.CallToolRequest, allowGr
 		if allowGrok {
 			peer, err := resolveGrokPeer(ref)
 			if err != nil {
-				return mcp.NewToolResultError(err.Error()), nil
+				return toolError(ctx, err), nil
 			}
 			if peer != nil {
 				waitSeconds := getIntArg(args, "wait_seconds", 120)
@@ -593,7 +593,7 @@ func handleAgentPrompt(ctx context.Context, request mcp.CallToolRequest, allowGr
 				}
 				res, err := askGrokPeer(ctx, *peer, text, getStringArg(args, "from", ""), source, wait)
 				if res == nil {
-					return mcp.NewToolResultError(err.Error()), nil
+					return toolError(ctx, err), nil
 				}
 				resp := map[string]any{
 					"agent_id":   res.Peer,
@@ -621,11 +621,11 @@ func handleAgentPrompt(ctx context.Context, request mcp.CallToolRequest, allowGr
 					resp["error"] = err.Error()
 					raw, mErr := json.Marshal(resp)
 					if mErr != nil {
-						return mcp.NewToolResultError(err.Error()), nil
+						return toolError(ctx, err), nil
 					}
 					return mcp.NewToolResultError(string(raw)), nil
 				}
-				return jsonToolResult(resp)
+				return jsonToolResult(ctx, resp)
 			}
 		}
 		return mcp.NewToolResultError(fmt.Sprintf("no live OMP agent matches %q; prompt with an exact configured grok-* ID is required for a webhook", ref)), nil
@@ -676,7 +676,7 @@ func handleAgentPrompt(ctx context.Context, request mcp.CallToolRequest, allowGr
 	if final.Status == "queued" {
 		resp["note"] = fmt.Sprintf("queued; %s picks it up on its next inbox poll. Call agent{agent_id} to see when it lands.", ag.ID)
 	}
-	return jsonToolResult(resp)
+	return jsonToolResult(ctx, resp)
 }
 
 func selfTargetError(id, sessionID string) string {
@@ -736,12 +736,4 @@ func firstNonEmptyArg(args map[string]any, keys ...string) string {
 		}
 	}
 	return ""
-}
-
-func jsonToolResult(payload map[string]any) (*mcp.CallToolResult, error) {
-	jsonBytes, err := json.Marshal(payload)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("marshal error: %v", err)), nil
-	}
-	return mcp.NewToolResultText(string(jsonBytes)), nil
 }

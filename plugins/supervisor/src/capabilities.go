@@ -32,7 +32,7 @@ func handleCapabilities(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallTo
 		operations[op] = features
 	}
 	callbacks, err := loadCallbackWebhookTargets()
-	return jsonToolResult(map[string]any{
+	return jsonToolResult(ctx, map[string]any{
 		"protocolVersion": 1,
 		"operations":      operations,
 		"completion": map[string]bool{

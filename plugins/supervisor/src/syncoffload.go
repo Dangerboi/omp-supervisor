@@ -87,9 +87,9 @@ func handlePlace(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	defer cancel()
 	answer, err := globalStore.placeSpawns(ctx, ask)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
-	return jsonToolResult(map[string]any{"spawns": answer.Spawns, "reason": answer.Reason, "ask_hosts": answer.AskHosts})
+	return jsonToolResult(ctx, map[string]any{"spawns": answer.Spawns, "reason": answer.Reason, "ask_hosts": answer.AskHosts})
 }
 
 // placeSpawns says for each spawn whether it stays on this machine or takes a reserved place on a
