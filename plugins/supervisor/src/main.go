@@ -1023,29 +1023,29 @@ func (j *Job) getReport(maxChars int) (string, bool) {
 	effectiveCWD := j.CWD
 	logPath := j.LogPath
 	status := j.Status
-	finalText, added := j.Report, j.Added
+	spoken := j.saidLocked()
 	// A repair under way has not replaced what was said before it until it says something.
 	if st := j.Sync; st != nil && st.Repair != nil && st.Landing != nil && st.Landing.State == landRepairing {
-		finalText, added = st.Repair.saidOr(finalText, added)
+		spoken = spoken.or(st.Repair.Said)
 	}
 	remote := j.Machine != "" && j.Machine != localMachineName()
 	rpc := j.Steerable
 	j.mu.RUnlock()
 
 	if rpc {
-		report, truncated := headCut(sanitizeSecretString(finalText), maxChars)
-		if added == "" {
+		report, truncated := headCut(sanitizeSecretString(spoken.Report), maxChars)
+		if spoken.Added == "" {
 			return report, truncated
 		}
 		// Each has the limit, so that a long report never hides what was said beside it.
-		more, cut := headCut(sanitizeSecretString(added), maxChars)
+		more, cut := headCut(sanitizeSecretString(spoken.Added), maxChars)
 		if truncated {
 			report += " [cut]"
 		}
 		if cut {
 			more += " [cut]"
 		}
-		return withAdded(report, more), truncated || cut
+		return said{report, more}.shown(), truncated || cut
 	}
 
 	if effectiveCWD == "" {
@@ -1069,8 +1069,8 @@ func (j *Job) getReport(maxChars int) (string, bool) {
 		}
 	}
 
-	if reportContent == "" && finalText != "" {
-		reportContent = finalText
+	if reportContent == "" && spoken.Report != "" {
+		reportContent = spoken.Report
 		source = "final"
 	}
 

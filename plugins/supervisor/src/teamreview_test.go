@@ -525,6 +525,8 @@ func TestTeamEveryKindOfTurnKeepsTheReport(t *testing.T) {
 	type step struct{ role, text string }
 	user := func(text string) step { return step{"user", text} }
 	said := func(text string) step { return step{"assistant", text} }
+	// A new omp of the job, as a resume starts one.
+	launch := step{role: "launch"}
 	task := []step{user("the task"), said("task report")}
 	below := func(report, added string) string { return report + "\n\n" + teamAddedLine + "\n" + added }
 	for name, row := range map[string]struct {
@@ -541,15 +543,19 @@ func TestTeamEveryKindOfTurnKeepsTheReport(t *testing.T) {
 		"end without answer":       {[]step{user(ended), said("Noted.")}, below("task report", "Noted.")},
 		"kept parent note":         {[]step{user(kept), said("did it")}, "did it"},
 		"two added turns":          {[]step{user(sibling), said("one"), user(notice), said("two")}, below("task report", "two")},
-		"resume of a task turn":    {[]step{user("do more"), user(resume), said("resumed")}, "resumed"},
-		"resume of an added turn":  {[]step{user(sibling), user(resume), said("finished")}, below("task report", "finished")},
-		"quota resume of an added": {[]step{user(sibling), user(quotaResumePrompt), said("finished")}, below("task report", "finished")},
-		"sibling joins a resume":   {[]step{user("do more"), said("steered"), user(resume), user(sibling), said("both")}, "both"},
-		"quota resume of a task":   {[]step{user(quotaResumePrompt), said("finished")}, "finished"},
+		"resume of a task turn":    {[]step{user("do more"), launch, user(resume), said("resumed")}, "resumed"},
+		"resume of an added turn":  {[]step{user(sibling), launch, user(resume), said("finished")}, below("task report", "finished")},
+		"quota resume of an added": {[]step{user(sibling), launch, user(quotaResumePrompt), said("finished")}, below("task report", "finished")},
+		"sibling joins a resume":   {[]step{user("do more"), said("steered"), launch, user(resume), user(sibling), said("both")}, "both"},
+		"quota resume of a task":   {[]step{launch, user(quotaResumePrompt), said("finished")}, "finished"},
 		"repair after an added":    {[]step{user(sibling), said("aside"), user("The work does not apply. Repair it."), said("repaired")}, below("repaired", "aside")},
 	} {
 		child := &rpcChild{job: &Job{Steerable: true}}
 		for _, next := range append(slices.Clone(task), row.steps...) {
+			if next == launch {
+				child = &rpcChild{job: child.job, resumingAdded: child.job.TurnAdded}
+				continue
+			}
 			child.handleFrame(teamTestFrame(next.role, next.text))
 		}
 		if got, _ := child.job.getReport(100000); got != row.want {
@@ -709,7 +715,7 @@ func TestTeamACompletionNoticeCutsATitleInPlaceOfTheReport(t *testing.T) {
 }
 
 func TestTeamAReportReadsAsBeforeWhileARepairHasSaidNothing(t *testing.T) {
-	job := &Job{Steerable: true, Sync: &jobSync{Landing: &landState{State: landRepairing}, Repair: &repairRecord{Report: "report", Added: "addition"}}}
+	job := &Job{Steerable: true, Sync: &jobSync{Landing: &landState{State: landRepairing}, Repair: &repairRecord{Said: said{Report: "report", Added: "addition"}}}}
 	if report, _ := job.getReport(100); report != "report\n\n"+teamAddedLine+"\naddition" {
 		t.Fatalf("report = %q", report)
 	}

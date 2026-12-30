@@ -206,8 +206,7 @@ func (s *JobStore) endReconnectLocked(j *Job, report string) {
 	if j.Report != "" {
 		report += "\n\nLast output:\n" + j.Report
 	}
-	j.hostReportLocked(report)
-	j.reportPinned = true
+	j.pinHostReportLocked(report)
 	s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})
 }
 
@@ -312,7 +311,7 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 			spec.Prompt += "\n\n" + syncUnsavedPrompt + "\n\n" + j.Prompt
 		}
 		spec.Caller = callerIdentity{Name: j.Caller}
-		spec.attach = &workerAttach{job: j, logPath: j.LogPath, reconnect: true, unsaved: unsaved}
+		spec.attach = &workerAttach{job: j, logPath: j.LogPath, reconnect: true, unsaved: unsaved, retold: unsaved && st.Unsent == ""}
 		spec.ctx = ctx
 		j.mu.Unlock()
 		s.save(j)

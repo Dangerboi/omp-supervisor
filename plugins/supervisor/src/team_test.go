@@ -159,6 +159,11 @@ require("readline").createInterface({ input: process.stdin }).on("line", line =>
 }).on("close", () => process.exit(0));
 `
 
+func (j *Job) teamReachable() bool {
+	standing, _ := j.teamStanding()
+	return standing == standingLive
+}
+
 type teamEnv struct{ reconnectEnv }
 
 func newTeamEnv(t *testing.T) teamEnv {

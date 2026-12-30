@@ -355,8 +355,7 @@ func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, 
 	if j.Status != "running" || j.Sync.Pending != nil {
 		return nil
 	}
-	j.hostReportLocked(setupReport(fmt.Sprintf("Setup on %s %s, so omp was not started.", j.Machine, why), tail.String()))
-	j.reportPinned = true
+	j.pinHostReportLocked(setupReport(fmt.Sprintf("Setup on %s %s, so omp was not started.", j.Machine, why), tail.String()))
 	log.Printf("job %s: setup on %s %s", j.ID, j.Machine, why)
 	s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})
 	return nil

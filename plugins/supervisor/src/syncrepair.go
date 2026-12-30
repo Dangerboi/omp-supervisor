@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -62,9 +61,8 @@ type repairRecord struct {
 	// Before are the undecided files with the commit they were given in, from before this repair.
 	// Undecided take their place once a result builds on Commit: the checkout may never get it.
 	Before *undecidedFiles `json:"before,omitempty"`
-	// Report and Added are the job's from before the repair.
-	Report string `json:"report,omitempty"`
-	Added  string `json:"added,omitempty"`
+	// Said is what the job had said before the repair.
+	Said said `json:"said"`
 	// Try counts the repairs the author was resumed for.
 	Try int `json:"try,omitempty"`
 	// Failed is the conflict or failed check the author was last asked to fix, and Detail what it
@@ -103,15 +101,10 @@ func (r *repairRecord) buildsOn(ctx context.Context, root, commit string) (bool,
 	return hasAncestor(ctx, root, r.Commit, commit)
 }
 
-// saidOr is report and added, with what the job had before the repair where nothing was said since.
-func (r *repairRecord) saidOr(report, added string) (string, string) {
-	return cmp.Or(report, r.Report), cmp.Or(added, r.Added)
-}
-
 // keptAsGiven are the files the repair asked about that said decides to leave as they are.
-func (r *repairRecord) keptAsGiven(said string) []string {
+func (r *repairRecord) keptAsGiven(text string) []string {
 	var kept []string
-	for _, line := range strings.Split(said, "\n") {
+	for _, line := range strings.Split(text, "\n") {
 		path, ok := strings.CutPrefix(strings.TrimSpace(line), keepAsGiven)
 		if ok && slices.Contains(r.Undecided, path) {
 			kept = append(kept, path)
@@ -352,7 +345,7 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	// What the prompt promises is kept whole for a later try: the reason's limit is far below it.
 	next.Detail, _ = headCut(sanitizeSecretString(firstNonEmpty(f.failedDetail, f.detail)), maxRepairOutput+maxLandReason)
 	j.mu.Lock()
-	next.Report, next.Added = j.Report, j.Added
+	next.Said = j.saidLocked()
 	if r := j.Sync.Repair; r != nil {
 		next.Based, next.Before = r.Based, r.Before
 	}
@@ -412,7 +405,8 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	cur.Resumes, cur.Attempts, cur.LastError, cur.HostLive = 0, 0, hostNote{}, false
 	j.EndTime, j.reportPinned = time.Time{}, false
 	// Only what the author says from here on answers this repair; next holds what was said before.
-	j.Report, j.Added, j.TurnAdded = "", "", false
+	j.setSaidLocked(said{})
+	j.TurnAdded = false
 	log.Printf("job %s: repair %d of %d on %s: %s", j.ID, handover.Try, limit, machine, l.Reason.Text)
 	s.armDeadlineLocked(j)
 	s.resumeLocked(j)
@@ -445,11 +439,11 @@ func (j *Job) endRepairLocked() {
 		case end.ExitCode == deadlineExpired:
 			why = "the deadline passed during the repair"
 		default:
-			said, _ := headCut(strings.TrimSpace(j.lastSaidLocked()), maxRepairEndedMessage)
-			if said == "" {
-				said = fmt.Sprintf("exit code %d", end.ExitCode)
+			last, _ := headCut(strings.TrimSpace(j.lastSaidLocked()), maxRepairEndedMessage)
+			if last == "" {
+				last = fmt.Sprintf("exit code %d", end.ExitCode)
 			}
-			why = "the repair did not finish (" + said + ")"
+			why = "the repair did not finish (" + last + ")"
 		}
 		l.Handed = true
 		*end = syncEnd{Status: "done"}
@@ -457,10 +451,7 @@ func (j *Job) endRepairLocked() {
 	}
 	// A turn that ended well has them back already.
 	if !r.Done {
-		j.Added = r.Added
-		if r.Report != "" {
-			j.Report = r.Report
-		}
+		j.setSaidLocked(r.Said.insteadOf(j.saidLocked()))
 	}
 	l.State = landWaiting
 	// What the repair was for is cut to what is left, so that its own start and end both stay.

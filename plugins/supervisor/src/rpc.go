@@ -61,6 +61,8 @@ type rpcChild struct {
 	calls      map[string]context.CancelFunc
 	// taskAsked says a prompt that was not a team message of others has had no reply yet.
 	taskAsked bool
+	// resumingAdded says the launch takes up a turn that was not of the task, until its prompt is seen.
+	resumingAdded bool
 }
 
 func (c *rpcChild) signalTerminal() {
@@ -365,6 +367,8 @@ func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.Re
 		done:         make(chan struct{}),
 		readDone:     make(chan struct{}),
 		lastActivity: time.Now(),
+		// The launch has decided it: a launch that starts a turn of the task has it false.
+		resumingAdded: job.TurnAdded,
 	}
 	go c.readLoop(stdout)
 	go c.replyLoop()
@@ -873,19 +877,10 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 		if json.Unmarshal(frame.Message, &message) == nil {
 			c.noteOutcome(message)
 			if frame.Type == "message_end" {
-				c.noteTaken(message)
-			}
-			if frame.Type == "message_end" && message.Role == "user" {
-				c.noteAsked(message)
-			}
-			if frame.Type == "message_end" && message.Role == "assistant" {
-				c.noteReplied()
+				c.messageEnded(message)
 			}
 		}
 		c.noteReport(assistantTextFromMessage(frame.Message))
-		if frame.Type == "message_end" && bytes.Contains(frame.Message, []byte(teamHeader)) {
-			c.teamSeen(frame.Message)
-		}
 	case "auto_retry_end":
 
 		reset := frameQuotaResetAt(frame, time.Now())
@@ -1211,13 +1206,7 @@ func (c *rpcChild) stalled() {
 		c.forceFinish()
 		return
 	}
-	report := "omp on " + c.job.Machine + " stopped answering before it finished its turn. Its work is collected; steer the job to continue it."
-	if c.job.Report != "" {
-		report += "\n\nLast output:\n" + c.job.Report
-	}
-	c.job.hostReportLocked(report)
-	c.job.reportPinned = true
-	c.store.endSyncLocked(c.job, syncEnd{Status: "error", ExitCode: -1})
+	c.store.endReconnectLocked(c.job, "omp on "+c.job.Machine+" stopped answering before it finished its turn. Its work is collected; steer the job to continue it.")
 	c.job.mu.Unlock()
 	c.store.save(c.job)
 	c.close()
@@ -1595,9 +1584,9 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 	status := job.Status
 	steerable := job.Steerable
 	alive := job.aliveLocked()
-	paused := job.quotaPausedLocked()
+	now, _ := job.standingLocked()
 	var resumeAt time.Time
-	if paused {
+	if now == standingPaused {
 		resumeAt = time.UnixMilli(job.Retry.QuotaResetAtMs)
 	}
 	sessionID := job.SessionID
@@ -1612,18 +1601,19 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 
 		return continueFinishedJob(jobID, mode, text, source, caller)
 	}
-	if paused {
+	if now == standingPaused {
 
 		return nil, fmt.Errorf("job %s is paused until %s waiting for its provider quota to reset and continues automatically then; cancel it first to send this message to a fresh continuation instead", jobID, resumeAt.UTC().Format(time.RFC3339))
 	}
-	if globalStore.teamHolds(jobID, phase) {
+	if globalStore.teamHolds(jobID, now) {
 		return globalStore.keepSteer(job, phase, mode, text, source)
 	}
-	switch phase {
-	case syncLanding:
-		return nil, fmt.Errorf("job %s's agent has finished and its work is being landed; send the message again once the job is final, which continues it in the same checkout", jobID)
-	case syncCollecting:
-		return nil, fmt.Errorf("job %s's agent has finished and its work is being collected; send the message again once the job is final, which continues it in the same checkout", jobID)
+	if now == standingFinished {
+		doing := "collected"
+		if phase == syncLanding {
+			doing = "landed"
+		}
+		return nil, fmt.Errorf("job %s's agent has finished and its work is being %s; send the message again once the job is final, which continues it in the same checkout", jobID, doing)
 	}
 	if child == nil || child.isClosed() {
 		if !steerable {
