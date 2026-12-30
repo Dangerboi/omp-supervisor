@@ -98,7 +98,7 @@ func TestAnAttachedJobNobodyReadsIsEnded(t *testing.T) {
 	unread := func(t *testing.T, e *syncEnv, job *Job) {
 		t.Helper()
 		result := e.final(job)
-		if result["status"] != "canceled" || !strings.Contains(strings.Join(job.Sync.Warnings, " "), "No session read this job") {
+		if result["status"] != "canceled" || !strings.Contains(strings.Join(noteTexts(job.Sync.Warnings), " "), "No session read this job") {
 			t.Fatalf("result: %v", result)
 		}
 	}
