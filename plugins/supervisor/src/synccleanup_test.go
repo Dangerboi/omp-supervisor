@@ -648,7 +648,7 @@ func TestCheckoutWhoseRemovalBeganIsRemoved(t *testing.T) {
 	e := newCleanupEnv(t)
 	job := e.finished("[write kept.txt]")
 	ageJob(job, 8)
-	e.cut("sync_collect", `{"type":"error","op":"sync_collect","code":"checkout_removed","message":"its removal has begun"}`)
+	e.cut("sync_collect", `{"type":"error","op":"sync_collect","code":"checkout_removed","message":"its removal has begun","final":true}`)
 
 	globalStore.cleanCheckouts()
 

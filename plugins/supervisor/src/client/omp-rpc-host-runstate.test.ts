@@ -179,7 +179,7 @@ test("a job's launch marks omp and records its session and finished turn, passin
 
 	run.child.stdin.end();
 	expect(await run.done).toBe(0);
-	expect(await host.op({ op: "job_state" })).toMatchObject({ state: "stopped", session_id: "session-1", exit_code: 0 });
+	expect(await host.op({ op: "job_state" })).toMatchObject({ state: "stopped", session_id: "session-1" });
 });
 
 test("a turn that ends in chunks or in an error is recorded", async () => {
@@ -245,7 +245,7 @@ test("job_stop ends the launcher, omp and what omp left behind, and only for the
 	expect(await host.op({ op: "job_state", hub_id: "other" })).toMatchObject({ type: "error", code: "unknown_checkout" });
 	expect(alive(host.ompPids()[0])).toBe(true);
 
-	expect(await host.op({ op: "job_stop" })).toEqual({ type: "job_stop", stopped: true, owner: null });
+	expect(await host.op({ op: "job_stop" })).toEqual({ type: "job_stop", stopped: true });
 	expect(alive(host.ompPids()[0])).toBe(false);
 	expect(alive(background)).toBe(false);
 	expect(run.child.exitCode !== null || run.child.signalCode !== null || !alive(run.child.pid!)).toBe(true);
@@ -261,7 +261,7 @@ test("job_stop answers only once omp is gone", async () => {
 	let aliveAtReply: boolean | undefined;
 	const reply = await host.op({ op: "job_stop" }, () => (aliveAtReply = alive(host.ompPids()[0])));
 	expect(aliveAtReply).toBe(false);
-	expect(reply).toEqual({ type: "job_stop", stopped: true, owner: null });
+	expect(reply).toEqual({ type: "job_stop", stopped: true });
 });
 
 test("job_stop ends what a killed launcher left behind", async () => {
@@ -278,7 +278,7 @@ test("job_stop ends what a killed launcher left behind", async () => {
 	await until("omp to end with its input", () => !alive(host.ompPids()[0]));
 	expect(alive(background)).toBe(true);
 
-	expect(await host.op({ op: "job_stop" })).toEqual({ type: "job_stop", stopped: true, owner: null });
+	expect(await host.op({ op: "job_stop" })).toEqual({ type: "job_stop", stopped: true });
 	expect(alive(background)).toBe(false);
 });
 

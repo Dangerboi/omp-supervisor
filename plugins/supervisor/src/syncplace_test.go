@@ -268,7 +268,7 @@ echo '{"type":"hello","protocol":2,"features":["sync","agent","launch_id"],"plat
 		"strict":  "refused by policy: ",
 		"plain":   "lacks the needs: gpu",
 		"nologin": "no model access: no login for " + placeModel + " there, and none on this machine to pass on",
-		"old":     "its launcher is too old. Update it",
+		"old":     `the launcher on "old" is too old for sync. Update it`,
 	} {
 		if !strings.HasPrefix(out[machine], want) {
 			t.Errorf("%s: %q, want %q", machine, out[machine], want)

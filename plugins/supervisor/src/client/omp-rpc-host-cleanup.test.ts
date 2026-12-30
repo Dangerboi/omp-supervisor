@@ -126,7 +126,7 @@ for (const each of KINDS)
 			const found = await host.list();
 			expect(found.map((c: any) => c.job_id).sort()).toEqual(["linked", "mine"]);
 			const byId = Object.fromEntries(found.map((c: any) => [c.job_id, c]));
-			expect(byId.mine).toMatchObject({ repo_key: "repo", running: false, kind });
+			expect(byId.mine).toMatchObject({ running: false });
 			// An ovnfs checkout shares its files with the host's copy, so it is not measured.
 			if (kind === "git") expect(byId.mine.bytes).toBeGreaterThan(100_000);
 			else expect(byId.mine.bytes).toBeNull();

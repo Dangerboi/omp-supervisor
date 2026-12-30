@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -148,66 +147,28 @@ func hostExec(ctx context.Context, target *remoteMachine, command hostCommand, o
 	if err != nil {
 		return result, err
 	}
-	callCtx, kill := context.WithCancel(context.WithoutCancel(ctx))
-	defer kill()
-	cmd, err := remoteCommand(callCtx, target)
-	if err != nil {
-		return result, err
-	}
-	configureChildProcess(cmd)
-	cmd.Cancel = func() error {
-		killProcessGroup(cmd.Process.Pid)
-		return cmd.Process.Kill()
-	}
-	cmd.WaitDelay = hostExitGrace
-	stderr := &tailBuffer{max: 4 * hostMessageLimit}
-	cmd.Stderr = stderr
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return result, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		stdin.Close()
-		return result, err
-	}
 	if err := ctx.Err(); err != nil {
-		stdin.Close()
-		stdout.Close()
 		return result, err
 	}
-	if err := cmd.Start(); err != nil {
-		return result, &hostUnreachable{Op: op, Err: err}
+	p, err := startHost(context.WithoutCancel(ctx), target, op)
+	if err != nil {
+		return result, err
 	}
-	// A process that left the group can keep the pipes open past the kill.
-	defer context.AfterFunc(callCtx, func() {
-		stdin.Close()
-		stdout.Close()
-	})()
+	defer p.close()
 	grace := syncStopGrace
 	defer context.AfterFunc(ctx, func() {
-		stdin.Close()
-		time.AfterFunc(grace, kill)
+		p.stdin.Close()
+		time.AfterFunc(grace, p.kill)
 	})()
 
 	// A failed write shows as a missing reply.
-	_, _ = stdin.Write(append(payload, '\n'))
-	out := bufio.NewReader(stdout)
+	_, _ = p.stdin.Write(append(payload, '\n'))
 	var readErr error
 	var refused error
 	for {
 		var line []byte
-		if line, readErr = readHostLine(out); readErr != nil {
-			break
-		}
-		var reply struct {
-			Type    string `json:"type"`
-			Data    string `json:"data"`
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		}
-		if err := json.Unmarshal(line, &reply); err != nil {
-			readErr = errors.New("the host sent something that is not a reply")
+		var reply hostAnswer
+		if line, reply, readErr = p.read(); readErr != nil {
 			break
 		}
 		if reply.Type == "output" {
@@ -216,7 +177,7 @@ func hostExec(ctx context.Context, target *remoteMachine, command hostCommand, o
 		}
 		switch reply.Type {
 		case "error":
-			refused = &hostError{Op: op, Code: reply.Code, Message: hostText(reply.Message)}
+			refused = reply.refusal(op)
 		case op:
 			readErr = json.Unmarshal(line, &result)
 		default:
@@ -224,14 +185,12 @@ func hostExec(ctx context.Context, target *remoteMachine, command hostCommand, o
 		}
 		break
 	}
-	stdin.Close()
+	p.stdin.Close()
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		kill()
+		p.kill()
 	}
-	linger := time.AfterFunc(hostExitGrace, kill)
-	defer linger.Stop()
-	_, _ = io.Copy(io.Discard, out)
-	waitErr := cmd.Wait()
+	defer time.AfterFunc(hostExitGrace, p.kill).Stop()
+	waitErr := p.wait()
 
 	switch {
 	case ctx.Err() != nil:
@@ -241,16 +200,7 @@ func hostExec(ctx context.Context, target *remoteMachine, command hostCommand, o
 	case readErr == nil:
 		return result, nil
 	}
-	if errors.Is(readErr, io.EOF) {
-		readErr = errors.New("the connection closed without a reply")
-		if waitErr != nil {
-			readErr = waitErr
-		}
-	}
-	if said, _ := tailCut(sanitizeSecretString(strings.TrimSpace(stderr.String())), hostMessageLimit); said != "" {
-		readErr = fmt.Errorf("%w: %s", readErr, said)
-	}
-	return result, &hostUnreachable{Op: op, Err: readErr}
+	return result, p.lost(op, readErr, waitErr)
 }
 
 // runHostCommand runs one command in a checkout, again when the connection dropped. timedOut covers

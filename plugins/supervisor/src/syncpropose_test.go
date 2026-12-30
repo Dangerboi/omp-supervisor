@@ -698,7 +698,7 @@ func TestProposalThatCouldNotBeTriedIsNotRemembered(t *testing.T) {
 		}, "ended as canceled"},
 		"the check could not be run": {nil, "exit 9", func(e *syncEnv, proposal *Job) {
 			e.until("the agent's turn", func() bool { return e.lines("proposals-asked") == 1 })
-			e.cut("exec", `{"type":"error","op":"exec","code":"exec_failed","message":"no shell"}`)
+			e.cut("exec", `{"type":"error","op":"exec","code":"exec_failed","message":"no shell","final":true}`)
 			e.release(proposal)
 		}, "could not run"},
 		"the user's own setup failed": {

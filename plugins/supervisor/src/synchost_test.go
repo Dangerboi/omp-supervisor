@@ -198,7 +198,7 @@ func TestHostRefusalEndsAStillRunningUpload(t *testing.T) {
 
 func TestSyncCollectReportsATruncatedStream(t *testing.T) {
 	t.Setenv("SUPERVISOR_DATA_DIR", t.TempDir())
-	target := scriptedHost(t, "cat >/dev/null\necho '{\"commit\":\"0123456789012345678901234567890123456789\",\"changed\":true,\"bytes\":100}'\nprintf short\n")
+	target := scriptedHost(t, "cat >/dev/null\necho '{\"type\":\"sync_collect\",\"commit\":\"0123456789012345678901234567890123456789\",\"changed\":true,\"bytes\":100}'\nprintf short\n")
 	var readErr error
 	_, err := hostSyncCollect(hostTestContext(t), target, "repo", "job", "base", func(_ hostCollected, r io.Reader) error {
 		_, readErr = io.ReadAll(r)
