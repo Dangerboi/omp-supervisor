@@ -185,14 +185,12 @@ function readOmpSupervisorMcpUrl(pi) {
 }
 const AGENT_PROMPT_MAX_BYTES = 256 * 1024;
 
-// Why the hub put a job of machine "auto" where it is, and why not elsewhere.
 function placementText(placement) {
     if (!isRecord(placement)) return "";
     const left = Array.isArray(placement.left_out) ? placement.left_out.map(host => `${host.machine} (${host.reason})`) : [];
     return `\nThe hub chose ${placement.machine}: ${placement.reason}.${left.length ? ` Left out: ${left.join("; ")}.` : ""}`;
 }
 
-// The definition `task` would run under this name, as the fields a job on another host takes.
 async function remoteAgentDefinition(pi, ctx, name, params) {
     const refuse = text => ({ error: `${text} Nothing was sent.` });
     let discovery, resolver, taskSettings;
@@ -293,7 +291,7 @@ function readJsonObject(file) {
     return parsed;
 }
 
-// A linked file, as from a dotfiles folder, stays a link, and a file keeps its mode unless one is given.
+// A linked file, as from a dotfiles folder, stays a link.
 function writeJsonFile(file, value, mode) {
     let target = file;
     try {
@@ -912,8 +910,7 @@ const HOST_SKIP = "Skip for this session";
 
 const hostName = host => `${host.machine}${Array.isArray(host.via) && host.via.length ? ` (reached through ${host.via.join(", ")})` : ""}`;
 
-// Asks the user once per host and session what to do about one that does not answer. A subagent, a
-// Supervisor job's own session and a session without a user never ask: the hub skips the host for them.
+// A subagent, a Supervisor job's session and a session without a user never ask: the hub skips the host for them.
 function createHostQuestions(pi) {
     const asked = new Set();
     let queue = Promise.resolve();
@@ -926,7 +923,6 @@ function createHostQuestions(pi) {
     };
     return {
         mode: ctx => (attended(ctx) ? "ask" : "skip"),
-        // Returns the sentences for the tool result, and opens the questions without waiting for them.
         report(ctx, sessionId, hosts, held, jobId) {
             if (!Array.isArray(hosts)) return "";
             return hosts.map(host => {
@@ -950,7 +946,7 @@ function createHostQuestions(pi) {
 const hashed = text => createHash("sha256").update(text).digest("hex");
 const spawnKey = (agent, task) => hashed(`${agent || "task"}\0${task}`);
 
-// The job that a message to an ended one started, which goes on with its work.
+// The hub answers a message to an ended job with a new job, which goes on with its work.
 function continuedJob(from, jobId, session = from?.offload?.session) {
     return {
         jobId, name: from?.name || jobId, machine: from?.machine, model: from?.model, thinking: from?.thinking, startedAt: Date.now(),
@@ -1396,7 +1392,6 @@ function createJobTracker(pi) {
                 follow({ jobId: data.jobId, name: data.name, machine: data.machine, startedAt: Number(data.startedAt) || Date.now(), ...(typeof data.wave === "string" && data.wave ? { wave: data.wave } : {}), ...(data.offload ? { offload: data.offload } : {}) });
             }
         },
-        // Says of every offloaded job still running that its session is ending.
         async release() {
             await Promise.all([...jobs.values()].filter(job => job.offload).map(job => callSupervisorTool(resolveEndpoint(), "events",
                 { job_id: job.jobId, limit: 1, watcher_session_id: job.offload.session, watcher_gone: true }, { timeoutMs: 2000 })));
@@ -1573,11 +1568,10 @@ function taskSpawns(input) {
     return new Set(names).size === names.length ? input.tasks : null;
 }
 
-// What a job on another host cannot have keeps a spawn here.
 const needsThisMachine = item => item.isolated === true || item.tools?.length > 0 || item.outputSchema !== undefined
     || item.schemaMode !== undefined || item.effort !== undefined || item.model !== undefined;
 
-// Whether the repo's private entry is on. The hub is asked nothing about any other folder.
+// The hub is asked nothing about a folder whose private entry is not on.
 async function repoTurnedOn(cwd) {
     const entries = readJsonObject(process.env.SUPERVISOR_REPOS_FILE || path.join(supervisorHome(), "repos.json"));
     if (!entries || !Object.values(entries).some(entry => entry?.enabled === true)) return false;
@@ -1614,7 +1608,6 @@ function runningSubagents() {
     }
 }
 
-// What every launch of a job says; the caller adds what only it has to say.
 function launchArgs(ctx, toolCallId, sessionId, { prompt, title, machine, cwd, sync, maxTime = REMOTE_JOB_DEFAULT_MAX_TIME }) {
     return {
         prompt, steerable: true, max_time: maxTime, title, machine, cwd, sync,
@@ -1623,14 +1616,12 @@ function launchArgs(ctx, toolCallId, sessionId, { prompt, title, machine, cwd, s
     };
 }
 
-// Moves the spawns of a `task` call that this machine has no room for to synced jobs, whose work is
-// applied to this folder. Any failure leaves a spawn in the call.
+// Any failure leaves a spawn in the call.
 function createTaskOffload(pi, tracker, pluginTracks) {
     // Calls that are moving, or moved every spawn, by session, folder and input: a repeat starts nothing.
     const moved = new Map();
     // Spawns that calls leave here and omp has not counted as running yet, by call.
     const staying = new Map();
-    // The result lines of calls that kept a spawn.
     const lines = new Map();
     // One for each call being looked at: omp gives a handler no signal, but it ends the agent's loop on Esc.
     const inFlight = new Set();
@@ -1710,7 +1701,6 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         return { item, job };
     };
 
-    // Returns the hook's answer, and what a repeat of this call is told once every spawn has moved.
     const move = async (ctx, event, spawns, eligible, sessionId, deadline, signal, entry) => {
         const places = await place(ctx, event.toolCallId, eligible, sessionId, deadline, signal);
         const accepted = (await Promise.all(places.map((target, i) => target?.machine && target.slot
@@ -1809,7 +1799,6 @@ function createTaskOffload(pi, tracker, pluginTracks) {
                 inFlight.delete(controller);
             }
         },
-        // The agent's loop or the session ended: a call still being moved was given up.
         interrupted() {
             for (const controller of inFlight) controller.abort();
             staying.clear();

@@ -1,76 +1,22 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { PassThrough } from "node:stream";
 import { readHeader } from "./omp-rpc-host.mjs";
+import { cleanup, gitIn, gitWith, newHost as newJobHost, newSource as harnessSource, type Source, tempDir } from "./omp-rpc-host-harness";
 import { hasOvnfs, type Kind, KINDS, ovnfs, ovnfsEnv } from "./omp-rpc-host-kinds";
 
-const HOST = path.join(import.meta.dir, "omp-rpc-host.mjs");
-const dirs: string[] = [];
 const daemons: Host[] = [];
 let kind: Kind = "git";
 afterEach(() => {
 	for (const host of daemons.splice(0)) ovnfs(host.env, "stop");
 	kind = "git";
-	for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+	cleanup();
 });
-function tempDir() {
-	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rpc-host-sync-")));
-	dirs.push(dir);
-	return dir;
-}
 
-function gitIn(cwd: string, ...args: string[]) {
-	return gitWith({}, cwd, ...args);
-}
-
-function gitWith(extraEnv: Record<string, string>, cwd: string, ...args: string[]) {
-	// spawnSync without a folder would run git in the developer's own repo.
-	if (!cwd) throw new Error(`git ${args.join(" ")}: no folder to run in`);
-	const run = spawnSync("git", args, {
-		cwd,
-		encoding: "utf8",
-		env: {
-			PATH: process.env.PATH,
-			HOME: cwd,
-			GIT_CONFIG_GLOBAL: "/dev/null",
-			GIT_CONFIG_NOSYSTEM: "1",
-			GIT_AUTHOR_NAME: "t",
-			GIT_AUTHOR_EMAIL: "t@example.invalid",
-			GIT_COMMITTER_NAME: "t",
-			GIT_COMMITTER_EMAIL: "t@example.invalid",
-			...extraEnv,
-		},
-	});
-	if (run.status !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr}`);
-	return run.stdout.trim();
-}
-
-interface Source {
-	dir: string;
-	base: string;
-	bundle: Buffer;
-}
-
-// The repo a job starts from, and the bundle the hub would send for its HEAD.
-function newSource(extra: Record<string, Buffer> = {}): Source {
-	const dir = tempDir();
-	gitIn(dir, "init", "-q", "-b", "main");
-	for (const [name, data] of Object.entries(extra)) fs.writeFileSync(path.join(dir, name), data);
-	fs.mkdirSync(path.join(dir, "sub"));
-	fs.writeFileSync(path.join(dir, "kept.txt"), "kept\n");
-	fs.writeFileSync(path.join(dir, "sub", "gone.txt"), "gone\n");
-	fs.writeFileSync(path.join(dir, ".gitignore"), "ignored.txt\n");
-	gitIn(dir, "add", "-A");
-	gitIn(dir, "commit", "-qm", "base");
-	const base = gitIn(dir, "rev-parse", "HEAD");
-	gitIn(dir, "update-ref", "refs/test/base", base);
-	const file = path.join(tempDir(), "base.bundle");
-	gitIn(dir, "bundle", "create", file, "refs/test/base");
-	return { dir, base, bundle: fs.readFileSync(file) };
-}
+const newSource = (extra: Record<string, Buffer> = {}) =>
+	harnessSource({ "sub/gone.txt": "gone\n", ".gitignore": "ignored.txt\n", ...extra });
 
 interface Reply {
 	code: number | null;
@@ -83,18 +29,13 @@ interface Host {
 	env: Record<string, string | undefined>;
 	// The host's own copy of a source repository, cloned at first use.
 	copyOf(source: Source): string;
-	start(input: Buffer | string, extraEnv?: Record<string, string>): Promise<{ code: number | null; stdout: Buffer; stderr: string }>;
+	start: ReturnType<typeof newJobHost>["start"];
 	op(request: object, bytes?: Buffer, extraEnv?: Record<string, string>): Promise<Reply>;
 }
 
 function newHost(omp = "exit 0\n"): Host {
-	const home = tempDir();
-	const bin = path.join(home, "fake-omp");
-	fs.writeFileSync(bin, `#!/bin/sh\n${omp}`, { mode: 0o755 });
-	const env: Record<string, string | undefined> = {
-		PATH: process.env.PATH, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, ".config"), OMP_BIN: bin,
-		...kind === "ovnfs" ? ovnfsEnv(home) : {},
-	};
+	const { home, root, env, start, call } = newJobHost({ omp: `#!/bin/sh\n${omp}` });
+	Object.assign(env, { XDG_CONFIG_HOME: path.join(home, ".config") }, kind === "ovnfs" ? ovnfsEnv(home) : {});
 	const copies = new Map<Source, string>();
 	const copyOf = (source: Source) => {
 		let copy = copies.get(source);
@@ -105,26 +46,7 @@ function newHost(omp = "exit 0\n"): Host {
 		}
 		return copy;
 	};
-	const root = path.join(home, ".omp", "supervisor-host");
-	const start = (input: Buffer | string, extraEnv: Record<string, string> = {}) =>
-		new Promise<{ code: number | null; stdout: Buffer; stderr: string }>((resolve, reject) => {
-			const child = spawn("node", [HOST], { env: { ...env, ...extraEnv } });
-			const out: Buffer[] = [];
-			let stderr = "";
-			child.stdout.on("data", chunk => out.push(chunk));
-			child.stderr.on("data", chunk => (stderr += chunk));
-			child.stdin.on("error", () => {});
-			child.on("error", reject);
-			child.on("close", code => resolve({ code, stdout: Buffer.concat(out), stderr }));
-			child.stdin.end(input);
-		});
-	const op = async (request: object, bytes: Buffer = Buffer.alloc(0), extraEnv: Record<string, string> = {}) => {
-		const run = await start(Buffer.concat([Buffer.from(`${JSON.stringify(request)}\n`), bytes]), extraEnv);
-		const at = run.stdout.indexOf(10);
-		if (at < 0) throw new Error(`no reply, exit ${run.code}: ${run.stderr}`);
-		return { code: run.code, reply: JSON.parse(run.stdout.subarray(0, at).toString()), body: run.stdout.subarray(at + 1) };
-	};
-	const host = { home, root, env, copyOf, start, op };
+	const host = { home, root, env, copyOf, start, op: call };
 	if (kind === "ovnfs") daemons.push(host);
 	return host;
 }
@@ -194,8 +116,9 @@ test("bytes after the first line survive every place the input can be split", as
 test("a launch line starts omp with the same arguments and forwards what follows it", async () => {
 	const host = newHost('printf "%s\\n" "$@" > "$HOME/args"\ncat > "$HOME/stdin"\n');
 	const launch = { cwd: host.home, model: "provider/model", max_time: "1m", op: "unknown" };
-	const run = await host.start(`${JSON.stringify(launch)}\n{"type":"prompt","message":"é"}\n{"type":"abort"}\n`);
-	expect(run.code).toBe(0);
+	const run = host.start(launch, Buffer.from('{"type":"prompt","message":"é"}\n{"type":"abort"}\n'));
+	run.child.stdin.end();
+	expect(await run.done).toBe(0);
 	expect(fs.readFileSync(path.join(host.home, "args"), "utf8").trimEnd().split("\n")).toEqual([
 		"--mode=rpc", `--cwd=${host.home}`, "--model=provider/model", "--allow-home", "--max-time=1m",
 	]);

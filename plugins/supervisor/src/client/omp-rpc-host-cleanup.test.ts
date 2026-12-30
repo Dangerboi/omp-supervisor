@@ -1,69 +1,22 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { alive, cleanup, gitIn, newHost as newJobHost, newSource, until } from "./omp-rpc-host-harness";
 import { hasOvnfs, type Kind, KINDS, ovnfs, ovnfsEnv } from "./omp-rpc-host-kinds";
 
 // Longer than until() waits, so a failure names what never happened.
 setDefaultTimeout(30_000);
-const HOST = path.join(import.meta.dir, "omp-rpc-host.mjs");
-const dirs: string[] = [];
-const children: ChildProcess[] = [];
 const daemons: Record<string, string | undefined>[] = [];
 let kind: Kind = "git";
 afterEach(() => {
-	// Only processes this test started; their markers end what they started.
-	for (const child of children.splice(0)) child.kill("SIGKILL");
 	for (const env of daemons.splice(0)) ovnfs(env, "stop");
-	for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+	cleanup();
 });
 
-function tempDir() {
-	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rpc-host-cleanup-")));
-	dirs.push(dir);
-	return dir;
-}
-
-function gitIn(cwd: string, ...args: string[]) {
-	// spawnSync without a folder would run git in the developer's own repo.
-	if (!cwd) throw new Error(`git ${args.join(" ")}: no folder to run in`);
-	const env = {
-		PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
-		GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid",
-	};
-	const run = spawnSync("git", args, { cwd, encoding: "utf8", env });
-	if (run.status !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr}`);
-	return run.stdout.trim();
-}
-
-async function until(what: string, ready: () => unknown) {
-	for (let attempt = 0; attempt < 1000; attempt++) {
-		if (ready()) return;
-		await Bun.sleep(10);
-	}
-	throw new Error(`timed out waiting for ${what}`);
-}
-
-function newSource() {
-	const dir = tempDir();
-	gitIn(dir, "init", "-q", "-b", "main");
-	fs.writeFileSync(path.join(dir, "kept.txt"), "kept\n");
-	gitIn(dir, "add", "-A");
-	gitIn(dir, "commit", "-qm", "base");
-	const base = gitIn(dir, "rev-parse", "HEAD");
-	gitIn(dir, "update-ref", "refs/test/base", base);
-	const file = path.join(tempDir(), "base.bundle");
-	gitIn(dir, "bundle", "create", file, "refs/test/base");
-	return { dir, base, bundle: fs.readFileSync(file) };
-}
-
 function newHost() {
-	const home = tempDir();
-	const omp = path.join(home, "fake-omp");
-	fs.writeFileSync(omp, '#!/bin/sh\n[ "$1" = "--version" ] && exit 0\necho up > "$HOME/omp-up"\nexec cat\n', { mode: 0o755 });
-	const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, OMP_BIN: omp, ...kind === "ovnfs" ? ovnfsEnv(home) : {} };
-	const root = path.join(home, ".omp", "supervisor-host");
+	const host = newJobHost();
+	const { home, root, env } = host;
+	if (kind === "ovnfs") Object.assign(env, ovnfsEnv(home));
 	const source = newSource();
 	// The host's own copy, which the ovnfs kind is opened on.
 	const copy = path.join(home, "copy");
@@ -71,35 +24,22 @@ function newHost() {
 		gitIn(home, "clone", "-q", source.dir, copy);
 		daemons.push(env);
 	}
-	const start = () => {
-		const child = spawn("node", [HOST], { env });
-		children.push(child);
-		const out: Buffer[] = [];
-		child.stdout.on("data", chunk => out.push(chunk));
-		child.stderr.resume();
-		child.stdin.on("error", () => {});
-		const done = new Promise<void>(resolve => child.on("close", () => resolve()));
-		return { child, done, output: () => Buffer.concat(out).toString() };
-	};
-	const op = async (request: object, bytes: Buffer = Buffer.alloc(0)) => {
-		const run = start();
-		run.child.stdin.end(Buffer.concat([Buffer.from(`${JSON.stringify(request)}\n`), bytes]));
-		await run.done;
-		return JSON.parse(run.output().split("\n")[0]);
-	};
 	const receive = async (job: string, extra: object = {}) => {
-		const reply = await op({ op: "sync_receive", repo_key: "repo", job_id: job, hub_id: "hub", base: source.base, branch: "main", subdir: "", ...kind === "ovnfs" ? { host_copy: copy } : {}, ...extra }, source.bundle);
+		const reply = await host.op({ op: "sync_receive", repo_key: "repo", job_id: job, hub_id: "hub", base: source.base, branch: "main", subdir: "", ...kind === "ovnfs" ? { host_copy: copy } : {}, ...extra }, source.bundle);
 		expect(reply).toMatchObject({ type: "sync_receive", kind });
 		return reply.checkout as string;
 	};
-	const list = async (hub = "hub") => (await op({ op: "sync_list", hub_id: hub })).checkouts;
-	const remove = (job: string, extra: object = {}) => op({ op: "sync_remove", job_id: job, hub_id: "hub", ...extra });
-	const collect = (job: string) => op({ op: "sync_collect", repo_key: "repo", job_id: job, hub_id: "hub", base: source.base });
+	const list = async (hub = "hub") => (await host.op({ op: "sync_list", hub_id: hub })).checkouts;
+	const remove = (job: string, extra: object = {}) => host.op({ op: "sync_remove", job_id: job, hub_id: "hub", ...extra });
+	const collect = (job: string) => host.op({ op: "sync_collect", repo_key: "repo", job_id: job, hub_id: "hub", base: source.base });
 	const managed = (key = "repo") => fs.existsSync(path.join(root, "repos", `${key}.git`));
 	// The kernel may still hold the entry of a removed ovnfs checkout for a moment, so ovnfs is asked.
 	const gone = (checkout: string) => kind === "git" ? !fs.existsSync(checkout)
 		: !JSON.parse(ovnfs(env, "--json", "ls").stdout).checkouts.some((entry: { path: string }) => entry.path === checkout);
-	return { home, root, start, op, receive, list, remove, collect, managed, gone };
+	// A launcher that holds the job's checkout for as long as its input is open.
+	const launch = (checkout: string) => host.start({ cwd: checkout, max_time: "5m", job_id: "job", hub_id: "hub" });
+	const exec = (command: string) => host.start({ op: "exec", job_id: "job", hub_id: "hub", timeout_ms: 60000, command });
+	return { home, root, launch, exec, receive, list, remove, collect, managed, gone, pids: host.pids };
 }
 
 for (const each of KINDS)
@@ -138,9 +78,8 @@ for (const each of KINDS)
 		test("a checkout is not removed while a command runs in it", async () => {
 			const host = newHost();
 			const checkout = await host.receive("job");
-			const run = host.start();
-			run.child.stdin.write(`${JSON.stringify({ op: "exec", job_id: "job", hub_id: "hub", timeout_ms: 60000, command: "echo up; exec sleep 600" })}\n`);
-			await until("the command", () => run.output().includes("up"));
+			const run = host.exec("echo up; exec sleep 600");
+			await until("the command", () => run.out().includes("up"));
 
 			expect((await host.list())[0].running).toBe(true);
 			expect(await host.remove("job")).toMatchObject({ type: "error", code: "busy" });
@@ -155,10 +94,9 @@ for (const each of KINDS)
 		test("a checkout is not removed while its omp runs, finished turn or not", async () => {
 			const host = newHost();
 			const checkout = await host.receive("job");
-			const run = host.start();
-			run.child.stdin.write(`${JSON.stringify({ cwd: checkout, max_time: "5m", job_id: "job", hub_id: "hub" })}\n`);
-			await until("omp", () => fs.existsSync(path.join(host.home, "omp-up")));
-			run.child.stdin.write('{"type":"agent_end","messages":[]}\n');
+			const run = host.launch(checkout);
+			await until("omp", () => host.pids("omps")[0]);
+			run.send({ type: "emit", frames: [{ type: "agent_end", messages: [] }] });
 			await until("the finished turn", () => fs.readFileSync(path.join(host.root, "jobs", "job.run.json"), "utf8").includes('"finished":true'));
 
 			expect((await host.list())[0].running).toBe(true);
@@ -170,18 +108,22 @@ for (const each of KINDS)
 			expect(fs.readdirSync(path.join(host.root, "jobs"))).toEqual([]);
 		});
 
-		test.each(["run", "exec"])("a process left behind by a %s record keeps the checkout", async kind => {
+		test.each(["run", "exec"])("a process left behind by a %s record keeps the checkout", async op => {
 			const host = newHost();
-			await host.receive("job");
-			const token = "ab".repeat(16);
-			const name = kind === "run" ? "OMP_SUPERVISOR_RUN" : "OMP_SUPERVISOR_EXEC";
-			const left = spawn("sleep", ["600"], { env: { PATH: process.env.PATH, [name]: token }, stdio: "ignore" });
-			children.push(left);
-			fs.writeFileSync(path.join(host.root, "jobs", "job.owner.1.json"), JSON.stringify({ op: kind, token, entry: `${name}=${token}` }));
+			const checkout = await host.receive("job");
+			const run = op === "run" ? host.launch(checkout) : host.exec('echo $$ >> "$HOME/background"; exec sleep 600');
+			if (op === "run") {
+				await until("omp", () => host.pids("omps")[0]);
+				run.send({ type: "background" });
+			}
+			const left = await until("the process", () => host.pids("background")[0]);
+			run.child.kill("SIGKILL");
+			await run.done;
+			if (op === "run") await until("omp to end", () => !alive(host.pids("omps")[0]));
 
 			expect(await host.remove("job")).toMatchObject({ type: "error", code: "busy" });
-			left.kill("SIGKILL");
-			await until("the process to end", () => left.exitCode !== null || left.signalCode !== null);
+			process.kill(left, "SIGKILL");
+			await until("the process to end", () => !alive(left));
 			expect(await host.remove("job")).toMatchObject({ removed: true });
 		});
 

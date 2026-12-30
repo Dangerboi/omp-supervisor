@@ -1,8 +1,5 @@
-import { test, expect, mock, beforeEach, afterEach, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os, { tmpdir } from "node:os";
-import { join } from "node:path";
-import supervisorAgent from "./supervisor-agent.extension.js";
+import { test, expect, mock, beforeEach } from "bun:test";
+import { load, stubHub, useHome } from "./supervisor-agent-harness";
 
 // A synced job run "as an agent" must get the definition `task` would pick in this
 // session, with this session's model roles, not the host's.
@@ -34,65 +31,32 @@ mock.module("@oh-my-pi/pi-coding-agent/task/settings", () => ({
   cfgTaskAgentModelOverrides: { get: () => ({}) },
 }));
 
-const originalFetch = globalThis.fetch;
-const envKeys = ["HOME", "USERPROFILE", "SUPERVISOR_BOOTSTRAP", "SUPERVISOR_URL", "SUPERVISOR_TOKEN", "SUPERVISOR_AGENT_FORCE", "SUPERVISOR_MACHINE", "SUPERVISOR_MCP_URL", "SUPERVISOR_CALLER_TOKEN"];
-let oldEnv: Record<string, string | undefined>, home: string, homedirSpy: { mockRestore(): void };
-beforeEach(() => {
-  oldEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
-  home = mkdtempSync(join(tmpdir(), "supervisor-definition-"));
-  homedirSpy = spyOn(os, "homedir").mockReturnValue(home);
-  process.env.HOME = home; process.env.USERPROFILE = home;
-  process.env.SUPERVISOR_BOOTSTRAP = "0";
-  for (const key of envKeys.slice(3)) delete process.env[key];
-  mkdirSync(join(home, ".omp", "agent"), { recursive: true });
-  writeFileSync(join(home, ".omp", "agent", "supervisor-connection.json"), JSON.stringify({ token: "conn-token" }));
-  projects.clear();
-});
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-  homedirSpy.mockRestore();
-  for (const key of envKeys) if (oldEnv[key] === undefined) delete process.env[key]; else process.env[key] = oldEnv[key];
-  rmSync(home, { recursive: true, force: true });
-});
+useHome("supervisor-definition-");
+beforeEach(() => projects.clear());
 
 async function harness() {
   const capabilities = { allowed: true, ready: true, sync: true };
-  const sent: { model?: string; sync: { agent: Record<string, unknown> } }[] = [], hooks = new Map(), tools = new Map();
-  const pi = {
-    on: (event: string, fn: unknown) => hooks.set(event, fn), getSessionName: () => "definition", registerCommand() {},
-    registerTool: (spec: { name: string }) => { tools.set(spec.name, spec); },
-    typebox: { Type: new Proxy({}, { get: () => (...args: unknown[]) => ({ args }) }) },
-    getAllTools: () => [{ name: "read" }],
-    pi: { VERSION: "19.0.0", Settings: { instance: {} }, settings: { getGlobalSettings: () => ({}), getProjectSettings: () => ({}) } },
-    sendUserMessage() {}, sendMessage() {}, appendEntry() {},
-  };
-  globalThis.fetch = (async (url: string, options: RequestInit = {}) => {
-    if (!new URL(url).pathname.endsWith("/mcp")) return Response.json({ deliveries: [] });
-    const body = JSON.parse(String(options.body));
-    const name = body.params?.name;
-    if (name === "run") sent.push(body.params.arguments);
-    const out = name === "capabilities" ? { protocolVersion: 1, operations: { run: capabilities } }
-      : name === "events" ? { job_id: "sub_a", status: "running", stream_closed: true, has_more: false, reset: false, from_cursor: 0, next_cursor: 0, events: [] }
-      : { job_id: "sub_a", status: "running", sync: { phase: "preparing" } };
-    return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify(out) }] } });
-  }) as unknown as typeof fetch;
-  supervisorAgent(pi);
-  const ctx = {
-    hasUI: true, cwd: "/repo", isIdle: () => true,
-    models: {
-      current: () => ({ provider: "acme", id: "session" }),
-      resolve: (pattern: string) => {
-        const [provider, id] = pattern.split(":")[0].split("/");
-        return id === "missing" ? undefined : { provider, id };
+  const hub = stubHub(name => name === "capabilities" ? { protocolVersion: 1, operations: { run: capabilities } }
+    : name === "events" ? { job_id: "sub_a", status: "running", stream_closed: true, has_more: false, reset: false, from_cursor: 0, next_cursor: 0, events: [] }
+    : { job_id: "sub_a", status: "running", sync: { phase: "preparing" } });
+  const omp = load({
+    sessionId: "sess-definition",
+    cwd: "/repo",
+    pi: { pi: { VERSION: "19.0.0", Settings: { instance: {} }, settings: { getGlobalSettings: () => ({}), getProjectSettings: () => ({}) } } },
+    context: {
+      models: {
+        current: () => ({ provider: "acme", id: "session" }),
+        resolve: (pattern: string) => {
+          const [provider, id] = pattern.split(":")[0].split("/");
+          return id === "missing" ? undefined : { provider, id };
+        },
       },
     },
-    setTimeout: () => 0, setInterval: () => 0, clearTimer() {},
-    sessionManager: { getSessionId: () => "sess-definition", getEntries: () => [] },
-    ui: { notify() {}, setWidget() {} },
-  };
-  await hooks.get("session_start")?.({}, ctx);
-  const run = (params: Record<string, unknown>) => tools.get("remote").execute("call", { op: "spawn", message: "task", ...params }, undefined, undefined, ctx);
-  return { sent, run };
+  });
+  await omp.start();
+  const run = (params: Record<string, unknown>) => omp.run({ op: "spawn", message: "task", ...params });
+  // What each launch said to the hub, read when a test asks.
+  return { get sent() { return hub.sent("run") as { model?: string; sync: { agent: Record<string, unknown> } }[]; }, run };
 }
 
 test("a user agent is sent with the tools a task child gets and its role resolved here", async () => {

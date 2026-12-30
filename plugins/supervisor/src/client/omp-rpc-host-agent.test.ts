@@ -1,17 +1,12 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { cleanup, newHost as newJobHost, spawnHost } from "./omp-rpc-host-harness";
 
 setDefaultTimeout(30_000);
-const HOST = path.join(import.meta.dir, "omp-rpc-host.mjs");
 const LIMIT = 256 * 1024;
-const dirs: string[] = [];
-afterEach(() => {
-	for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
-});
+afterEach(cleanup);
 
 // omp on the host: it notes its arguments and the appended prompt, and ends when its input closes.
 const FAKE_OMP = `#!/usr/bin/env node
@@ -29,33 +24,22 @@ process.stdin.resume().on("end", () => process.exit(0));
 `;
 
 function newHost() {
-	const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rpc-host-agent-")));
-	dirs.push(home);
-	const omp = path.join(home, "omp");
-	fs.writeFileSync(omp, FAKE_OMP, { mode: 0o700 });
+	const { home, env } = newJobHost({ omp: FAKE_OMP });
 	const jobs = path.join(home, ".omp", "supervisor-host", "jobs");
 	fs.mkdirSync(jobs, { recursive: true });
 	fs.writeFileSync(path.join(jobs, "job-1.json"), JSON.stringify({ hub_id: "hub-1", repo_key: "repo-1" }));
-	const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, OMP_BIN: omp };
 
 	/** One launcher process: the first line, then the bytes; its input stays open until close(). */
 	const open = (request: object, bytes?: Buffer) => {
-		const child = spawn("node", [HOST], { env, cwd: home });
-		let out = "",
-			err = "";
-		child.stdout.on("data", chunk => (out += chunk));
-		child.stderr.on("data", chunk => (err += chunk));
-		child.stdin.on("error", () => {});
-		child.stdin.write(`${JSON.stringify(request)}\n`);
-		if (bytes) child.stdin.write(bytes);
+		const run = spawnHost(env, request, bytes, home);
 		const ended = Promise.withResolvers<{ code: number | null; out: string; err: string }>();
 		const ready = Promise.withResolvers<void>();
-		child.stdout.on("data", () => out.includes('"ready"') && ready.resolve());
-		child.on("close", code => {
+		run.child.stdout.on("data", () => run.out().includes('"ready"') && ready.resolve());
+		run.done.then(code => {
 			ready.resolve();
-			ended.resolve({ code, out, err });
+			ended.resolve({ code, out: run.out(), err: run.err() });
 		});
-		return { ready: ready.promise, ended: ended.promise, close: () => child.stdin.end() };
+		return { ready: ready.promise, ended: ended.promise, close: () => run.child.stdin.end() };
 	};
 	const store = async (text: Buffer, extra: object = {}) => {
 		const run = open({ op: "agent_prompt", job_id: "job-1", hub_id: "hub-1", bytes: text.length, ...extra }, text);

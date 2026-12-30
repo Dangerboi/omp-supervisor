@@ -1,14 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { alive, cleanup, newHost as newJobHost, until } from "./omp-rpc-host-harness";
 
-const HOST = path.join(import.meta.dir, "omp-rpc-host.mjs");
-const dirs: string[] = [];
-afterEach(() => {
-	for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
-});
+afterEach(cleanup);
 
 interface Reply {
 	type: string;
@@ -20,52 +16,21 @@ interface Reply {
 
 // A home with the checkout of job "job1" of hub "hub", as sync_receive leaves it.
 function newHost(omp = "exit 0\n") {
-	const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rpc-host-exec-")));
-	dirs.push(home);
-	const bin = path.join(home, "fake-omp");
-	fs.writeFileSync(bin, `#!/bin/sh\n${omp}`, { mode: 0o755 });
-	const root = path.join(home, ".omp", "supervisor-host");
-	const checkout = path.join(root, "checkouts", "job1");
-	fs.mkdirSync(checkout, { recursive: true });
-	fs.mkdirSync(path.join(root, "jobs"));
-	fs.writeFileSync(path.join(root, "jobs", "job1.json"), JSON.stringify({ hub_id: "hub", job_id: "job1" }));
-	const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, OMP_BIN: bin, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
-	const start = () => {
-		const child = spawn("node", [HOST], { env });
-		let stdout = "";
-		let stderr = "";
-		child.stdout.on("data", chunk => (stdout += chunk));
-		child.stderr.on("data", chunk => (stderr += chunk));
-		child.stdin.on("error", () => {});
-		const { promise: done, resolve } = Promise.withResolvers<{ code: number | null; replies: Reply[]; stderr: string }>();
-		child.on("close", code => resolve({ code, replies: stdout.split("\n").filter(Boolean).map(line => JSON.parse(line) as Reply), stderr }));
-		return { child, done };
+	const host = newJobHost({ omp: `#!/bin/sh\n${omp}`, env: { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+	const checkout = host.addJob("job1");
+	const start = (request: object) => {
+		const run = host.start(request);
+		const done = run.done.then(code => ({ code, replies: run.out().split("\n").filter(Boolean).map(line => JSON.parse(line) as Reply), stderr: run.err() }));
+		return { child: run.child, done };
 	};
-	// Another job's checkout of the same hub.
-	const addJob = (job: string) => {
-		fs.mkdirSync(path.join(root, "checkouts", job));
-		fs.writeFileSync(path.join(root, "jobs", `${job}.json`), JSON.stringify({ hub_id: "hub", job_id: job }));
-	};
-	const exec = (request: object) => {
-		const run = start();
-		run.child.stdin.write(`${JSON.stringify({ op: "exec", job_id: "job1", hub_id: "hub", timeout_ms: 60000, ...request })}\n`);
-		return run;
-	};
-	return { home, root, checkout, start, addJob, exec };
+	const exec = (request: object) => start({ op: "exec", job_id: "job1", hub_id: "hub", timeout_ms: 60000, ...request });
+	return { home: host.home, root: host.root, checkout, start, addJob: host.addJob, exec };
 }
 
 // Another process writes the file, so there is no event to await.
 async function recordedPid(file: string) {
-	for (let attempt = 0; attempt < 500; attempt++) {
-		if (fs.existsSync(file) && fs.readFileSync(file, "utf8").endsWith("\n")) return Number(fs.readFileSync(file, "utf8"));
-		await Bun.sleep(10);
-	}
-	throw new Error(`nothing wrote ${file}`);
-}
-
-function alive(pid: number) {
-	const run = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
-	return run.status === 0 && !run.stdout.trim().startsWith("Z");
+	await until(`something to write ${file}`, () => fs.existsSync(file) && fs.readFileSync(file, "utf8").endsWith("\n"));
+	return Number(fs.readFileSync(file, "utf8"));
 }
 
 // Looks at the process whose id the file holds the moment the reply line arrives, while the launcher
@@ -198,8 +163,7 @@ test("exec refuses another hub's checkout and a missing or malformed env file wi
 test("a launch line with an env file gives omp its values and keeps the forced ones", async () => {
 	const host = newHost('echo "$TOKEN $OMP_SUPERVISOR_CHILD" > "$HOME/agent-env"\n');
 	fs.writeFileSync(path.join(host.home, "job.env"), "TOKEN=from-file\nOMP_SUPERVISOR_CHILD=0\n");
-	const run = host.start();
-	run.child.stdin.write(`${JSON.stringify({ cwd: host.checkout, max_time: "1m", env_file: "job.env", job_id: "job1", hub_id: "hub" })}\n`);
+	const run = host.start({ cwd: host.checkout, max_time: "1m", env_file: "job.env", job_id: "job1", hub_id: "hub" });
 	await recordedPid(path.join(host.home, "agent-env"));
 	run.child.stdin.end();
 	await run.done;
