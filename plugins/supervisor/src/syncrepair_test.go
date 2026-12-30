@@ -688,7 +688,7 @@ func TestTipCheckAnswersAreBounded(t *testing.T) {
 }
 
 func TestRepairAfterAFailedSetupIsGivenTheSetupCommand(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	setup := `test ! -e new.txt || test -e extra.txt || exit 3`
 	e.configure(map[string]any{"setup": setup, "check": "true"})
 	e.onRepair(`echo more > extra.txt`)
