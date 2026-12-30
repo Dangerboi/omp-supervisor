@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -294,7 +295,9 @@ func (e reconnectEnv) ready(job *Job, n int) {
 		job.mu.RLock()
 		ready := job.SessionID != "" && job.rpc != nil && job.Sync.Unsent == ""
 		job.mu.RUnlock()
-		return ready && len(e.pids("fronts")) >= n && len(e.prompts()) >= n
+		// The acknowledged prompt is saved after it is marked; a hub that restarts in between sends it again.
+		record, err := os.ReadFile(filepath.Join(globalStore.dataDir, job.ID+".json"))
+		return ready && err == nil && !bytes.Contains(record, []byte(`"unsent"`)) && len(e.pids("fronts")) >= n && len(e.prompts()) >= n
 	})
 }
 
