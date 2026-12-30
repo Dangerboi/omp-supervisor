@@ -860,3 +860,25 @@ func TestRepoConfigInAReadOnlyFolderIsNotCalledLocked(t *testing.T) {
 		t.Fatalf("after %s: %v", time.Since(started), err)
 	}
 }
+
+func TestTheUsersCheckRunsWithoutAProposedSetupThatIsDistrusted(t *testing.T) {
+	const setup, check = `test ! -e broken`, `echo run >> "$HOME/checks"`
+	for name, marked := range map[string]bool{"it fails on the branch": false, "it was marked while the job worked": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newProposeEnv(t)
+			e.silent(proposedEntry(setup, check, map[string]any{"setup": setup}))
+			job := e.runFor("[write one.txt] [hold]")
+			e.held(job, 1)
+			if marked {
+				e.silent(proposedEntry(setup, check, map[string]any{"setup": setup, "trusted": false}))
+			}
+			writeRepoFile(t, e.repo, "broken", "x\n")
+			commitAll(t, e.repo, "broken")
+			e.release(job)
+			result := e.lands(job)
+			if landView(t, result)["verified"] != true || e.lines("checks") == 0 {
+				t.Fatalf("result: %v, %d checks", result, e.lines("checks"))
+			}
+		})
+	}
+}

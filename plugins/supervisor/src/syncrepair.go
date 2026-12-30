@@ -33,8 +33,6 @@ type repairFailure struct {
 	conflicts bool
 	// markerless are conflicted files that hold one side and no markers.
 	markerless []string
-	// folder says tip is a snapshot of the caller's folder, which an apply writes into.
-	folder bool
 }
 
 // undecidedFiles is replaced, never changed, as the record that holds it is.
@@ -189,23 +187,6 @@ func (s *JobStore) pruneUndecided(ctx context.Context, j *Job, root, result stri
 	return left, nil
 }
 
-// pathsIn returns those of paths that tree holds.
-func pathsIn(ctx context.Context, root, tree string, paths []string) ([]string, error) {
-	if len(paths) == 0 {
-		return nil, nil
-	}
-	// The names are matched here: as arguments, many of them would pass the command line's limit.
-	out, err := gitOutput(ctx, root, nil, "ls-tree", "-r", "-z", "--name-only", "--full-tree", tree)
-	if err != nil {
-		return nil, err
-	}
-	held := map[string]bool{}
-	for _, path := range splitNUL(out) {
-		held[path] = true
-	}
-	return slices.DeleteFunc(slices.Clone(paths), func(path string) bool { return !held[path] }), nil
-}
-
 func repairable(f repairFailure) landOutcome { return landOutcome{repair: &f} }
 
 func conflictFailure(ctx context.Context, root, branch, tip, tree string, conflicts []landConflict, undecided []string) (repairFailure, error) {
@@ -243,9 +224,11 @@ func conflictFailure(ctx context.Context, root, branch, tip, tree string, confli
 	}, nil
 }
 
-func repairPrompt(branch, check string, f *repairFailure, try, of int) string {
+// repairPrompt is the turn that asks for the repair. apply says the job writes into the caller's
+// folder, so that f.tip is a snapshot of it.
+func repairPrompt(branch, check string, apply bool, f *repairFailure, try, of int) string {
 	var b strings.Builder
-	if f.folder {
+	if apply {
 		branch = applyFolder
 		fmt.Fprintf(&b, "Your work could not be applied to the folder you were started from: %s\n\n", f.detail)
 	} else {
@@ -255,7 +238,7 @@ func repairPrompt(branch, check string, f *repairFailure, try, of int) string {
 		fmt.Fprintf(&b, "The check is this command:\n%s\n\n", check)
 	}
 	has, edits := fmt.Sprintf("the tip of %s, with what was committed there since you started,", branch), "Uncommitted edits the user had when you started are not there"
-	if f.folder {
+	if apply {
 		has, edits = "the files of the folder you were started from as they are now,", "Uncommitted edits there are included"
 	}
 	fmt.Fprintf(&b, "The files in this checkout have changed. It is now on a commit that has %s merged with your change", has)
@@ -381,16 +364,12 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	}
 
 	j.mu.Lock()
-	if j.Status != "running" {
+	if j.landingOverLocked(ctx) {
 		j.mu.Unlock()
 		return canceled()
 	}
 	cur := j.Sync
 	l := cur.Landing
-	if ctx.Err() != nil || cur.Pending == nil || cur.Pending.Status != "done" {
-		j.mu.Unlock()
-		return canceled()
-	}
 	// The try is counted in the same save that resumes the author, so a restart neither repeats nor
 	// skips one.
 	handover := *cur.Repair
@@ -398,7 +377,7 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	cur.Repair = &handover
 	l.State, l.Reason = landRepairing, hostNote{machine, cutReason(sanitizeSecretString(f.reason))}
 	cur.Pending, cur.Unfinished, cur.Resumes, cur.syncLink = nil, nil, 0, syncLink{}
-	j.beginTurnLocked(newLaunchID(), repairPrompt(cur.Branch, cur.Check, f, handover.Try, limit), true)
+	j.beginTurnLocked(newLaunchID(), repairPrompt(cur.Branch, cur.Check, cur.Land == landApply, f, handover.Try, limit), true)
 	j.EndTime, j.reportPinned = time.Time{}, false
 	// Only what the author says from here on answers this repair; next holds what was said before.
 	j.setSaidLocked(said{})

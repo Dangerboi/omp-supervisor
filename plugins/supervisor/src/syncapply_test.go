@@ -510,3 +510,30 @@ func TestADraftLeftByAKilledHubDoesNotReachTheLock(t *testing.T) {
 		t.Fatalf("lock holds %q, %v", held, err)
 	}
 }
+
+func TestASecondTryOfAnApplyIsToldOfTheFolder(t *testing.T) {
+	e := newRepairEnv(t)
+	writeRepoFile(t, e.repo, "both.txt", "one\n")
+	commitAll(t, e.repo, "start")
+	// The first repair changes nothing, so the author is asked again.
+	e.onRepair(`[ -e "$HOME/tried" ] || { : > "$HOME/tried"; exit 0; }
+printf "the parent's\nthe job's\n" > both.txt`)
+	job := e.atWork("")
+	writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", "the job's\n")
+	writeRepoFile(t, e.repo, "both.txt", "the parent's\n")
+	e.release(job)
+
+	result := e.lands(job)
+	var prompts []string
+	for _, entry := range e.prompts() {
+		if strings.Contains(entry["text"], "merged with your change") {
+			prompts = append(prompts, entry["text"])
+		}
+	}
+	if landView(t, result)["tries"] != float64(2) || len(prompts) != 2 {
+		t.Fatalf("%d repair prompts, result %v", len(prompts), result)
+	}
+	if asked := prompts[1]; !strings.Contains(asked, "could not be applied to the folder") || !strings.Contains(asked, "Uncommitted edits there are included") {
+		t.Fatalf("the second try was told: %s", asked)
+	}
+}

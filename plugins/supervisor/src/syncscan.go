@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -31,11 +30,6 @@ const (
 func checkSnapshotSafe(ctx context.Context, snap *repoSnapshot, cfg *repoConfig, allowLarge bool) error {
 	if !allowLarge {
 		if err := checkSnapshotSize(ctx, snap, cfg.MaxNewMB); err != nil {
-			var large *tooLargeError
-			// A landing has no way to be allowed: the advice is for a launch.
-			if errors.As(err, &large) && snap.known == nil {
-				return fmt.Errorf("%w\nAsk the user. Only after they agreed, launch again with sync.allow_large: true.", err)
-			}
 			return err
 		}
 	}
@@ -111,6 +105,10 @@ func checkSnapshotSize(ctx context.Context, snap *repoSnapshot, maxMB int) error
 }
 
 type tooLargeError struct{ message string }
+
+type secretsError struct{ message string }
+
+func (e *secretsError) Error() string { return e.message }
 
 func (e *tooLargeError) Error() string { return e.message }
 
@@ -246,5 +244,5 @@ func secretsFound(report []byte, base string, failed func(string) error) error {
 	if total > maxNamedFindings {
 		fmt.Fprintf(&named, "\n  and %d more", total-maxNamedFindings)
 	}
-	return fmt.Errorf("gitleaks found secrets in what this job would send to the host, so nothing was sent:%s\nRemove each one; for one in an earlier commit, rewrite that commit (amend or rebase). If it is not a secret, add `path:rule:line` to .gitleaksignore. Then launch again.", named.String())
+	return &secretsError{fmt.Sprintf("gitleaks found secrets in what this job would send to the host, so nothing was sent:%s\nRemove each one; for one in an earlier commit, rewrite that commit (amend or rebase). If it is not a secret, add `path:rule:line` to .gitleaksignore.", named.String())}
 }

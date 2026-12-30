@@ -301,6 +301,14 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Jo
 	config, err := loadRepoConfig(l.ctx, snap, hello.Platform)
 	if err == nil {
 		err = checkSnapshotSafe(l.ctx, snap, config, spec.Sync.AllowLarge)
+		var large *tooLargeError
+		var secrets *secretsError
+		switch {
+		case errors.As(err, &large):
+			err = fmt.Errorf("%w\nAsk the user. Only after they agreed, launch again with sync.allow_large: true.", err)
+		case errors.As(err, &secrets):
+			err = fmt.Errorf("%w Then launch again.", err)
+		}
 	}
 	if err != nil {
 		return nil, err
