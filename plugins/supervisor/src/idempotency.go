@@ -317,7 +317,8 @@ func runFingerprint(args map[string]any) string {
 }
 
 // canonicalSync writes equal sync options alike: without the defaults, and without what the plugin
-// takes from the caller's session and omp for an agent, which may change between two tries.
+// takes from the caller's session and omp for an agent, which may change between two tries. A thinking
+// level the call itself names is its own field of the fingerprint.
 func canonicalSync(raw any) any {
 	options, ok := raw.(map[string]any)
 	if !ok {
@@ -332,6 +333,7 @@ func canonicalSync(raw any) any {
 	if agent, ok := out["agent"].(map[string]any); ok {
 		agent = maps.Clone(agent)
 		delete(agent, "model")
+		delete(agent, "thinking")
 		delete(agent, "omp_version")
 		out["agent"] = agent
 	}

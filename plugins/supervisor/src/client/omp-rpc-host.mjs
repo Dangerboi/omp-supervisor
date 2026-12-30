@@ -1340,15 +1340,20 @@ const SYNC_OPS = {
         if (launch !== undefined && (typeof launch !== "string" || !HOST_ID.test(launch)))
             throw new HostError("invalid_request", "Invalid launch_id");
         const { generation, owner } = lastOwner(paths, jobId);
-        let stopped = true;
-        // Setup runs before the first launch only, so a command is older than a named run when there is none.
-        if (owner && !owner.released && (owner.op === "run" && (launch === undefined || owner.launch_id === launch)
-            || owner.op === "exec" && (launch === undefined || !readMarker(runRecord(paths, jobId))))) {
-            stopped = await stopOwner(owner);
-            if (stopped)
-                writeMarker(ownerFile(paths, jobId, generation), { ...owner, released: true });
+        let stopped = true, holder = owner && !owner.released ? owner : undefined;
+        // The other operations are the hub's own transfers, which whatever comes next stops.
+        if (holder?.op === "run" || holder?.op === "exec") {
+            // Setup runs before the first launch only, so a command is older than a named run when there is none.
+            const named = launch === undefined
+                || (holder.op === "run" ? holder.launch_id === launch : !readMarker(runRecord(paths, jobId)));
+            if (!named)
+                stopped = !ownerAlive(holder);
+            else if ((stopped = await stopOwner(holder))) {
+                writeMarker(ownerFile(paths, jobId, generation), { ...holder, released: true });
+                holder = undefined;
+            }
         }
-        await sendReply({ type: "job_stop", stopped });
+        await sendReply({ type: "job_stop", stopped, owner: holder ? { op: holder.op, launch_id: holder.launch_id } : null });
     },
 };
 async function runSyncOp(request, context) {

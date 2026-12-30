@@ -46,6 +46,8 @@ type modelGateway struct {
 	startWait     time.Duration
 	acceptWait    time.Duration
 	note          func(string)
+	// moved is told each job whose lease names a port the gateway gave up.
+	moved func(jobID string)
 	// orphans is set where a killed hub leaves its servers running; Prune then
 	// stops the ones this hub's predecessor recorded.
 	orphans    bool
@@ -86,6 +88,8 @@ type gatewayClient struct {
 
 	leased  bool
 	dropped bool // released or never granted: not to be restored
+	port    int  // the one the lease names
+	moved   bool // revoked because the gateway gave that port up
 }
 
 type gatewayLease struct {
@@ -112,6 +116,13 @@ func (l *gatewayLease) Release() {
 	delete(m.clients, l.jobID)
 	m.saveLocked()
 	m.armIdleLocked()
+}
+
+// movedAway reports a lease that was revoked because the gateway had to take another port.
+func (l *gatewayLease) movedAway() bool {
+	l.gateway.mu.Lock()
+	defer l.gateway.mu.Unlock()
+	return l.client.moved
 }
 
 type gatewayProc struct {
@@ -148,6 +159,11 @@ func newModelGateway(dir string) *modelGateway {
 		http:          &http.Client{Timeout: 5 * time.Second},
 		closing:       make(chan struct{}),
 		clients:       map[string]*gatewayClient{},
+		moved: func(jobID string) {
+			if store := globalStore; store != nil {
+				goSync(func() { store.gatewayMoved(jobID) })
+			}
+		},
 	}
 	if data, err := os.ReadFile(m.serversPath()); err == nil {
 		_ = json.Unmarshal(data, &m.previous)
@@ -255,6 +271,11 @@ func (m *modelGateway) Acquire(ctx context.Context, jobID string, models []strin
 
 	m.procMu.Lock()
 	port, err := m.ensure(ctx)
+	if err == nil {
+		m.mu.Lock()
+		client.port = port
+		m.mu.Unlock()
+	}
 	m.procMu.Unlock()
 	if err != nil {
 		return nil, err
@@ -591,7 +612,30 @@ func (m *modelGateway) ensure(ctx context.Context) (int, error) {
 	m.pinnedExits = 0
 	m.gatewayBroker = brokerURL
 	m.recordServers()
+	m.revokeMoved(m.gatewayPort)
 	return m.gatewayPort, nil
+}
+
+// revokeMoved revokes the leases that name another port than the gateway's: their jobs' forwards would
+// hand requests, token included, to whatever took the old one.
+func (m *modelGateway) revokeMoved(port int) {
+	m.mu.Lock()
+	var gone []string
+	for jobID, client := range m.clients {
+		if client.port != 0 && client.port != port {
+			client.dropped, client.moved = true, true
+			delete(m.clients, jobID)
+			gone = append(gone, jobID)
+		}
+	}
+	if len(gone) > 0 {
+		m.saveLocked()
+		m.armIdleLocked()
+	}
+	m.mu.Unlock()
+	for _, jobID := range gone {
+		m.moved(jobID)
+	}
 }
 
 // userBroker is the broker the user's settings name, with what omp needs to be

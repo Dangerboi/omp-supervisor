@@ -343,9 +343,11 @@ test("job_stop stops only the launch it names", async () => {
 	host.launch({ launch_id: "a".repeat(32) });
 	await host.started();
 	expect(await host.op({ op: "job_state" })).toMatchObject({ state: "running", launch_id: "a".repeat(32) });
-	expect(await host.op({ op: "job_stop", launch_id: "b".repeat(32) })).toMatchObject({ stopped: true });
+	expect(await host.op({ op: "job_stop", launch_id: "b".repeat(32) })).toMatchObject({
+		stopped: false, owner: { op: "run", launch_id: "a".repeat(32) },
+	});
 	expect(alive(host.omps()[0])).toBe(true);
-	expect(await host.op({ op: "job_stop", launch_id: "a".repeat(32) })).toMatchObject({ stopped: true });
+	expect(await host.op({ op: "job_stop", launch_id: "a".repeat(32) })).toMatchObject({ stopped: true, owner: null });
 	expect(alive(host.omps()[0])).toBe(false);
 });
 

@@ -674,6 +674,11 @@ func TestFrozenConnectionStopsTheOldOmpBeforeResuming(t *testing.T) {
 	e.stopsBefore("launch", 2)
 	e.noOverlap()
 	e.allGone()
+	for _, stop := range e.requests("job_stop") {
+		if stop["launch_id"] != nil {
+			t.Errorf("the reconnect names a launch: %v", stop)
+		}
+	}
 }
 
 func TestWorkFinishedWhileAwayIsNotRunAgain(t *testing.T) {

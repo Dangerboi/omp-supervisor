@@ -187,6 +187,9 @@ func (s *JobStore) attachWorker(spec jobSpec, rules []modelRule, cmd *exec.Cmd, 
 		j.mu.Lock()
 		if j.Status == "running" && !j.endingLocked() {
 			j.cmd, j.cancelFn, j.monitorDone = cmd, cancelFn, make(chan struct{})
+			if j.Sync != nil {
+				j.Sync.dropCause = ""
+			}
 			// The lost worker closed the stream; this one opens it again.
 			select {
 			case <-j.captureDone:
@@ -262,7 +265,7 @@ func (s *JobStore) failQuotaResume(j *Job, attempt int, err error) {
 		s.expireDeadline(j)
 		return
 	}
-	if j.Sync != nil && !permanentHostError(err) {
+	if j.Sync != nil && !permanentHostError(err) && !refusedByPolicy(err) {
 		// Reconnecting tries until its limit and sends the prompt of the resume. The launch id is one
 		// no host has seen, so the record of the run that hit the quota does not count.
 		j.Sync.Unsent, j.Sync.LaunchID = syncPromptPrefix+"\n\n"+quotaResumePrompt, newLaunchID()

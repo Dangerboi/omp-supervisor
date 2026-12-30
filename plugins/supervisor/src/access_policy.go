@@ -677,11 +677,31 @@ type launchGrant struct {
 	Reports []string
 }
 
+// policyRefusal is a launch the access or model policy says no to, which asking again cannot change.
+// A policy that cannot be read is not one.
+type policyRefusal struct{ error }
+
+func (r policyRefusal) Unwrap() error { return r.error }
+
+func refusedByPolicy(err error) bool {
+	var refusal policyRefusal
+	return errors.As(err, &refusal)
+}
+
 func authorizeLaunch(check launchCheck) (launchGrant, error) {
 	policy, err := loadAccessPolicy()
 	if err != nil {
 		return launchGrant{}, err
 	}
+	grant, err := policy.authorize(check)
+	if err != nil {
+		err = policyRefusal{err}
+	}
+	return grant, err
+}
+
+func (policy *accessPolicy) authorize(check launchCheck) (launchGrant, error) {
+	var err error
 	caller := policy.resolve(check.Caller)
 	if caller.Removed {
 		return launchGrant{Caller: caller}, fmt.Errorf("%s: its stored launches are refused until it is configured again", caller.Note)
@@ -1010,7 +1030,7 @@ func checkSyncAccess(caller callerIdentity) error {
 		return err
 	}
 	if err := machineAccessError(policy, policy.resolve(caller), local, mpol); err != nil {
-		return fmt.Errorf("sync reads and writes a repository on the Supervisor host: %w", err)
+		return policyRefusal{fmt.Errorf("sync reads and writes a repository on the Supervisor host: %w", err)}
 	}
 	return nil
 }

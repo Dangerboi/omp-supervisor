@@ -552,7 +552,7 @@ func hostJobState(ctx context.Context, target *remoteMachine, jobID, sessionID s
 	return run, err
 }
 
-// hostJobStop ends what runs in a checkout; with a launchID, not the omp of a later launch.
+// hostJobStop ends what runs in a checkout; with a launchID, not the omp of another launch.
 func hostJobStop(ctx context.Context, target *remoteMachine, jobID, launchID string) (bool, error) {
 	const op = "job_stop"
 	var reply struct {
@@ -601,7 +601,9 @@ func repoInTransfer(jobID string) bool {
 	if globalStore == nil {
 		return false
 	}
-	own := globalStore.get(jobID)
+	// The checkout of a landing's check is named after its job, which has no record under that name.
+	owner := strings.TrimPrefix(jobID, landCheckStem)
+	own := globalStore.get(owner)
 	if own == nil || own.Sync == nil {
 		return false
 	}
@@ -612,7 +614,7 @@ func repoInTransfer(jobID string) bool {
 	defer globalStore.mu.RUnlock()
 	for id, j := range globalStore.jobs {
 		j.mu.RLock()
-		preparing := id != jobID && j.Status == "running" && j.phaseLocked() == syncPreparing && j.Sync.RepoKey == key
+		preparing := id != owner && j.Status == "running" && j.phaseLocked() == syncPreparing && j.Sync.RepoKey == key
 		j.mu.RUnlock()
 		if preparing {
 			return true

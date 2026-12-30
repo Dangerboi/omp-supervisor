@@ -140,7 +140,7 @@ func agentTools(name string, granted, listed []string, noSpawn bool) ([]string, 
 		tools = slices.DeleteFunc(slices.Clone(tools), func(tool string) bool { return tool == "task" })
 	}
 	if tools != nil && len(tools) == 0 {
-		return nil, fmt.Errorf("agent %s would get no tool: its list, the call's tools and the tool cap have none in common (the agent has: %s)", name, firstNonEmpty(strings.Join(listed, ", "), "every tool"))
+		return nil, policyRefusal{fmt.Errorf("agent %s would get no tool: its list, the call's tools and the tool cap have none in common (the agent has: %s)", name, firstNonEmpty(strings.Join(listed, ", "), "every tool"))}
 	}
 	return tools, nil
 }

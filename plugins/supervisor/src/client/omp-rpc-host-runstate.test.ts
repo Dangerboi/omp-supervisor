@@ -213,7 +213,7 @@ test("job_stop ends the launcher, omp and what omp left behind, and only for the
 	expect(await host.op({ op: "job_state", hub_id: "other" })).toMatchObject({ type: "error", code: "unknown_checkout" });
 	expect(alive(host.ompPids()[0])).toBe(true);
 
-	expect(await host.op({ op: "job_stop" })).toEqual({ type: "job_stop", stopped: true });
+	expect(await host.op({ op: "job_stop" })).toEqual({ type: "job_stop", stopped: true, owner: null });
 	expect(alive(host.ompPids()[0])).toBe(false);
 	expect(alive(background)).toBe(false);
 	expect(run.child.exitCode !== null || run.child.signalCode !== null || !alive(run.child.pid!)).toBe(true);
@@ -229,7 +229,7 @@ test("job_stop answers only once omp is gone", async () => {
 	let aliveAtReply: boolean | undefined;
 	const reply = await host.op({ op: "job_stop" }, () => (aliveAtReply = alive(host.ompPids()[0])));
 	expect(aliveAtReply).toBe(false);
-	expect(reply).toEqual({ type: "job_stop", stopped: true });
+	expect(reply).toEqual({ type: "job_stop", stopped: true, owner: null });
 });
 
 test("job_stop ends what a killed launcher left behind", async () => {
@@ -246,7 +246,7 @@ test("job_stop ends what a killed launcher left behind", async () => {
 	await until("omp to end with its input", () => !alive(host.ompPids()[0]));
 	expect(alive(background)).toBe(true);
 
-	expect(await host.op({ op: "job_stop" })).toEqual({ type: "job_stop", stopped: true });
+	expect(await host.op({ op: "job_stop" })).toEqual({ type: "job_stop", stopped: true, owner: null });
 	expect(alive(background)).toBe(false);
 });
 

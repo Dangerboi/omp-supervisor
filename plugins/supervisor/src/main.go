@@ -1980,6 +1980,10 @@ func startJob(spec jobSpec) (*Job, error) {
 	}
 
 	workerStarted = true
+	// The gateway may have given the port up while omp started, before there was a connection to end.
+	if lease != nil && lease.movedAway() {
+		goSync(func() { store.gatewayMoved(jobID) })
+	}
 	synced := spec.Sync != nil
 	exited := make(chan struct{})
 	if child != nil {

@@ -31,7 +31,10 @@ const (
 )
 
 var (
-	syncCollectLimit  = 5 * time.Minute
+	syncCollectLimit = 5 * time.Minute
+	// syncLaunchLimit is all `run` spends on a synced job before it answers. Below the plugin's 10 minutes
+	// with room for what ctx does not reach: the destination's model policy and this machine's omp.
+	syncLaunchLimit   = 8 * time.Minute
 	syncRetryDelay    = time.Second
 	syncRetryDelayMax = 30 * time.Second
 	syncStopGrace     = 10 * time.Second
@@ -131,6 +134,10 @@ type jobSync struct {
 	Landed bool `json:"landed,omitempty"`
 	// Removed is when the host's checkout was deleted.
 	Removed time.Time `json:"removed,omitempty"`
+	// CollectedLate marks work that came back after the job's end was reported.
+	CollectedLate bool `json:"collected_late,omitempty"`
+	// Removing is when a removal of the host's checkout began that is not known to have left it whole.
+	Removing time.Time `json:"removing,omitempty"`
 	// Kept says why the last removal of the checkout did not happen.
 	Kept string `json:"kept,omitempty"`
 
@@ -139,6 +146,8 @@ type jobSync struct {
 	removing bool
 	// loading is set while the store loads, when nothing outside it may be reached.
 	loading bool
+	// dropCause says why the hub itself ended the connection to the running omp.
+	dropCause string
 	// busySince is the first of the launches the host has refused as busy since the last one it took.
 	busySince time.Time
 }
@@ -370,7 +379,14 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	if err != nil {
 		return nil, err
 	}
-	ctx := context.Background()
+	// Every step before the answer shares one limit: each has its own, and together they pass the plugin's.
+	ctx, cancelLaunch := context.WithTimeout(context.Background(), syncLaunchLimit)
+	defer cancelLaunch()
+	defer func() {
+		if err != nil && ctx.Err() != nil {
+			err = fmt.Errorf("the launch did not finish within %s, so nothing was started: %w", syncLaunchLimit, err)
+		}
+	}()
 	// Only the user's private entry turns a repository on, and nothing is read or asked before it does.
 	commonDir, err := repoCommonDir(ctx, cwd)
 	if err != nil {
@@ -461,7 +477,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 
 	started = true
 	// The ref is written only once a record names the job, so a killed hub leaves none behind.
-	if err := snap.keep(ctx); err != nil {
+	if err := snap.keep(context.Background()); err != nil {
 		close(launched)
 		store.settlePrepare(job, fmt.Errorf("the snapshot could not be stored: %w", err))
 		return job, nil
@@ -724,8 +740,10 @@ func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string
 	if j.Status != "running" {
 		return
 	}
+	dropped := j.Sync.dropCause
+	j.Sync.dropCause = ""
 	// A connection that did not end by itself says nothing about the host's omp.
-	if connectionLost(exitErr) && exitErr != nil {
+	if connectionLost(exitErr) && exitErr != nil || dropped != "" {
 		j.Sync.HostLive = true
 	}
 	if j.Sync.Pending != nil {
@@ -744,7 +762,7 @@ func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string
 			return
 		}
 		startupFailure = fmt.Sprintf("The checkout on %s stayed busy for %s, so omp could not be started there.", j.Machine, reconnectLimit())
-	} else if j.CaptureError == "" && connectionLost(exitErr) {
+	} else if j.CaptureError == "" && (connectionLost(exitErr) || dropped != "") {
 		if j.rpc != nil {
 			reset, cause := j.rpc.quotaWait()
 			if j.pauseForQuotaLocked(reset, cause, time.Now()) {
@@ -762,7 +780,7 @@ func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string
 				why = firstNonEmpty(said[strings.LastIndexByte(said, '\n')+1:], why)
 			}
 		}
-		s.loseConnectionLocked(j, hostText(fmt.Sprintf("the connection to %s was lost: %s", j.Machine, why)))
+		s.loseConnectionLocked(j, hostText(fmt.Sprintf("the connection to %s was lost: %s", j.Machine, firstNonEmpty(dropped, why))))
 		return
 	}
 	end := syncEnd{Status: "error", ExitCode: -1}
@@ -775,6 +793,26 @@ func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string
 		}
 	}
 	s.endSyncLocked(j, end)
+}
+
+// gatewayMoved ends the connection of a job whose ssh forwards to a gateway port that was given up.
+// The reconnect that follows gets a lease on the new one.
+func (s *JobStore) gatewayMoved(jobID string) {
+	j := s.get(jobID)
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	st := j.Sync
+	if st == nil || j.Status != "running" || st.Pending != nil || st.Phase == syncReconnecting || st.dropCause != "" || j.monitorDone == nil || j.cancelFn == nil {
+		j.mu.Unlock()
+		return
+	}
+	st.dropCause = "the model gateway on this machine had to move to another port"
+	pid, cancel := j.PID, j.cancelFn
+	j.mu.Unlock()
+	stopProcessGroup(pid)
+	cancel()
 }
 
 func (j *Job) settleSyncLocked() {
@@ -915,9 +953,13 @@ func (s *JobStore) collectSync(j *Job) {
 		// A second cancel already published the job. Say where the work is if it arrived anyway.
 		if err == nil {
 			j.Sync.Error = ""
+			j.collectedLateLocked()
 		}
 		j.mu.Unlock()
 		s.save(j)
+		if err == nil {
+			s.noticeLateWork(j)
+		}
 		return
 	}
 	if err != nil {
@@ -949,7 +991,7 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 		return result, err
 	}
 	if st.HostLive {
-		if err := stopHostAgent(ctx, target, st.CheckoutID, st.LaunchID); err != nil {
+		if err := stopHostAgent(ctx, target, st.CheckoutID, ""); err != nil {
 			return result, err
 		}
 		st.HostLive = false
@@ -964,31 +1006,11 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 		root = st.CommonDir
 	}
 	var branch string
-	collected, err := hostSyncCollect(ctx, target, st.RepoKey, st.CheckoutID, st.Base, func(found hostCollected, bundle io.Reader) error {
+	collected, err := hostSyncCollect(ctx, target, st.RepoKey, st.CheckoutID, st.Base, func(found hostCollected, bundle io.Reader) (err error) {
 		if aside {
 			found, _ = setAside(found, st.Result)
 		}
-		commit := ""
-		if found.Changed {
-			have, err := gitCommit(ctx, root, found.Commit)
-			if err != nil {
-				return err
-			}
-			// After a reset below the snapshot the repository has the result, and the bundle holds only extras.
-			if have == "" {
-				commit = found.Commit
-			}
-		}
-		// fetchResult reads nothing when there is neither a result nor an extra to fetch, and the
-		// setup commit may be in the bundle only.
-		if found.SetupBase != "" && commit == "" && len(found.Extras) == 0 {
-			if err := runGit(ctx, root, nil, bundle, nil, "bundle", "unbundle", "-"); err != nil {
-				return err
-			}
-			return pruneExtras(ctx, root, j.ID, 0)
-		}
-		var err error
-		branch, err = fetchResult(ctx, root, j.ID, commit, found.Extras, bundle)
+		branch, err = readCollected(ctx, root, j.ID, found, bundle)
 		return err
 	})
 	if err != nil {
@@ -1002,8 +1024,8 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 			return result, err
 		}
 	}
-	// Without a bundle there are no extras; an earlier collection may have left some.
-	if collected.Bytes == 0 {
+	// With no extras and no new result nothing was fetched; an earlier collection may have left some.
+	if len(collected.Extras) == 0 && branch == "" {
 		if err := pruneExtras(ctx, root, j.ID, 0); err != nil {
 			return result, err
 		}
@@ -1014,6 +1036,49 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 		}
 	}
 	return syncResult{aside: aside, commit: collected.Commit, branch: branch, setup: collected.SetupBase, changed: collected.Changed, extras: len(collected.Extras), warnings: collected.Warnings, unfinished: collected.Unfinished}, nil
+}
+
+// readCollected fetches what a collection's bundle holds, and returns the branch it made for the result.
+func readCollected(ctx context.Context, root, jobID string, found hostCollected, bundle io.Reader) (string, error) {
+	commit := ""
+	if found.Changed {
+		have, err := gitCommit(ctx, root, found.Commit)
+		if err != nil {
+			return "", err
+		}
+		// After a reset below the snapshot or the setup commit the repository has the result already.
+		if have == "" {
+			commit = found.Commit
+		}
+	}
+	// The setup commit may be in the bundle only, and no fetched ref need reach it: unbundling takes
+	// everything.
+	if found.SetupBase != "" {
+		have, err := gitCommit(ctx, root, found.SetupBase)
+		if err != nil {
+			return "", err
+		}
+		if have == "" {
+			// The stream can be read once, and fetchResult may need it too.
+			held, err := os.CreateTemp("", "omp-sync-setup-*.bundle")
+			if err != nil {
+				return "", err
+			}
+			defer os.Remove(held.Name())
+			defer held.Close()
+			if err := runGit(ctx, root, nil, io.TeeReader(bundle, held), nil, "bundle", "unbundle", "-"); err != nil {
+				return "", err
+			}
+			if _, err := held.Seek(0, io.SeekStart); err != nil {
+				return "", err
+			}
+			bundle = held
+		}
+		if commit == "" && len(found.Extras) == 0 {
+			return "", nil
+		}
+	}
+	return fetchResult(ctx, root, jobID, commit, found.Extras, bundle)
 }
 
 // forgetUnsavedSession drops the id of a first job that did not end well when its omp saved no

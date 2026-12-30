@@ -166,7 +166,7 @@ func buildCompletionPayload(job *Job) map[string]any {
 	sessionTitle := job.SessionTitle
 	model := job.Model
 	jobPrompt := job.Prompt
-	report := job.Report
+	report := job.completionReportLocked()
 	sessionID := job.SessionID
 	cwd := job.CWD
 	start := job.StartTime
@@ -475,13 +475,25 @@ func postCompletionWebhook(ctx context.Context, target GrokTarget, payload map[s
 
 func completionAgentText(job *Job, eventID string) string {
 	job.mu.RLock()
-	id, status, reason, title, report := job.ID, job.Status, job.terminationReasonLocked(), job.Title, job.Report
+	id, status, reason, title, report := job.ID, job.Status, job.terminationReasonLocked(), job.Title, job.completionReportLocked()
 	job.mu.RUnlock()
 	return completionSummary(id, status, reason, title, report, completionAgentReportRunes) +
 		"\n\nThis is completion notice " + eventID + " for a job you launched; result{job_id: \"" + id + "\"} has the full report. " + completionGuidance(reason)
 }
 
+func (j *Job) completionReportLocked() string {
+	if note := j.lateNoteLocked(); note != "" {
+		return note + "\n\n" + j.Report
+	}
+	return j.Report
+}
+
 func deliverCompletionToAgent(target string, job *Job, eventID string) (string, error) {
+	return deliverToAgent(target, job.ID, completionAgentText(job, eventID), eventID)
+}
+
+// deliverToAgent queues the hub's word about a job for a registered agent, once per eventID.
+func deliverToAgent(target, jobID, text, eventID string) (string, error) {
 	ag := completionAgent(target)
 	if ag == nil {
 		return "", fmt.Errorf("no registered agent has id or session id %q", target)
@@ -493,9 +505,9 @@ func deliverCompletionToAgent(target string, job *Job, eventID string) (string, 
 	if slices.Contains(ag.Capabilities, "aside") {
 		mode = "aside"
 	}
-	from := "supervisor/" + job.ID
+	from := "supervisor/" + jobID
 	source := &PromptSource{Kind: "agent", From: from, Route: "supervisor"}
-	d, duplicate, err := globalAgents.enqueueEvent(ag.ID, completionAgentText(job, eventID), mode, from, source, eventID)
+	d, duplicate, err := globalAgents.enqueueEvent(ag.ID, text, mode, from, source, eventID)
 	if err != nil {
 		return "", err
 	}

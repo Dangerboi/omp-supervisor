@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -121,19 +122,29 @@ func TestOnlyTheFinishOfThisLaunchEndsAResumedJob(t *testing.T) {
 	})
 }
 
-func TestJobStopNamesTheLaunchItIsMeantFor(t *testing.T) {
+func TestCollectingStopsWhateverRunsInTheCheckout(t *testing.T) {
 	e := newReconnectEnv(t)
 	job := e.run("[write kept.txt] [hold]")
 	e.ready(job, 1)
 	e.cut("job_state", "connection refused")
 	e.lose("hold")
 	e.reconnecting(job)
+	// As a quota resume that never reached the host leaves the job: an id no omp there was started with.
+	job.mu.Lock()
+	job.Sync.LaunchID = newLaunchID()
+	job.mu.Unlock()
+	syncCollectLimit = 3 * time.Second
 	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
-	e.final(job)
-	stops, launch := e.requests("job_stop"), e.requests("launch")[0]
-	if len(stops) == 0 || launch["launch_id"] == nil || stops[0]["launch_id"] != launch["launch_id"] {
-		t.Fatalf("job_stop: %v, launch: %v", stops, launch)
+	result := e.final(job)
+	for _, stop := range e.requests("job_stop") {
+		if stop["launch_id"] != nil {
+			t.Fatalf("a job_stop of the collection names a launch: %v", stop)
+		}
 	}
+	if view := syncOf(t, result); view["error"] != nil || e.branchFile(job, "kept.txt") != "kept.txt" {
+		t.Fatalf("result: %v", result)
+	}
+	e.allGone()
 }
 
 func TestCollectingRetriesWhatCanChange(t *testing.T) {
@@ -621,12 +632,16 @@ func TestLateCollectionStopsTheOmpASecondCancelCouldNot(t *testing.T) {
 	}
 	e.uncut("job_state")
 	e.uncut("job_stop")
-	stops := e.ops("job_stop")
+	stops, launch := e.ops("job_stop"), e.requests("launch")[0]["launch_id"]
+	named := slices.DeleteFunc(e.requests("job_stop"), func(stop map[string]any) bool { return stop["launch_id"] == nil })
+	if len(named) != 1 || named[0]["launch_id"] != launch {
+		t.Fatalf("only the second cancel names the launch: %v", named)
+	}
 
 	globalStore.cleanCheckouts()
 
 	sent := e.requests("job_stop")
-	if e.ops("job_stop") != stops+1 || sent[len(sent)-1]["launch_id"] != e.requests("launch")[0]["launch_id"] {
+	if e.ops("job_stop") != stops+1 || sent[len(sent)-1]["launch_id"] != nil {
 		t.Fatalf("job_stop: %v", sent)
 	}
 	e.allGone()

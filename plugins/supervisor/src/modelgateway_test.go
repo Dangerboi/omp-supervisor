@@ -679,7 +679,10 @@ func TestModelGatewayServersEndWithTheHub(t *testing.T) {
 }
 
 func TestGatewayLeavesAPortThatStaysTaken(t *testing.T) {
-	m := newGatewayFixture(t).gateway(t)
+	f := newGatewayFixture(t)
+	m := f.gateway(t)
+	moved := make(chan string, 10)
+	m.moved = func(jobID string) { moved <- jobID }
 	held := acquireGateway(t, m, "job_held")
 	defer held.Release()
 	m.procMu.Lock()
@@ -716,5 +719,8 @@ func TestGatewayLeavesAPortThatStaysTaken(t *testing.T) {
 	defer lease.Release()
 	if lease.Addr == held.Addr {
 		t.Errorf("the lease names the taken port %s", lease.Addr)
+	}
+	if _, kept := f.entries(t)["job_held"]; kept || len(moved) != 1 || <-moved != "job_held" {
+		t.Errorf("the lease on the given-up port is not revoked: entry kept=%v", kept)
 	}
 }

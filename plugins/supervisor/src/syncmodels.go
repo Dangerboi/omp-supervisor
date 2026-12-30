@@ -499,7 +499,7 @@ func (spec jobSpec) context() context.Context {
 
 // gatewayLease returns the lease of one omp start: the launch's own for the first, else a new one.
 func (spec jobSpec) gatewayLease(jobID string, access *modelAccess) (*gatewayLease, error) {
-	if spec.lease != nil {
+	if spec.lease != nil && !spec.lease.movedAway() {
 		return spec.lease, nil
 	}
 	ctx, cancel := context.WithTimeout(spec.context(), gatewayAcquireTimeout)

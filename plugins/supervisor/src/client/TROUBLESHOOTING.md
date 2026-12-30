@@ -49,6 +49,7 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 - **`no answer from the host to hello`**: ssh failed or the host is off. Check `ssh -o BatchMode=yes <sshHost> echo ok` on the hub machine.
 - **`sync reads and writes a repository on the Supervisor host`**, followed by a policy error: the access policy does not let this caller use the hub's own machine. An administrator has to allow it.
 - **`schedule does not support sync`**, **`cron does not support sync`** or **`which schedule cannot follow`**: use `spawn` for a synced job. For a follow-up, wait until the job is final and use `steer`.
+- **`the launch did not finish within 8m0s`**: the hub gave up before the plugin did, so no job was started. The error ends with the step it was in: reaching the host, the model gateway, the snapshot or the secret scan.
 - **`Supervisor run failed: ... timed out`**: the plugin stopped waiting (after 10 minutes for a synced job, else 60 seconds), but the launch may still go through. Look at `remote` op `jobs` before you try again. An `idempotencyKey` makes a retry safe.
 
 **The repo**

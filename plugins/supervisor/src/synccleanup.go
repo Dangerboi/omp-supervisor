@@ -105,7 +105,8 @@ func (j *Job) removalLocked() (due time.Time, stays string) {
 	if used.IsZero() {
 		used = j.StartTime
 	}
-	if st.Landed {
+	// A removal that began is finished, whatever the age.
+	if st.Landed || !st.Removing.IsZero() {
 		return used, ""
 	}
 	return used.Add(checkoutKeep()), ""
@@ -152,15 +153,19 @@ func (j *Job) checkoutGoneLocked() error {
 		return nil
 	case st.removing:
 		return fmt.Errorf("the checkout of job %s on %s is being removed, or its work collected, right now; send the message again in a minute to see where its work is", j.ID, j.Machine)
-	case st.Removed.IsZero():
+	case st.Removed.IsZero() && st.Removing.IsZero():
 		return nil
 	}
 	work := "it brought back no changes"
 	if st.ResultBranch != "" {
 		work = fmt.Sprintf("its work is on branch %s in %s", st.ResultBranch, st.Root)
 	}
-	return fmt.Errorf("the checkout of job %s on %s was removed on %s, so it cannot be continued; %s. Start a new run with sync",
-		j.ID, j.Machine, st.Removed.UTC().Format(time.DateOnly), work)
+	gone := "was removed on " + st.Removed.UTC().Format(time.DateOnly)
+	if st.Removed.IsZero() {
+		gone = fmt.Sprintf("is being removed: the removal began on %s and the hub finishes it at a later run", st.Removing.UTC().Format(time.DateOnly))
+	}
+	return fmt.Errorf("the checkout of job %s on %s %s, so it cannot be continued; %s. Start a new run with sync",
+		j.ID, j.Machine, gone, work)
 }
 
 // removeCheckout removes one checkout once everything in it is in the source repository. listed is
@@ -174,11 +179,12 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 	newest := jobs[0]
 
 	entry, present := listed[key.id]
+	late := false
 	switch {
 	case present && entry.Running:
 		err = errors.New("something is still running in the checkout on the host")
 	case present:
-		err = bringBack(target, newest, st)
+		late, err = bringBack(target, newest, st)
 		s.recordCollected(jobs)
 		// A removal that began refuses a collection; the work was fetched before it did.
 		var refused *hostError
@@ -189,7 +195,19 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 	if err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), checkoutHostLimit)
 		defer cancel()
+		// Saved before the request: a removal can stop halfway, also when no answer arrives.
+		began := st.Removing.IsZero()
+		if began {
+			s.setRemoving(jobs, time.Now())
+		}
 		err = hostSyncRemove(ctx, target, key.id)
+		var refused *hostError
+		if began && errors.As(err, &refused) && (refused.Code == "busy" || refused.Code == "not_owned") {
+			s.setRemoving(jobs, time.Time{})
+		}
+	}
+	if late {
+		s.noticeLateWork(newest)
 	}
 	if err != nil {
 		newest.mu.Lock()
@@ -202,7 +220,7 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 	now := time.Now()
 	for _, j := range jobs {
 		j.mu.Lock()
-		j.Sync.Removed, j.Sync.Kept = now, ""
+		j.Sync.Removed, j.Sync.Removing, j.Sync.Kept = now, time.Time{}, ""
 		j.mu.Unlock()
 		s.save(j)
 	}
@@ -210,9 +228,18 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 	return nil
 }
 
+func (s *JobStore) setRemoving(jobs []*Job, at time.Time) {
+	for _, j := range jobs {
+		j.mu.Lock()
+		j.Sync.Removing = at
+		j.mu.Unlock()
+		s.save(j)
+	}
+}
+
 // bringBack collects the checkout once more and returns nil only when the source repository holds, under
 // a ref, everything the host has.
-func bringBack(target *remoteMachine, j *Job, st jobSync) error {
+func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 	ctx, cancel := context.WithTimeout(context.Background(), syncCollectLimit)
 	defer cancel()
 	root := st.Root
@@ -220,7 +247,7 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) error {
 		root = st.CommonDir
 	}
 	if _, err := os.Stat(root); err != nil {
-		return fmt.Errorf("the source repository %s is gone: %w", st.Root, err)
+		return false, fmt.Errorf("the source repository %s is gone: %w", st.Root, err)
 	}
 	var branch string
 	aside := st.setsAsideLocked()
@@ -233,25 +260,28 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) error {
 			want = append(slices.Clone(want), found.Commit)
 		}
 		// With nothing new, fetching could only drop extra refs an earlier collection brought back.
-		if missing, err := unheldCommit(ctx, root, want); err != nil || missing == "" {
+		missing, err := unheldCommit(ctx, root, want)
+		if err != nil {
 			return err
 		}
-		commit := ""
-		if found.Changed {
-			have, err := gitCommit(ctx, root, found.Commit)
+		// The setup commit is under a ref of its own, written below, so it only has to be there.
+		if missing == "" && found.Changed && isObjectID(found.SetupBase) {
+			have, err := gitCommit(ctx, root, found.SetupBase)
 			if err != nil {
 				return err
 			}
 			if have == "" {
-				commit = found.Commit
+				missing = found.SetupBase
 			}
 		}
-		var err error
-		branch, err = fetchResult(ctx, root, j.ID, commit, found.Extras, bundle)
+		if missing == "" {
+			return nil
+		}
+		branch, err = readCollected(ctx, root, j.ID, found, bundle)
 		return err
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if aside {
 		collected, aside = setAside(collected, st.Result)
@@ -265,24 +295,25 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) error {
 		// Also where another ref holds the commit: the job names a branch of its own for its result.
 		if branch == "" && (st.ResultBranch == "" || st.Result != collected.Commit) {
 			if branch, err = setResult(ctx, root, j.ID, collected.Commit); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if isObjectID(collected.SetupBase) {
 			if _, err := gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+j.ID+"/setup", collected.SetupBase); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
 	missing, err := unheldCommit(ctx, root, want)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if missing != "" {
-		return fmt.Errorf("commit %s of the checkout is under no ref in %s", clipText(missing, 80), root)
+		return false, fmt.Errorf("commit %s of the checkout is under no ref in %s", clipText(missing, 80), root)
 	}
 	changed := collected.Changed || aside
 	j.mu.Lock()
+	late = j.Sync.Error != ""
 	j.Sync.Changed, j.Sync.Extras, j.Sync.Error = &changed, len(collected.Extras), ""
 	j.Sync.SetupBase, j.Sync.Unfinished = collected.SetupBase, collected.Unfinished
 	if changed {
@@ -296,11 +327,14 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) error {
 			j.Sync.Warnings = append(j.Sync.Warnings, warning)
 		}
 	}
+	if late {
+		j.collectedLateLocked()
+	}
 	j.mu.Unlock()
 	if collected.OnlyHere {
-		return fmt.Errorf("the checkout holds work that cannot be brought back: %s", hostText(strings.Join(collected.Warnings, " ")))
+		return late, fmt.Errorf("the checkout holds work that cannot be brought back: %s", hostText(strings.Join(collected.Warnings, " ")))
 	}
-	return nil
+	return late, nil
 }
 
 // unheldCommit returns the first of ids that no ref of the repository reaches.
@@ -428,20 +462,19 @@ func (s *JobStore) collectLateOne(key checkoutKey) error {
 	if st.HostLive {
 		ctx, cancel := context.WithTimeout(context.Background(), checkoutHostLimit)
 		defer cancel()
-		if err := stopLateAgent(ctx, target, st); err != nil {
+		if err := stopHostAgent(ctx, target, st.CheckoutID, ""); err != nil {
 			return err
 		}
 		jobs[0].mu.Lock()
 		jobs[0].Sync.HostLive = false
 		jobs[0].mu.Unlock()
 	}
-	err = bringBack(target, jobs[0], st)
+	late, err := bringBack(target, jobs[0], st)
 	s.recordCollected(jobs)
+	if late {
+		s.noticeLateWork(jobs[0])
+	}
 	return err
-}
-
-func stopLateAgent(ctx context.Context, target *remoteMachine, st jobSync) error {
-	return stopHostAgent(ctx, target, st.CheckoutID, st.LaunchID)
 }
 
 // recordCollected saves the jobs of a checkout after a collection. The newest job's result holds the
@@ -449,7 +482,7 @@ func stopLateAgent(ctx context.Context, target *remoteMachine, st jobSync) error
 func (s *JobStore) recordCollected(jobs []*Job) {
 	newest := jobs[0]
 	newest.mu.RLock()
-	collected, branch := newest.Sync.Error == "", newest.Sync.ResultBranch
+	collected, branch, landed := newest.Sync.Error == "", newest.Sync.ResultBranch, newest.Sync.Landed
 	newest.mu.RUnlock()
 	for _, j := range jobs {
 		j.mu.Lock()
@@ -458,9 +491,63 @@ func (s *JobStore) recordCollected(jobs []*Job) {
 			if j.Sync.ResultBranch == "" {
 				j.Sync.ResultBranch = branch
 			}
+			if !landed {
+				j.collectedLateLocked()
+			}
 		}
 		j.mu.Unlock()
 		s.save(j)
+	}
+}
+
+// collectedLateLocked marks work that came back after the job's end was reported. It never lands by
+// itself, and a job that would have landed says why it waits.
+func (j *Job) collectedLateLocked() {
+	st := j.Sync
+	st.CollectedLate = true
+	if j.Status != "done" || st.Land == "branch" || st.Landing != nil {
+		return
+	}
+	reason := "collected late"
+	if st.Changed != nil && !*st.Changed {
+		reason = "the job changed nothing"
+	}
+	st.Landing = &landState{State: landWaiting, Reason: reason}
+}
+
+// lateNoteLocked tells a reader of the job's end where work that arrived after it is.
+func (j *Job) lateNoteLocked() string {
+	st := j.Sync
+	if st == nil || !st.CollectedLate || st.ResultBranch == "" {
+		return ""
+	}
+	return fmt.Sprintf("Its work was collected late: it is on branch %s in %s and did not land by itself.", st.ResultBranch, st.Root)
+}
+
+// noticeLateWork tells whoever launched the job that its branch arrived. A parent that is not
+// registered finds it in the job's result.
+func (s *JobStore) noticeLateWork(j *Job) {
+	j.mu.Lock()
+	note := j.lateNoteLocked()
+	id, parent, caller := j.ID, j.ParentSessionID, j.Caller
+	durable := note != "" && j.CompletionNotify != nil
+	if durable {
+		// The completion notice goes out again, and says where the work is.
+		j.resetCompletionNotificationLocked()
+	}
+	j.mu.Unlock()
+	switch {
+	case durable:
+		s.save(j)
+		armCompletionNotification(j)
+	case note != "" && completionAgent(parent) != nil:
+		err := checkCompletionAgentPermission(parent, callerIdentity{Name: caller})
+		if err == nil {
+			_, err = deliverToAgent(parent, id, fmt.Sprintf("Supervisor job %s: %s", id, note), id+":collected-late")
+		}
+		if err != nil {
+			log.Printf("job %s: its parent was not told that the work arrived: %v", id, err)
+		}
 	}
 }
 

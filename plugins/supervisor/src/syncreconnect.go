@@ -170,7 +170,7 @@ func (s *JobStore) reconnect(ctx context.Context, j *Job) {
 		case goneSince.IsZero():
 			goneSince = time.Now()
 		}
-		permanent := permanentHostError(err) || !goneSince.IsZero() && time.Since(goneSince) >= syncGoneLimit
+		permanent := permanentHostError(err) || refusedByPolicy(err) || !goneSince.IsZero() && time.Since(goneSince) >= syncGoneLimit
 		j.mu.Lock()
 		if j.Status != "running" || j.Sync.Pending != nil {
 			j.mu.Unlock()
@@ -217,7 +217,7 @@ func askHost(ctx context.Context, machine, checkoutID, sessionID string) (hostRu
 	if err != nil || state.State != "running" {
 		return state, err
 	}
-	if err := stopHostAgent(ctx, target, checkoutID, state.LaunchID); err != nil {
+	if err := stopHostAgent(ctx, target, checkoutID, ""); err != nil {
 		return state, err
 	}
 	state, err = hostJobState(ctx, target, checkoutID, sessionID)
@@ -227,6 +227,9 @@ func askHost(ctx context.Context, machine, checkoutID, sessionID string) (hostRu
 	return state, err
 }
 
+// stopHostAgent stops whatever runs in the checkout. A launchID limits that to one launch, which only
+// the stop after a second cancel needs: a continuation may have started its own omp by then. Every
+// other caller holds the job or the checkout so that none can.
 func stopHostAgent(ctx context.Context, target *remoteMachine, checkoutID, launchID string) error {
 	stopped, err := hostJobStop(ctx, target, checkoutID, launchID)
 	if err == nil && !stopped {

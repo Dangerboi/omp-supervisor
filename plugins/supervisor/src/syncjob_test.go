@@ -38,6 +38,7 @@ function act(text, id) {
   send({ type: "agent_start" });
   streaming = true;
   for (const match of text.matchAll(/\[write ([\w.-]+)\]/g)) fs.writeFileSync(match[1], match[1] + "\n");
+  if (text.includes("[reset]")) require("child_process").execSync("git reset -q --hard HEAD~1");
   if (text.includes("[side]")) require("child_process").execSync("git checkout -q -b side && git commit -q --allow-empty -m side-work && git checkout -q -");
   if (text.includes("[env]")) {
     // Not NAME=value, which the hub would mask by a rule of its own.

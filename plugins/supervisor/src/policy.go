@@ -376,7 +376,7 @@ func checkLaunchPolicy(alias string, target *remoteMachine, rawModel, thinkingAr
 	}
 	if policy.Mode == "enforce" {
 		log.Printf("modelPolicy violation: machine=%s selector=%s reason=%s action=refused", alias, selector, reason)
-		return "", fmt.Errorf("model %s refused by modelPolicy on %s: %s\n%s", selector, alias, reason, policy.menu())
+		return "", policyRefusal{fmt.Errorf("model %s refused by modelPolicy on %s: %s\n%s", selector, alias, reason, policy.menu())}
 	}
 	log.Printf("modelPolicy violation: machine=%s selector=%s reason=%s action=reported", alias, selector, reason)
 	return fmt.Sprintf("%s: %s: %s", policy.Mode, selector, reason), nil

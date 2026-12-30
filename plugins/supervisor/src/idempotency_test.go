@@ -376,6 +376,7 @@ func TestSameLaunchWrittenAnotherWayHasTheSameFingerprint(t *testing.T) {
 		"the default from":            {map[string]any{}, map[string]any{"from": "working"}},
 		"the default land":            {map[string]any{}, map[string]any{"land": "auto", "allow_large": false}},
 		"what the session picked for": {agent("a/one", "19.8.0", "p"), agent("b/two", "19.9.0", "p")},
+		"the session's thinking":      {map[string]any{"agent": map[string]any{"name": "reviewer", "thinking": "low"}}, map[string]any{"agent": map[string]any{"name": "reviewer", "thinking": "high"}}},
 	} {
 		if runFingerprint(map[string]any{"sync": pair[0]}) != runFingerprint(map[string]any{"sync": pair[1]}) {
 			t.Errorf("%s: %v and %v differ", name, pair[0], pair[1])
