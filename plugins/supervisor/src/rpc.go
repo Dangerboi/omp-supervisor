@@ -1584,9 +1584,9 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 	status := job.Status
 	steerable := job.Steerable
 	alive := job.aliveLocked()
-	paused := job.quotaPausedLocked()
+	now, _ := job.standingLocked()
 	var resumeAt time.Time
-	if paused {
+	if now == standingPaused {
 		resumeAt = time.UnixMilli(job.Retry.QuotaResetAtMs)
 	}
 	sessionID := job.SessionID
@@ -1601,18 +1601,19 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 
 		return continueFinishedJob(jobID, mode, text, source, caller)
 	}
-	if paused {
+	if now == standingPaused {
 
 		return nil, fmt.Errorf("job %s is paused until %s waiting for its provider quota to reset and continues automatically then; cancel it first to send this message to a fresh continuation instead", jobID, resumeAt.UTC().Format(time.RFC3339))
 	}
-	if globalStore.teamHolds(jobID, phase) {
+	if globalStore.teamHolds(jobID, now) {
 		return globalStore.keepSteer(job, phase, mode, text, source)
 	}
-	switch phase {
-	case syncLanding:
-		return nil, fmt.Errorf("job %s's agent has finished and its work is being landed; send the message again once the job is final, which continues it in the same checkout", jobID)
-	case syncCollecting:
-		return nil, fmt.Errorf("job %s's agent has finished and its work is being collected; send the message again once the job is final, which continues it in the same checkout", jobID)
+	if now == standingFinished {
+		doing := "collected"
+		if phase == syncLanding {
+			doing = "landed"
+		}
+		return nil, fmt.Errorf("job %s's agent has finished and its work is being %s; send the message again once the job is final, which continues it in the same checkout", jobID, doing)
 	}
 	if child == nil || child.isClosed() {
 		if !steerable {

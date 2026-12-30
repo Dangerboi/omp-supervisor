@@ -293,16 +293,13 @@ func (h *teamHub) warn(sides, user []teamSide) {
 		changed = true
 		return true
 	}
-	var told []string
 	for i, a := range sides {
 		for _, b := range sides[i+1:] {
 			common := slices.DeleteFunc(slices.Clone(a.files), func(file string) bool { return !slices.Contains(b.files, file) })
 			for _, pair := range [2][2]*Job{{a.job, b.job}, {b.job, a.job}} {
 				to, other := pair[0], pair[1]
 				fresh := h.freshLocked(to, other.ID, common)
-				if tell(to, other.ID, fresh, "%s also changes %s. Nothing is blocked; expect a conflict unless one of you leaves it alone.", otherJob(other, to), fileList(fresh)) {
-					told = append(told, to.ID)
-				}
+				tell(to, other.ID, fresh, "%s also changes %s. Nothing is blocked; expect a conflict unless one of you leaves it alone.", otherJob(other, to), fileList(fresh))
 			}
 		}
 	}
@@ -317,7 +314,6 @@ func (h *teamHub) warn(sides, user []teamSide) {
 			folder = fmt.Sprintf("the folder of session %q", name)
 		}
 		if tell(side.job, teamUserSide, side.files, "%s has uncommitted edits in %s, which you change too. Your work cannot see them and may conflict with them.", folder, fileList(side.files)) {
-			told = append(told, side.job.ID)
 			notes = append(notes, note{side.job, side.files})
 		}
 	}
@@ -336,13 +332,10 @@ func (h *teamHub) warn(sides, user []teamSide) {
 		h.saveLocked()
 	}
 	h.mu.Unlock()
-	for _, id := range told {
-		goSync(func() { h.pump(id) })
-	}
 	for _, n := range notes {
 		peer := peerOf(n.job)
 		id := teamID("tm_")
-		text := teamHeader + id + " from the Supervisor hub. Not written by the user or by an agent.]\n" +
+		text := teamHead(id, teamByHub) + "\n" +
 			fmt.Sprintf("%s changes %s, which you have uncommitted edits in. Nothing is blocked; its landing may conflict.", peer.label(), fileList(n.files))
 		h.store.teamToParent(peer, id, text, len(text))
 	}

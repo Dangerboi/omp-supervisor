@@ -98,8 +98,7 @@ func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) team
 		if peer, err = s.teamTarget(sender, args.To); err != nil {
 			return teamRefuse("%v", err)
 		}
-		switch standing, _ := peer.job.teamStanding(); standing {
-		case "finished":
+		if standing, _ := peer.job.teamStanding(); standing == standingFinished {
 			return teamFinished(peer, teamWakeRule, caller)
 		}
 		if !peer.job.canBeAsked() {
@@ -108,13 +107,7 @@ func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) team
 		q.To, who = peer.job.ID, peer.label()
 	}
 
-	id := teamID("tm_")
-	about := ", question " + q.ID
-	text := teamCompose(id, from, about, args.Message)
-	if parent == nil {
-		head, body, _ := strings.Cut(text, "]\n")
-		text = head + ` Answer with the team tool: op "answer", question "` + q.ID + `". They wait at most ` + seconds(wait) + ".]\n" + body
-	}
+	about, body := ", question "+q.ID, teamQuote(args.Message)
 	_, limit := teamLimits()
 	answered := make(chan string, 1)
 
@@ -124,7 +117,7 @@ func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) team
 			h.mu.Unlock()
 			return teamRefuse("not asked: that would close a ring of jobs that wait for each other: %s -> %s. Send a message instead, or answer first.", q.From, strings.Join(ring, " -> "))
 		}
-		if h.waitingLocked(q.To) >= teamKeptPerReceiver {
+		if h.fullLocked(q.To) {
 			h.mu.Unlock()
 			return teamRefuse("not asked: %s already has %d messages waiting", who, teamKeptPerReceiver)
 		}
@@ -134,9 +127,12 @@ func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) team
 		return refused
 	}
 	if parent != nil {
-		q.Agent, q.Event, q.Text = parent.ID, id, text
+		id := teamID("tm_")
+		q.Agent, q.Event, q.Text = parent.ID, id, teamCompose(id, from, about, args.Message)
 	} else {
-		h.st.Messages = append(h.st.Messages, &teamMessage{ID: id, To: q.To, From: sender.ID, Question: q.ID, Text: text})
+		answer := ` Answer with the team tool: op "answer", question "` + q.ID + `". They wait at most ` + seconds(wait) + "."
+		// Saved with the question, and sent only if both are.
+		h.addLocked(&teamMessage{To: q.To, From: sender.ID, Question: q.ID, Body: body}, teamByJob(from, about)+answer)
 	}
 	h.st.Questions = append(h.st.Questions, q)
 	h.waiters[q.ID] = answered
@@ -264,7 +260,7 @@ func (h *teamHub) settleLocked(q *teamQuestion) bool {
 	finished := asker == nil
 	if !finished {
 		standing, _ := asker.teamStanding()
-		finished = standing == "finished"
+		finished = standing == standingFinished
 	}
 	if finished {
 		h.dropQuestionLocked(q.ID)
@@ -285,9 +281,8 @@ func (h *teamHub) settleLocked(q *teamQuestion) bool {
 		return true
 	}
 	h.dropQuestionLocked(q.ID)
-	id := teamID("tm_")
-	h.st.Messages = append(h.st.Messages, &teamMessage{ID: id, To: q.From,
-		Text: teamHeader + id + " from the Supervisor hub. Not written by the user. You had stopped waiting for question " + q.ID + ".]\n" + q.Answer})
+	// Over the cap too: a late answer must not be lost. It stays also when the save fails.
+	h.addLocked(&teamMessage{To: q.From, Body: q.Answer}, " from the Supervisor hub. Not written by the user. You had stopped waiting for question "+q.ID+".")
 	h.saveLocked()
 	to := q.From
 	goSync(func() { h.pump(to) })
@@ -322,7 +317,7 @@ func (h *teamHub) endLocked(q *teamQuestion, asker *Job) string {
 	final := receiver.Status != "running"
 	receiver.mu.RUnlock()
 	// Until its work is collected and landed there is no result to tell.
-	if standing, _ := receiver.teamStanding(); standing == "finished" {
+	if standing, _ := receiver.teamStanding(); standing == standingFinished {
 		if !final {
 			return ""
 		}
@@ -348,7 +343,7 @@ func (s *JobStore) teamAnswer(sender *Job, question, answer string) teamReply {
 	}
 	asker := s.get(q.From)
 	if asker != nil {
-		if standing, _ := asker.teamStanding(); standing == "finished" {
+		if standing, _ := asker.teamStanding(); standing == standingFinished {
 			asker = nil
 		}
 	}
