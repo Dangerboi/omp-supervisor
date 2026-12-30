@@ -145,7 +145,7 @@ func withLevel(model, level string) string {
 
 // hostModelRefusal says why a job's model can run neither on the host's login nor through this
 // machine's gateway, or "". It takes no lease, so a choice of hosts can ask every one of them.
-func hostModelRefusal(ctx context.Context, remote *remoteMachine, want modelWanted, roles map[string]string, served func() map[string]bool) (string, error) {
+func hostModelRefusal(ctx context.Context, remote *remoteMachine, want modelWanted, roles map[string]string, served func() map[string]bool, access func(context.Context, *remoteMachine, []string) ([]string, error)) (string, error) {
 	selector := firstNonEmpty(want.Model, want.Raw)
 	model, _ := hubSelector(ctx, selector, roles)
 	if model == "" {
@@ -163,7 +163,7 @@ func hostModelRefusal(ctx context.Context, remote *remoteMachine, want modelWant
 			return fmt.Sprintf("%s resolves to %s here, but %s allows only %s", firstNonEmpty(selector, "the default model"), model, rule.Source, strings.Join(rule.Patterns, ", ")), nil
 		}
 	}
-	available, err := hostModelAccess(ctx, remote, []string{model})
+	available, err := access(ctx, remote, []string{model})
 	if err != nil || slices.Contains(available, model) || served()[model] {
 		return "", err
 	}

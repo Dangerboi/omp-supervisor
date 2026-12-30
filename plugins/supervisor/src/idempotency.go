@@ -23,6 +23,8 @@ const (
 	idempotencyLaunching     = "launching"
 	idempotencyLaunched      = "launched"
 	idempotencyIndeterminate = "indeterminate"
+	// The caller gave the launch up: it starts nothing any more, and what it started is canceled.
+	idempotencyRevoked = "revoked"
 )
 
 var idempotencyInflightWait = 30 * time.Second
@@ -172,6 +174,10 @@ func (s *IdempotencyStore) begin(ctx context.Context, kind idempotencyKind, scop
 			s.mu.Unlock()
 			return "", true, nil
 		}
+		if rec.State == idempotencyRevoked {
+			s.mu.Unlock()
+			return "", false, fmt.Errorf("idempotency_key %q was canceled; nothing was started", key)
+		}
 		if rec.Fingerprint != fingerprint {
 			suffix := ""
 			if rec.ResultID != "" {
@@ -206,23 +212,29 @@ func (s *IdempotencyStore) begin(ctx context.Context, kind idempotencyKind, scop
 	}
 }
 
-func (s *IdempotencyStore) finish(kind idempotencyKind, scope, key, resultID string) {
+// finish records what the key launched. revoked says that the caller gave it up meanwhile.
+func (s *IdempotencyStore) finish(kind idempotencyKind, scope, key, resultID string) (revoked bool) {
 	id := idempotencyRecordID(kind, scope, key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.finishLocked(id, kind, key, resultID)
+	return s.finishLocked(id, kind, key, resultID)
 }
 
-func (s *IdempotencyStore) finishLocked(id string, kind idempotencyKind, key, resultID string) {
+func (s *IdempotencyStore) finishLocked(id string, kind idempotencyKind, key, resultID string) (revoked bool) {
 	defer s.settleLocked(id)
 	rec := s.records[id]
 	if rec == nil {
-		return
+		return false
 	}
-	rec.State, rec.ResultID, rec.UpdatedAt = idempotencyLaunched, resultID, time.Now()
+	revoked = rec.State == idempotencyRevoked
+	if !revoked {
+		rec.State = idempotencyLaunched
+	}
+	rec.ResultID, rec.UpdatedAt = resultID, time.Now()
 	if err := s.persistLocked(id, rec); err != nil {
 		log.Printf("Warning: failed to record idempotency_key %q for %s %s: %v", key, kind.noun(), resultID, err)
 	}
+	return revoked
 }
 
 func (s *IdempotencyStore) abort(kind idempotencyKind, scope, key string) {
@@ -235,10 +247,29 @@ func (s *IdempotencyStore) abort(kind idempotencyKind, scope, key string) {
 		return
 	}
 	defer s.settleLocked(id)
+	if rec := s.records[id]; rec != nil && rec.State == idempotencyRevoked {
+		return
+	}
 	delete(s.records, id)
 	if err := os.Remove(filepath.Join(s.dir, id+".json")); err != nil && !os.IsNotExist(err) {
 		log.Printf("Warning: failed to release idempotency_key %q: %v", key, err)
 	}
+}
+
+// revoke gives a launch up, also one that has not arrived yet, and returns what it has launched.
+func (s *IdempotencyStore) revoke(kind idempotencyKind, scope, key string) (string, error) {
+	id := idempotencyRecordID(kind, scope, key)
+	launched := s.lookup(kind, scope, key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec := s.records[id]
+	if rec == nil {
+		now := time.Now()
+		rec = &idempotencyRecord{Format: idempotencyFormat, Kind: kind, Scope: scope, Key: key, CreatedAt: now}
+		s.records[id] = rec
+	}
+	rec.State, rec.ResultID, rec.UpdatedAt = idempotencyRevoked, firstNonEmpty(rec.ResultID, launched), time.Now()
+	return rec.ResultID, s.persistLocked(id, rec)
 }
 
 func (s *IdempotencyStore) settleLocked(id string) {

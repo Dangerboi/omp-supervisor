@@ -1253,6 +1253,7 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithArray("spawns", mcp.Required(), mcp.Description("One {model, thinking} for each spawn")),
 		mcp.WithNumber("running", mcp.Description("Subagents the asking session runs on this machine")),
 		mcp.WithString("caller_root_session_id", mcp.Description("Runtime-owned; do not set. The asking session")),
+		mcp.WithBoolean("ask_hosts", mcp.Description("The caller waits up to 10 s: ask the hosts. Without it a call that would have to answers ask_hosts: true at once.")),
 	), handlePlace)
 
 	s.AddTool(mcp.NewTool("capabilities",
@@ -1302,6 +1303,7 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("job_id", mcp.Description("Job ID returned by run (preferred)")),
 		mcp.WithString("id", mcp.Description("Deprecated alias for job_id")),
 		mcp.WithString("schedule_id", mcp.Description("Schedule ID returned by schedule: cancels the queued follow-up instead of a job")),
+		mcp.WithString("idempotency_key", mcp.Description("Instead of job_id: gives up the run call with this key, also one that has not arrived yet. It starts nothing any more, and a job it started is canceled.")),
 		mcp.WithString("caller_root_session_id", mcp.Description("Runtime-owned; do not set. Proves the caller belongs to the job's parent set (owning or secondary parent)")),
 		mcp.WithString("caller_session_id", mcp.Description("Runtime-owned; do not set. Additional linkage proof")),
 	)
@@ -2316,7 +2318,11 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 			return toolError(ctx, err), nil
 		}
 		reserved = false
-		globalIdempotency.finish(idempotencyRun, spec.IdempotencyScope, idempotencyKey, job.ID)
+		if globalIdempotency.finish(idempotencyRun, spec.IdempotencyScope, idempotencyKey, job.ID) {
+			if _, err := cancelJob(ctx, job); err != nil {
+				log.Printf("job %s: its caller gave it up and it could not be canceled: %v", job.ID, err)
+			}
+		}
 		return runReceipt(job, false, spec.Caller)
 	}
 	job, err := launchRun(spec, getStringArg(args, "resume_job_id", ""))
@@ -2333,7 +2339,12 @@ func launchRun(spec jobSpec, resumeJobID string) (*Job, error) {
 	if resumeJobID != "" {
 		return resumeOwnedJob(resumeJobID, spec)
 	}
-	return startJob(spec)
+	job, err := startJob(spec)
+	if err != nil && spec.Sync != nil && spec.Sync.Slot != "" {
+		// A launch for no machine gives its reserved place back.
+		globalStore.takeSlot(spec.Sync.Slot, "")
+	}
+	return job, err
 }
 
 func replayRun(spec jobSpec, jobID string) (*mcp.CallToolResult, error) {
@@ -2672,6 +2683,19 @@ func handleCancel(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	}
 
 	id := getJobID(args)
+	if key := getStringArg(args, "idempotency_key", ""); id == "" && key != "" {
+		if globalIdempotency == nil {
+			return mcp.NewToolResultError("idempotency_key is unavailable: the idempotency store did not start"), nil
+		}
+		launched, err := globalIdempotency.revoke(idempotencyRun, idempotencyScope(callerFrom(ctx)), key)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("the launch could not be given up: %v", err)), nil
+		}
+		if launched == "" || globalStore.get(launched) == nil {
+			return jsonToolResult(map[string]any{"idempotency_key": key, "canceled": true})
+		}
+		id = launched
+	}
 	if id == "" {
 		return mcp.NewToolResultError("job_id is required (id is accepted as a deprecated alias; schedule_id cancels a queued follow-up)"), nil
 	}
@@ -2684,6 +2708,12 @@ func handleCancel(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	if !callerLinkedJob(args, job) {
 		return mcp.NewToolResultError("caller session is not a parent of this job"), nil
 	}
+	return cancelJob(ctx, job)
+}
+
+// cancelJob ends a job, for its caller or for one that gave its launch up.
+func cancelJob(ctx context.Context, job *Job) (*mcp.CallToolResult, error) {
+	id := job.ID
 	if job.Backend != "" {
 		resp, err := cancelBackendJob(ctx, job)
 		if err != nil {

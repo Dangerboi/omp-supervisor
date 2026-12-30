@@ -8,16 +8,21 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
 var (
-	// The plugin waits 3 s for place, whatever the hosts do.
-	placeLimit = 2800 * time.Millisecond
+	// The plugin waits 3 s for the first answer of place, and 10 s once it asks the hosts.
+	placeLimit    = 2800 * time.Millisecond
+	placeAskLimit = 9500 * time.Millisecond
 	// A reserved place that no launch took is free again after this.
 	placeSlotLife = 90 * time.Second
+	// A job whose work only its session takes is ended once no session has read it for this long.
+	attachedUnread = 5 * time.Minute
+	attachedLook   = time.Second
 )
 
 // spawnAsk is one spawn of a task call.
@@ -38,10 +43,14 @@ type placeAsk struct {
 	// running is the number of subagents the asking session has on this machine.
 	running int
 	spawns  []spawnAsk
+	// askHosts says the caller waits long enough for the hosts to be asked.
+	askHosts bool
 }
 
 type placeAnswer struct {
 	Spawns []spawnPlace `json:"spawns"`
+	// AskHosts says that a spawn may leave, so the call is to be made again with ask_hosts.
+	AskHosts bool `json:"ask_hosts,omitempty"`
 	// Reason says why every spawn stays here, when the hosts were not the question.
 	Reason string `json:"reason,omitempty"`
 }
@@ -63,17 +72,22 @@ func handlePlace(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 		}
 		ask.spawns = append(ask.spawns, spawnAsk{model: getStringArg(spawn, "model", ""), thinking: getStringArg(spawn, "thinking", "")})
 	}
-	ctx, cancel := context.WithTimeout(ctx, placeLimit)
+	ask.askHosts, _ = args["ask_hosts"].(bool)
+	limit := placeLimit
+	if ask.askHosts {
+		limit = placeAskLimit
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	answer, err := globalStore.placeSpawns(ctx, ask)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	return jsonToolResult(map[string]any{"spawns": answer.Spawns, "reason": answer.Reason})
+	return jsonToolResult(map[string]any{"spawns": answer.Spawns, "reason": answer.Reason, "ask_hosts": answer.AskHosts})
 }
 
 // placeSpawns says for each spawn whether it stays on this machine or takes a reserved place on a
-// host. Hosts are only asked when at least one spawn may leave.
+// host. Hosts are only asked when at least one spawn may leave, and the caller said it waits.
 func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, error) {
 	answer := placeAnswer{Spawns: make([]spawnPlace, len(ask.spawns))}
 	stay := func(format string, args ...any) (placeAnswer, error) {
@@ -119,6 +133,18 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	}
 	p := s.placing()
 	here := localMachineName()
+	hosts, all := map[string]*remoteMachine{}, map[string]*remoteMachine{}
+	for alias, target := range targets {
+		if !placeableHost(alias, target) {
+			continue
+		}
+		all[alias] = &target
+		if visible(alias) {
+			hosts[alias] = &target
+		}
+	}
+	// Also for spawns that stay: CPU only counts once it has been measured for a while.
+	p.sample(all)
 	var moving []int
 	if mode == offloadRemoteFirst {
 		for i := range ask.spawns {
@@ -126,7 +152,7 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 		}
 	} else {
 		local := hostCandidate{Machine: here, Limits: config.machines[here].Limits, History: p.loads.of(here)}
-		if _, ok := local.History.latest(time.Now()); !ok {
+		if !local.History.fresh(time.Now()) {
 			if load, err := measureLocalLoad(ctx); err == nil {
 				p.loads.record(here, load)
 				local.History = p.loads.of(here)
@@ -155,33 +181,33 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	if len(moving) == 0 {
 		return answer, nil
 	}
-	hosts, all := map[string]*remoteMachine{}, map[string]*remoteMachine{}
-	for alias, target := range targets {
-		if !placeableHost(alias, target) {
-			continue
-		}
-		all[alias] = &target
-		if visible(alias) {
-			hosts[alias] = &target
-		}
-	}
 	if len(hosts) == 0 {
 		return stay("machines.json has no SSH omp host")
 	}
-	needs, commonRoot, err := placeNeeds(ctx, cwd, commonDir, private)
+	repo, commonRoot, err := placeConfig(ctx, cwd, commonDir, private)
 	if err != nil {
 		return answer, err
 	}
+	if repo.Land == "branch" {
+		return stay(`"land" is "branch", so no work may reach the folder`)
+	}
+	if !ask.askHosts {
+		answer.AskHosts = true
+		return answer, nil
+	}
+	needs := repo.Needs
 	hub, err := hubID()
 	if err != nil {
 		return answer, fmt.Errorf("cannot read this hub's id: %w", err)
 	}
-	first := ask.spawns[moving[0]]
-	spec := jobSpec{Caller: ask.caller, CWD: commonRoot, RootSessionID: ask.session, RawModel: first.model, Thinking: first.thinking,
-		HostDown: hostDownSkip, Sync: &syncSpec{}}
 	aliases := slices.Sorted(maps.Keys(hosts))
 	// The probes outlive this answer, so that what they learn is there for the next call.
-	var candidates []hostCandidate
+	// Each spawn goes by its own model.
+	candidates := map[spawnAsk][]hostCandidate{}
+	for _, i := range moving {
+		candidates[ask.spawns[i]] = nil
+	}
+	wanted := slices.Collect(maps.Keys(candidates))
 	done := make(chan struct{})
 	p.mu.Lock()
 	if p.ctx.Err() != nil {
@@ -195,9 +221,24 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 		defer close(done)
 		probing, cancel := context.WithTimeout(p.ctx, placementProbeLimit)
 		defer cancel()
-		candidates, _ = p.probeAll(probing, s.placementAsk(probing, spec, needs, syncRepoKey(hub, commonDir)), config, aliases, targets)
+		var models sync.WaitGroup
+		var mu sync.Mutex
+		for _, spawn := range wanted {
+			models.Add(1)
+			go func() {
+				defer models.Done()
+				spec := jobSpec{Caller: ask.caller, CWD: commonRoot, RootSessionID: ask.session, RawModel: spawn.model, Thinking: spawn.thinking,
+					HostDown: hostDownSkip, Sync: &syncSpec{}}
+				question := s.placementAsk(probing, spec, needs, syncRepoKey(hub, commonDir))
+				question.cached = true
+				found, _ := p.probeAll(probing, question, config, aliases, targets)
+				mu.Lock()
+				candidates[spawn] = found
+				mu.Unlock()
+			}()
+		}
+		models.Wait()
 	}()
-	p.sample(all)
 	select {
 	case <-done:
 	case <-ctx.Done():
@@ -205,7 +246,7 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	}
 	for _, i := range moving {
 		slot, cancel := context.WithTimeout(context.Background(), placeSlotLife)
-		chosen, reserved := p.slots.reserve(slot, placementRequest{Needs: needs}, candidates, config.groups, s.runningAgents, time.Now())
+		chosen, reserved := p.slots.reserve(slot, placementRequest{Needs: needs}, candidates[ask.spawns[i]], config.groups, s.runningAgents, time.Now())
 		if reserved == nil {
 			cancel()
 			log.Printf("place: no host takes a spawn: %v", noHostFits(chosen))
@@ -216,21 +257,48 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	return answer, nil
 }
 
-// placeNeeds is what a host must have for this repository, read from the files of HEAD.
-func placeNeeds(ctx context.Context, cwd, commonDir string, private *configKeys) ([]string, string, error) {
+// placeConfig is the repository's config as the files of HEAD and the private entry give it.
+func placeConfig(ctx context.Context, cwd, commonDir string, private *configKeys) (*repoConfig, string, error) {
 	root, err := gitOutput(ctx, cwd, nil, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return nil, "", err
 	}
 	head, err := gitCommit(ctx, root, "HEAD")
 	if err != nil || head == "" {
-		return private.needs, root, err
+		return &repoConfig{Needs: private.needs}, root, err
 	}
 	repo, err := loadRepoConfig(ctx, &repoSnapshot{Root: root, CommonDir: commonDir, Base: head}, "")
-	if err != nil {
-		return nil, "", err
-	}
-	return repo.Needs, root, nil
+	return repo, root, err
+}
+
+// endUnread cancels an attached job that no session has read for attachedUnread while its agent is
+// still to finish: nothing would take its work.
+func (s *JobStore) endUnread(j *Job) {
+	goSync(func() {
+		since := time.Now()
+		tick := time.NewTicker(attachedLook)
+		defer tick.Stop()
+		for range tick.C {
+			j.mu.RLock()
+			over, finished, seen := j.Status != "running", j.Sync.Pending != nil, j.Sync.seen
+			j.mu.RUnlock()
+			switch {
+			case over:
+				return
+			case finished:
+				since = time.Now()
+				continue
+			case seen.After(since):
+				since = seen
+			}
+			if time.Since(since) < attachedUnread {
+				continue
+			}
+			s.addWarning(j, fmt.Sprintf("No session read this job for %s, so it was ended.", attachedUnread))
+			s.cancelSyncJob(j)
+			return
+		}
+	})
 }
 
 type offeredSlot struct {

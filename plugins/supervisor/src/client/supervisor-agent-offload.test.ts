@@ -83,7 +83,7 @@ function hubPlacing(spawns: object[], more: Hub = () => undefined): Hub {
     : { job_id: args.job_id, status: "done" });
 }
 
-async function harness(hub: Hub, { context = {}, settings = {}, entries = [] as unknown[] } = {}) {
+async function harness(hub: Hub, { context = {}, settings = {}, entries = [] as unknown[], api = undefined as undefined | ((path: string, body: any) => object) } = {}) {
   const calls: Call[] = [], hooks = new Map(), started: { spec: any; run: any; id: string }[] = [], sent: any[] = [];
   const pi = {
     on: (event: string, fn: unknown) => hooks.set(event, fn), getSessionName: () => "offload", registerCommand(name: string, spec: any) { hooks.set(`command:${name}`, spec.handler); },
@@ -93,11 +93,13 @@ async function harness(hub: Hub, { context = {}, settings = {}, entries = [] as 
     sendUserMessage() {}, sendMessage: (message: unknown) => sent.push(message), appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
   };
   globalThis.fetch = (async (url: string, options: RequestInit = {}) => {
-    if (!new URL(url).pathname.endsWith("/mcp")) return Response.json({ deliveries: [] });
+    const { pathname } = new URL(url);
+    if (!pathname.endsWith("/mcp")) return Response.json(api ? api(pathname, options.body ? JSON.parse(String(options.body)) : undefined) : { deliveries: [] });
     const body = JSON.parse(String(options.body));
     const name = body.params?.name, args = body.params?.arguments ?? {};
     calls.push({ name, args });
-    const out = await hub(name, args, options.signal!);
+    const out: any = await Promise.race([hub(name, args, options.signal!), new Promise((_, reject) => options.signal!.addEventListener("abort", () => reject(options.signal!.reason)))]);
+    if (out?.isError) return Response.json({ jsonrpc: "2.0", id: body.id, result: { isError: true, content: [{ type: "text", text: out.isError }] } });
     return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify(out) }] } });
   }) as unknown as typeof fetch;
   supervisorAgent(pi);
@@ -242,17 +244,134 @@ test("a launch the hub refuses leaves the spawn in the call", async () => {
   expect(answer.input.tasks.map((item: any) => item.name)).toEqual(["Two"]);
 });
 
-test("a launch slower than the hook may wait runs here, and the job the hub starts later is stopped", async () => {
-  let accept!: () => void;
-  const late = new Promise<void>(resolve => { accept = resolve; });
-  const h = await harness(hubPlacing([there()], (name) => name === "run" ? late.then(() => ({ job_id: "sub_late", status: "running" })) : undefined),
+test("a launch slower than the hook may wait is given up by its key and runs here", async () => {
+  const h = await harness(hubPlacing([there()], (name) => name === "run" ? new Promise(() => {}) : undefined),
     { settings: { "extensionHandlers.toolCallTimeoutMs": 3300 } });
   await unchanged(h, batch({ name: "Slow", agent: "task", task: "w", solutionSpace: "x" }));
-  expect(h.sent("cancel")).toEqual([]);
-  accept();
-  for (let i = 0; i < 100 && !h.sent("cancel").length; i++) await Bun.sleep(10);
-  expect(h.sent("cancel")).toEqual([{ job_id: "sub_late", caller_session_id: "sess-offload", caller_root_session_id: "sess-offload" }]);
+  const [run] = h.sent("run");
+  expect(run.idempotency_key).toStartWith("offload:");
+  expect(h.sent("cancel")).toEqual([{ idempotency_key: run.idempotency_key, caller_session_id: "sess-offload", caller_root_session_id: "sess-offload" }]);
   expect(h.started).toEqual([]);
+});
+
+test("an answer without a job is given up by the spawn's own key", async () => {
+  for (const unclear of [{ isError: "hub broke" }, { status: "running" }, { throw: true }]) {
+    const h = await harness(hubPlacing([there(1), there(2), here], (name, args) => {
+      if (name !== "run" || args.title !== "Two") return undefined;
+      if ("throw" in unclear) throw new Error("reset");
+      return unclear;
+    }));
+    const { answer } = await h.task(batch());
+    expect(answer.input.tasks.map((item: any) => item.name)).toEqual(["Two", "Three"]);
+    const keys = h.sent("run").map(args => args.idempotency_key);
+    expect(new Set(keys).size).toBe(2);
+    expect(h.sent("cancel").map(args => args.idempotency_key)).toEqual([h.sent("run").find(args => args.title === "Two")!.idempotency_key]);
+  }
+});
+
+test("the same spawn of another session, folder or call has another key", async () => {
+  const keys = new Set<string>();
+  for (const [session, id] of [["a", 1], ["b", 1], ["a", 2]] as const) {
+    const h = await harness(hubPlacing([there()]), { context: { sessionManager: { getSessionId: () => session, getEntries: () => [], ensureOnDisk: async () => {} } } });
+    if (id === 2) await h.task({ context: "c", tasks: [] });
+    await h.task(batch({ name: "One", agent: "task", task: "w", solutionSpace: "x" }));
+    keys.add(h.sent("run")[0].idempotency_key);
+  }
+  expect(keys.size).toBe(3);
+});
+
+test("Esc before the hosts are asked, before the launch or after it leaves nothing running", async () => {
+  for (const at of ["place", "definition", "run"] as const) {
+    let h: Awaited<ReturnType<typeof harness>>;
+    const esc = () => h.hooks.get("agent_end")({ messages: [] });
+    h = await harness(hubPlacing([there(1), there(2), there(3)], (name) => {
+      if (name === at) esc();
+      return undefined;
+    }), at === "definition" ? { context: { sessionManager: { getSessionId: () => "sess-offload", getEntries: () => [], ensureOnDisk: async () => esc() } } } : {});
+    await h.task(batch());
+    expect({ at, place: h.sent("place").length, run: h.sent("run").length, started: h.started.length })
+      .toEqual({ at, place: at === "definition" ? 0 : 1, run: at === "run" ? 1 : 0, started: 0 });
+    expect(h.sent("cancel").map(args => args.idempotency_key)).toEqual(h.sent("run").map(args => args.idempotency_key));
+  }
+});
+
+test("a repeat is refused only while its agents run or ended well, and only in its own session and folder", async () => {
+  let status = "running", session = "first";
+  const h = await harness(hubPlacing([there(1)], (name, args) => name === "events" ? { job_id: args.job_id, ...page(status) }
+    : name === "result" ? { status, report: "r" } : undefined),
+    { context: { sessionManager: { getSessionId: () => session, getEntries: () => [], ensureOnDisk: async () => {} } } });
+  const one = () => h.task(batch({ name: "One", agent: "task", task: "w", solutionSpace: "x" }));
+  await one();
+  session = "second";
+  await one();
+  expect(h.sent("run")).toHaveLength(2);
+  h.ctx.cwd = join(repo, "sub");
+  mkdirSync(h.ctx.cwd);
+  await one();
+  expect(h.sent("run")).toHaveLength(3);
+  status = "done";
+  await h.started[2].run(signal());
+  await one();
+  expect(h.sent("run")).toHaveLength(3);
+  status = "canceled";
+  await h.started[1].run(signal()).catch(() => {});
+  h.ctx.cwd = repo;
+  await one();
+  expect(h.sent("run")).toHaveLength(4);
+});
+
+test("of two identical calls at once only the first launches", async () => {
+  const h = await harness(hubPlacing([there(1)], (name) => name === "run" ? Bun.sleep(50).then(() => ({ job_id: "sub_1", status: "running" })) : undefined));
+  const input = () => batch({ name: "One", agent: "task", task: "w", solutionSpace: "x" });
+  const [first, second] = await Promise.all([h.task(input()), h.task(input())]);
+  expect(h.sent("run")).toHaveLength(1);
+  expect(second.answer).toEqual(first.answer);
+  expect(first.answer.block).toBe(true);
+});
+
+test("hosts are asked with more time only when the hub says a spawn may leave", async () => {
+  const h = await harness(hubPlacing([], (name, args) => name !== "place" ? undefined
+    : args.ask_hosts ? Bun.sleep(3400).then(() => ({ spawns: [there()] })) : { spawns: [here], ask_hosts: true }));
+  const { answer } = await h.task(batch({ name: "One", agent: "task", task: "w", solutionSpace: "x" }));
+  expect(h.sent("place").map(args => args.ask_hosts)).toEqual([undefined, true]);
+  expect(answer.block).toBe(true);
+  const settled = await harness(hubPlacing([here]));
+  await unchanged(settled, batch({ name: "One", agent: "task", task: "w", solutionSpace: "x" }));
+  expect(settled.sent("place")).toHaveLength(1);
+}, 10000);
+
+test("a handler limit too short to answer in leaves the call alone, and a short one bounds the wait", async () => {
+  const none = await harness(hubPlacing([there()]), { settings: { "extensionHandlers.toolCallTimeoutMs": 2000 } });
+  await unchanged(none, batch({ name: "One", agent: "task", task: "w", solutionSpace: "x" }));
+  expect(none.calls).toEqual([]);
+  const short = await harness(hubPlacing([there()], (name) => name === "place" ? new Promise(() => {}) : undefined), { settings: { "extensionHandlers.toolCallTimeoutMs": 3400 } });
+  const before = Date.now();
+  await unchanged(short, batch({ name: "One", agent: "task", task: "w", solutionSpace: "x" }));
+  expect(Date.now() - before).toBeLessThan(1500);
+});
+
+test("spawns an earlier call leaves here count until that call has its result", async () => {
+  const h = await harness(hubPlacing([here]));
+  const running = () => h.sent("place").map(args => args.running);
+  const one = (task: string) => batch({ name: "One", agent: "task", task, solutionSpace: "x" });
+  const first = await h.task(one("a"));
+  await h.task(one("b"));
+  await h.hooks.get("tool_result")({ toolName: "task", toolCallId: first.id, content: [] });
+  await h.task(one("c"));
+  await h.hooks.get("agent_end")({ messages: [] });
+  await h.task(one("d"));
+  expect(running()).toEqual([1, 2, 2, 1]);
+});
+
+test("the heartbeat reports the session's running subagents", async () => {
+  const beats: any[] = [], timers: (() => Promise<void>)[] = [];
+  await harness(hubPlacing([]), { context: { setInterval: (fn: any) => timers.push(fn), setTimeout: () => 0 }, api: (path: string, body: any) => {
+    if (path.endsWith("/register")) return { agent_id: "ag_1", agent_token: "t" };
+    if (path.endsWith("/heartbeat")) beats.push(body);
+    return {};
+  } });
+  await timers.at(-1)!();
+  expect(beats.map(body => body.subagents)).toEqual([1]);
 });
 
 test("moved spawns of a wave deliver together", async () => {

@@ -43,6 +43,7 @@ type placer struct {
 	sampled  map[string]*remoteMachine
 	busy     map[string]bool
 	offered  map[string]offeredSlot
+	facts    map[string]hostFact
 	until    time.Time
 	sampling bool
 }
@@ -300,7 +301,9 @@ type placementAsk struct {
 	hubRoles  map[string]string
 	hubServes func() map[string]bool
 	// agent says that the job runs as an agent, which the launcher must support.
-	agent   bool
+	agent bool
+	// cached takes what a host said a while ago, for an asker that cannot wait; a launch asks.
+	cached  bool
 	skipped func(string) bool
 }
 
@@ -588,8 +591,12 @@ func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMach
 	var calls sync.WaitGroup
 	var loadErr, haveErr, modelErr error
 	calls.Add(3)
+	key := helloKey(c.Machine, target)
 	go func() {
 		defer calls.Done()
+		if ask.cached && p.loads.of(c.Machine).fresh(time.Now()) {
+			return
+		}
 		var load hostLoad
 		if load, loadErr = hostLoadOf(ctx, target); loadErr == nil {
 			p.loads.record(c.Machine, load)
@@ -599,12 +606,15 @@ func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMach
 		defer calls.Done()
 		// Only a preference: a host that cannot say is taken to hold nothing.
 		var commits []string
-		commits, haveErr = hostHave(ctx, target, ask.repoKey)
+		commits, haveErr = cachedFact(p, ask.cached, "have\x00"+key+"\x00"+ask.repoKey, func() ([]string, error) { return hostHave(ctx, target, ask.repoKey) })
 		c.HasRepo = haveErr == nil && len(commits) > 0
 	}()
 	go func() {
 		defer calls.Done()
-		c.NoModel, modelErr = hostModelRefusal(ctx, target, want, ask.hubRoles, ask.hubServes)
+		access := func(ctx context.Context, target *remoteMachine, models []string) ([]string, error) {
+			return cachedFact(p, ask.cached, "access\x00"+key+"\x00"+strings.Join(models, "\x00"), func() ([]string, error) { return hostModelAccess(ctx, target, models) })
+		}
+		c.NoModel, modelErr = hostModelRefusal(ctx, target, want, ask.hubRoles, ask.hubServes, access)
 	}()
 	calls.Wait()
 	// Our own limit running out on one question says nothing about a host that answered another.
@@ -619,6 +629,31 @@ func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMach
 		}
 	}
 	return hello
+}
+
+type hostFact struct {
+	value any
+	at    time.Time
+}
+
+// cachedFact asks a host, or with use takes what it answered within hostToolsTTL.
+func cachedFact[T any](p *placer, use bool, key string, ask func() (T, error)) (T, error) {
+	p.mu.Lock()
+	known, ok := p.facts[key]
+	p.mu.Unlock()
+	if use && ok && time.Since(known.at) < hostToolsTTL {
+		return known.value.(T), nil
+	}
+	value, err := ask()
+	if err == nil {
+		p.mu.Lock()
+		if p.facts == nil {
+			p.facts = map[string]hostFact{}
+		}
+		p.facts[key] = hostFact{value, time.Now()}
+		p.mu.Unlock()
+	}
+	return value, err
 }
 
 // hostAway reports that no answer came from the host, unlike an answer that was an error.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,9 +14,9 @@ import (
 func newOffloadEnv(t *testing.T) *placeEnv {
 	t.Helper()
 	e := newPlaceEnv(t)
-	oldLimit, oldLife, oldAgents := placeLimit, placeSlotLife, globalAgents
-	t.Cleanup(func() { placeLimit, placeSlotLife, globalAgents = oldLimit, oldLife, oldAgents })
-	placeLimit, globalAgents = 20*time.Second, nil
+	oldLimit, oldAsk, oldLife, oldAgents := placeLimit, placeAskLimit, placeSlotLife, globalAgents
+	t.Cleanup(func() { placeLimit, placeAskLimit, placeSlotLife, globalAgents = oldLimit, oldAsk, oldLife, oldAgents })
+	placeLimit, placeAskLimit, globalAgents = 20*time.Second, 20*time.Second, nil
 	e.private["local"] = map[string]any{"limits": map[string]any{"agents": 1, "min_free_mb": 0, "max_cpu_percent": 100}}
 	e.entry(nil)
 	return e
@@ -37,7 +38,7 @@ func (e *placeEnv) place(n, running int, extra map[string]any) ([]string, []stri
 	for i := range spawns {
 		spawns[i] = map[string]any{}
 	}
-	args := map[string]any{"cwd": e.repo, "spawns": spawns, "running": float64(running), "caller_root_session_id": "parent"}
+	args := map[string]any{"cwd": e.repo, "spawns": spawns, "running": float64(running), "caller_root_session_id": "parent", "ask_hosts": true}
 	for key, value := range extra {
 		args[key] = value
 	}
@@ -189,7 +190,7 @@ func TestPlaceMovesWhenThisMachineIsLowOnMemory(t *testing.T) {
 func TestPlaceAnswersInTimeWhenHostsDoNot(t *testing.T) {
 	e := newOffloadEnv(t)
 	e.entry(map[string]any{"offload": "remote_first"})
-	placeLimit = 500 * time.Millisecond
+	placeAskLimit = 500 * time.Millisecond
 	e.cut("hello", "hang")
 	started := time.Now()
 	machines, _ := e.place(1, 0, nil)
@@ -218,4 +219,108 @@ func TestOffloadModeIsTheUsersToSet(t *testing.T) {
 	if err := os.Remove(filepath.Join(e.repo, ".omp-supervisor.json")); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// askHosts is one call of place with ask_hosts set as given.
+func (e *placeEnv) askHosts(more bool, models ...string) map[string]any {
+	e.t.Helper()
+	var spawns []any
+	for _, model := range models {
+		spawns = append(spawns, map[string]any{"model": model})
+	}
+	res, out := callTool(e.t, handlePlace, map[string]any{"cwd": e.repo, "spawns": spawns, "ask_hosts": more})
+	if res.IsError {
+		e.t.Fatalf("place: %v", out["__error_text"])
+	}
+	return out
+}
+
+func placedOn(out map[string]any) string {
+	var machines []string
+	for _, item := range out["spawns"].([]any) {
+		machine, _ := item.(map[string]any)["machine"].(string)
+		machines = append(machines, machine)
+	}
+	return strings.Join(machines, ",")
+}
+
+func TestPlaceAsksNoHostUntilTheCallerSaysItWaits(t *testing.T) {
+	e := newOffloadEnv(t)
+	e.entry(map[string]any{"offload": "remote_first"})
+	if out := e.askHosts(false, ""); out["ask_hosts"] != true || placedOn(out) != "" || e.ops("hello") != 0 {
+		t.Fatalf("%v, %d hellos", out, e.ops("hello"))
+	}
+	e.entry(nil)
+	if out := e.askHosts(false, ""); out["ask_hosts"] == true || placedOn(out) != "" {
+		t.Fatalf("a spawn with room here: %v", out)
+	}
+}
+
+func TestPlaceTakesWhatAHostSaidAWhileAgo(t *testing.T) {
+	e := newOffloadEnv(t)
+	e.entry(map[string]any{"offload": "remote_first"})
+	asked := func() map[string]int {
+		counts := map[string]int{}
+		for _, op := range []string{"hello", "host_load", "sync_have", "model_access"} {
+			counts[op] = e.ops(op)
+		}
+		return counts
+	}
+	if got := placedOn(e.askHosts(true, placeModel)); got != e.host.Alias {
+		t.Fatalf("placed %q", got)
+	}
+	first := asked()
+	if got := placedOn(e.askHosts(true, placeModel)); got != e.host.Alias {
+		t.Fatalf("placed %q", got)
+	}
+	if second := asked(); !maps.Equal(first, second) || first["model_access"] != 1 || first["host_load"] != 1 {
+		t.Fatalf("asked %v, then %v", first, second)
+	}
+}
+
+func TestPlaceGoesByEachSpawnsOwnModel(t *testing.T) {
+	e := newOffloadEnv(t)
+	e.entry(map[string]any{"offload": "remote_first"})
+	e.addHost("other", nil, "openai/only-there")
+	if got := placedOn(e.askHosts(true, placeModel, "openai/only-there", "openai/nowhere")); got != e.host.Alias+",other," {
+		t.Fatalf("placed %q", got)
+	}
+}
+
+func TestPlaceMeasuresThisMachineAlsoWhileSpawnsStay(t *testing.T) {
+	e := newOffloadEnv(t)
+	placementSampleEvery = 50 * time.Millisecond
+	if got := placedOn(e.askHosts(false, "")); got != "" {
+		t.Fatalf("placed %q", got)
+	}
+	e.until("this machine to be measured again", func() bool { return len(globalStore.placing().loads.of(localMachineName())) >= 2 })
+}
+
+func TestCommittedLandBranchKeepsSpawnsHereAndRefusesApply(t *testing.T) {
+	e := newOffloadEnv(t)
+	e.entry(map[string]any{"offload": "remote_first"})
+	writeRepoFile(t, e.repo, ".omp-supervisor.json", `{"land": "branch"}`)
+	commitAll(t, e.repo, "config")
+	out := e.askHosts(true, "")
+	if placedOn(out) != "" || !strings.Contains(out["reason"].(string), `"land" is "branch"`) || e.ops("hello") != 0 {
+		t.Fatalf("%v", out)
+	}
+	if res, run := callTool(t, handleRun, e.applyArgs("never")); !res.IsError || !strings.Contains(run["__error_text"].(string), `"land" is "branch"`) {
+		t.Fatalf("run: %v", run)
+	}
+}
+
+func TestPlaceSlotOfALaunchRefusedAtTheDoorIsFreedAtOnce(t *testing.T) {
+	e := newOffloadEnv(t)
+	e.entry(map[string]any{"offload": "remote_first"})
+	e.limit(1)
+	_, slots := e.place(1, 0, nil)
+	args := e.args("never")
+	args["sync"] = map[string]any{"slot": slots[0]}
+	args["max_time"] = "soon"
+	if res, out := callTool(t, handleRun, args); !res.IsError {
+		t.Fatalf("launched: %v", out)
+	}
+	machines, _ := e.place(1, 0, nil)
+	e.expect([]string{e.host.Alias}, machines)
 }

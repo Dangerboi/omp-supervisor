@@ -1523,6 +1523,10 @@ function onHubMachine(endpoint) {
 
 const OFFLOAD_WINDOW_MS = 10 * 60 * 1000;
 const PLACE_TIMEOUT_MS = 3000;
+const PLACE_ASK_TIMEOUT_MS = 10000;
+const REVOKE_TIMEOUT_MS = 2000;
+// How long spawns of a call without a result still count as about to run here.
+const STAYING_MS = 60000;
 const OFFLOAD_LAUNCH_MS = 60000;
 // omp's own limit for a tool_call handler, past which it blocks the call.
 const TOOL_CALL_HANDLER_MS = 30000;
@@ -1584,10 +1588,16 @@ async function taskNeedsApproval(pi, ctx, input) {
     return resolved.policy !== "allow";
 }
 
-async function runningSubagents() {
+// Loaded once, so that a heartbeat can count without waiting.
+let agentRegistry;
+async function loadAgentRegistry() {
     try {
-        const { AgentRegistry } = await import("@oh-my-pi/pi-coding-agent/registry/agent-registry");
-        return AgentRegistry.global().list().filter(ref => ref.kind === "sub" && ref.status === "running" && !ref.runsElsewhere).length;
+        agentRegistry ??= (await import("@oh-my-pi/pi-coding-agent/registry/agent-registry")).AgentRegistry;
+    } catch { }
+}
+function runningSubagents() {
+    try {
+        return agentRegistry?.global().list().filter(ref => ref.kind === "sub" && ref.status === "running" && !ref.runsElsewhere).length ?? 0;
     } catch {
         return 0;
     }
@@ -1596,106 +1606,186 @@ async function runningSubagents() {
 // Moves the spawns of a `task` call that this machine has no room for to synced jobs, whose work is
 // applied to this folder. Any failure leaves a spawn in the call.
 function createTaskOffload(pi, tracker, pluginTracks) {
-    // Calls whose spawns all moved, so that a repeat starts nothing again.
+    // Calls that are moving, or moved every spawn, by session, folder and input: a repeat starts nothing.
     const moved = new Map();
+    // Spawns that calls leave here and omp has not counted as running yet, by call.
+    const staying = new Map();
     // The result lines of calls that kept a spawn.
     const lines = new Map();
+    // One for each call being looked at: omp gives a handler no signal, but it ends the agent's loop on Esc.
+    const inFlight = new Set();
     const keptHere = new Set();
     const spawnKey = (agent, task) => `${agent || "task"}\0${task}`;
+    const ended = job => {
+        const status = (tracker.lookup(job.jobId) ?? job).finalStatus;
+        return Boolean(status) && completionStatus(status) !== "done";
+    };
+    const stayingBeside = callId => {
+        let count = 0;
+        for (const [id, held] of staying) {
+            if (Date.now() - held.at > STAYING_MS) staying.delete(id);
+            else if (id !== callId) count += held.count;
+        }
+        return count;
+    };
 
-    const place = async (ctx, eligible, sessionId) => {
-        const res = await callSupervisorTool(resolveEndpoint(), "place", {
-            cwd: path.resolve(ctx.cwd || process.cwd()), running: await runningSubagents(), caller_root_session_id: sessionId,
+    // The hub answers at once when nothing has to leave, and says when it has to ask the hosts.
+    const place = async (ctx, callId, eligible, sessionId, deadline, signal) => {
+        await loadAgentRegistry();
+        const args = {
+            cwd: path.resolve(ctx.cwd || process.cwd()), running: runningSubagents() + stayingBeside(callId), caller_root_session_id: sessionId,
             spawns: eligible.map(({ definition }) => ({ model: definition.model, ...(definition.thinking ? { thinking: definition.thinking } : {}) })),
-        }, { timeoutMs: PLACE_TIMEOUT_MS });
-        const answer = res.ok ? parseRecord(res.text) : undefined;
+        };
+        const ask = async (more, limit) => {
+            const timeoutMs = Math.min(limit, deadline - Date.now());
+            if (signal.aborted || timeoutMs <= 0) return undefined;
+            const res = await callSupervisorTool(resolveEndpoint(), "place", { ...args, ...more }, { timeoutMs, signal });
+            return res.ok ? parseRecord(res.text) : undefined;
+        };
+        let answer = await ask({}, PLACE_TIMEOUT_MS);
+        if (answer?.ask_hosts) answer = await ask({ ask_hosts: true }, PLACE_ASK_TIMEOUT_MS);
         return Array.isArray(answer?.spawns) && answer.spawns.length === eligible.length ? answer.spawns : [];
     };
 
-    const launch = async (ctx, event, { item, definition }, target, context, sessionId, deadline, wave) => {
-        const task = [context, item.task].filter(Boolean).join("\n\n");
-        const name = supervisorAgentName(item.name, item.task);
+    // Asks the hub to start one spawn. Without a clear yes, or after Esc, the launch is given up by its
+    // key, so the hub cancels what it starts, and the spawn stays here.
+    const run = async (ctx, event, { item, definition }, target, position, sessionId, deadline, signal) => {
+        const cwd = path.resolve(ctx.cwd || process.cwd());
+        const key = `offload:${createHash("sha256").update(JSON.stringify([sessionId, cwd, event.toolCallId, position])).digest("hex")}`;
+        const caller = { caller_session_id: sessionId, caller_root_session_id: sessionId };
+        const giveUp = () => callSupervisorTool(resolveEndpoint(), "cancel", { idempotency_key: key, ...caller }, { timeoutMs: REVOKE_TIMEOUT_MS });
+        if (signal.aborted) return undefined;
         const answered = callSupervisorTool(resolveEndpoint(), "run", {
-            prompt: task, steerable: true, max_time: REMOTE_JOB_DEFAULT_MAX_TIME, title: name, machine: target.machine,
-            cwd: path.resolve(ctx.cwd || process.cwd()), sync: { land: "apply", attached: true, slot: target.slot, agent: definition },
+            prompt: [event.input.context, item.task].filter(Boolean).join("\n\n"), steerable: true, max_time: REMOTE_JOB_DEFAULT_MAX_TIME,
+            title: supervisorAgentName(item.name, item.task), machine: target.machine, idempotency_key: key,
+            cwd, sync: { land: "apply", attached: true, slot: target.slot, agent: definition },
             parent_session_id: sessionId, root_session_id: sessionId, parent_agent_id: ctx.agent?.id || "Main", parent_tool_call_id: event.toolCallId,
             caller_model_policy: ompCallerModelPolicy(ctx),
         }, { timeoutMs: SYNC_SPAWN_TIMEOUT_MS });
-        const receiptOf = res => {
-            const receipt = res?.ok ? parseRecord(res.text) : undefined;
-            return String(receipt?.job_id || "").startsWith("sub_") ? receipt : undefined;
-        };
-        let timer;
-        const res = await Promise.race([answered, new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now())); })]);
+        let timer, stop;
+        const res = await Promise.race([answered, new Promise(resolve => {
+            timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+            stop = resolve;
+            signal.addEventListener("abort", stop, { once: true });
+        })]);
         clearTimeout(timer);
-        if (!res) {
-            // The spawn runs here, so a job the hub still starts is stopped again.
-            void answered.then(late => {
-                const receipt = receiptOf(late);
-                if (receipt) return callSupervisorTool(resolveEndpoint(), "cancel", { job_id: receipt.job_id, caller_session_id: sessionId, caller_root_session_id: sessionId });
-            });
+        signal.removeEventListener("abort", stop);
+        const receipt = res?.ok ? parseRecord(res.text) : undefined;
+        if (signal.aborted || !String(receipt?.job_id || "").startsWith("sub_")) {
+            await giveUp();
             return undefined;
         }
-        const receipt = receiptOf(res);
-        if (!receipt) return undefined;
+        return { item, target, receipt, giveUp };
+    };
+
+    const adopt = async (ctx, event, { item, target, receipt }, sessionId) => {
+        const name = supervisorAgentName(item.name, item.task);
         const job = await tracker.adopt({
             jobId: receipt.job_id, name, machine: receipt.machine || target.machine, model: receipt.model_resolved || receipt.model,
             thinking: receipt.thinking, startedAt: Date.now(), offload: sessionId, agent: item.agent || "task", assignment: item.task,
-            phase: phaseName(receipt.sync), ...(wave ? { wave } : {}),
+            phase: phaseName(receipt.sync), ...((item.wake ?? event.input.wake) === "all" ? { wave: event.toolCallId } : {}),
         }, ctx);
-        return { item, jobId: job.jobId, id: job.agentId || job.jobId, machine: job.machine };
+        return { item, job };
     };
 
-    const offload = async (event, ctx) => {
+    // Returns the hook's answer, and what a repeat of this call is told once every spawn has moved.
+    const move = async (ctx, event, spawns, eligible, sessionId, deadline, signal, entry) => {
+        const places = await place(ctx, event.toolCallId, eligible, sessionId, deadline, signal);
+        const accepted = (await Promise.all(places.map((target, i) => target?.machine && target.slot
+            ? run(ctx, event, eligible[i], target, i, sessionId, deadline, signal).catch(() => undefined)
+            : undefined))).filter(Boolean);
+        if (signal.aborted) {
+            await Promise.all(accepted.map(launch => launch.giveUp()));
+            return {};
+        }
+        const started = await Promise.all(accepted.map(launch => adopt(ctx, event, launch, sessionId)));
+        entry.jobs.push(...started.map(({ job }) => job));
+        if (!started.length) return {};
+        const named = ({ job }) => `${job.agentId || job.jobId} on ${job.machine}`;
+        if (started.length === spawns.length) {
+            const reason = `Started on other hosts: ${started.map(named).join(", ")}. These agents are running now; do not start them again. Read one with history://<id>, stop it like any subagent; its result arrives on its own, so end your turn or call \`wait\` once nothing else is left. Its edits are applied to your folder as uncommitted changes when it finishes.`;
+            return { left: 0, reason, answer: { block: true, reason } };
+        }
+        lines.set(event.toolCallId, started.map(job => `Started on another host: ${named(job)}.`).join("\n"));
+        const gone = new Set(started.map(({ item }) => item));
+        const left = spawns.filter(item => !gone.has(item));
+        return { left: left.length, answer: { input: { ...event.input, tasks: left } } };
+    };
+
+    const offload = async (event, ctx, signal) => {
         const input = event.input;
         if (ctx.agent?.kind === "sub" || process.env.OMP_SUPERVISOR_CHILD || !pluginTracks() || typeof ctx.startAgent !== "function") return;
+        const deadline = Date.now() + Math.min(OFFLOAD_LAUNCH_MS, toolCallBudget(pi));
+        // Too short a handler limit, which omp would answer by blocking the call.
+        if (deadline <= Date.now()) return;
         if (!(await offloadEntry(ctx.cwd || process.cwd()))) return;
         const endpoint = resolveEndpoint();
         if (!onHubMachine(endpoint) || !endpoint.mcpToken) return;
-        const key = canonical(input);
-        const earlier = moved.get(key);
-        if (earlier && Date.now() - earlier.at < OFFLOAD_WINDOW_MS) return { block: true, reason: earlier.reason };
         if (ctx.sessionModes?.getState?.()?.plan?.status === "active") return;
         const spawns = taskSpawns(input);
         if (!spawns) return;
-        const deadline = Date.now() + Math.min(OFFLOAD_LAUNCH_MS, toolCallBudget(pi));
-        if (await taskNeedsApproval(pi, ctx, input)) return;
+        const sessionId = ctx.sessionManager?.getSessionId?.() || "";
+        if (!sessionId || await taskNeedsApproval(pi, ctx, input)) return;
         const eligible = [];
         for (const item of spawns) {
             if (needsThisMachine(item) || keptHere.has(spawnKey(item.agent, item.task))) continue;
             const found = await remoteAgentDefinition(pi, ctx, item.agent || "task", {});
             if (!found.error && !found.blocking && !found.structured) eligible.push({ item, ...found });
         }
-        if (!eligible.length) return;
-        const sessionId = ctx.sessionManager?.getSessionId?.() || "";
-        if (!sessionId) return;
+        const stays = count => count ? staying.set(event.toolCallId, { count, at: Date.now() }) : staying.delete(event.toolCallId);
+        if (!eligible.length) {
+            stays(spawns.length);
+            return;
+        }
         try {
             await ctx.sessionManager.ensureOnDisk?.();
         } catch { }
-        const places = await place(ctx, eligible, sessionId);
-        const context = input.context || "";
-        const started = (await Promise.all(places.map((target, i) => target?.machine && target.slot
-            ? launch(ctx, event, eligible[i], target, context, sessionId, deadline, (eligible[i].item.wake ?? input.wake) === "all" ? event.toolCallId : "").catch(() => undefined)
-            : undefined))).filter(Boolean);
-        if (!started.length) return;
-        const where = started.map(job => `${job.id} on ${job.machine}`).join(", ");
-        if (started.length === spawns.length) {
-            const reason = `Started on other hosts: ${where}. These agents are running now; do not start them again. Read one with history://<id>, stop it like any subagent; its result arrives on its own, so end your turn or call \`wait\` once nothing else is left. Its edits are applied to your folder as uncommitted changes when it finishes.`;
-            moved.set(key, { at: Date.now(), reason, jobs: started.map(job => job.jobId) });
-            return { block: true, reason };
+        const key = canonical([sessionId, path.resolve(ctx.cwd || process.cwd()), input]);
+        for (;;) {
+            const earlier = moved.get(key);
+            if (!earlier) break;
+            if (Date.now() - earlier.at < OFFLOAD_WINDOW_MS && !earlier.jobs.some(ended)) {
+                const reason = await earlier.reason;
+                if (reason && !earlier.jobs.some(ended)) return { block: true, reason };
+            }
+            if (moved.get(key) === earlier) moved.delete(key);
         }
-        lines.set(event.toolCallId, started.map(job => `Started on another host: ${job.id} on ${job.machine}.`).join("\n"));
-        const left = new Set(started.map(job => job.item));
-        return { input: { ...input, tasks: spawns.filter(item => !left.has(item)) } };
+        const { promise, resolve } = Promise.withResolvers();
+        const entry = { at: Date.now(), jobs: [], reason: promise };
+        moved.set(key, entry);
+        let done = {};
+        stays(spawns.length);
+        try {
+            done = await move(ctx, event, spawns, eligible, sessionId, deadline, signal, entry);
+        } finally {
+            resolve(done.reason ?? "");
+            if (!done.reason && moved.get(key) === entry) moved.delete(key);
+        }
+        stays(done.left ?? spawns.length);
+        return done.answer;
     };
 
     return {
         // A failing handler would block the call, so every failure leaves it as it is.
-        call: (event, ctx) => offload(event, ctx).catch(error => {
-            pi.logger?.warn?.("Supervisor offload failed; the task call runs as it is", { error: errorMessage(error) });
-            return undefined;
-        }),
+        async call(event, ctx) {
+            const controller = new AbortController();
+            inFlight.add(controller);
+            try {
+                return await offload(event, ctx, controller.signal);
+            } catch (error) {
+                pi.logger?.warn?.("Supervisor offload failed; the task call runs as it is", { error: errorMessage(error) });
+                return undefined;
+            } finally {
+                inFlight.delete(controller);
+            }
+        },
+        // The agent's loop or the session ended: a call still being moved was given up.
+        interrupted() {
+            for (const controller of inFlight) controller.abort();
+            staying.clear();
+        },
         result(event) {
+            staying.delete(event.toolCallId);
             const text = lines.get(event.toolCallId);
             if (!text) return undefined;
             lines.delete(event.toolCallId);
@@ -1704,7 +1794,6 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         // A job that ended before its agent ran: the same spawn stays here from now on.
         unstarted(job) {
             keptHere.add(spawnKey(job.agent, job.assignment));
-            for (const [key, entry] of moved) if (entry.jobs.includes(job.jobId)) moved.delete(key);
         },
     };
 }
@@ -2790,6 +2879,7 @@ export default function supervisorAgent(pi) {
     });
     pi.on("agent_start", () => onTurn(true));
     pi.on("agent_end", event => {
+        offload.interrupted();
         onAgentEnd(event);
         if (event?.willContinue !== true)
             onTurn(false);
@@ -2818,7 +2908,7 @@ export default function supervisorAgent(pi) {
             return { input: { ...input, sender_session_id: sessionId } };
     });
     pi.on("tool_result", event => (event?.toolName === "task" ? offload.result(event) : undefined));
-    pi.on("session_shutdown", async () => { generation++; const released = tracker.release(); tracker.stop(); await Promise.all([released, stopCurrent()]); });
+    pi.on("session_shutdown", async () => { offload.interrupted(); generation++; const released = tracker.release(); tracker.stop(); await Promise.all([released, stopCurrent()]); });
     pi.on("session_start", async (_event, ctx) => {
         const currentGeneration = ++generation;
         await stopCurrent();
@@ -3196,7 +3286,7 @@ export default function supervisorAgent(pi) {
                     await register();
                     return;
                 }
-                const body = { ...identity(), busy: currentBusy(), ttl_seconds: ttlSeconds };
+                const body = { ...identity(), busy: currentBusy(), ttl_seconds: ttlSeconds, subagents: runningSubagents() };
                 if (turnEndedAt)
                     body.turn_ended_at = turnEndedAt;
                 await api("POST", `/api/agents/${encodeURIComponent(id)}/heartbeat`, agentToken, body);
@@ -3265,6 +3355,7 @@ export default function supervisorAgent(pi) {
             timers.add(ctx.setInterval(heartbeat, heartbeatSeconds * 1000));
             schedule(poll, 250);
         };
+        await loadAgentRegistry();
         let registrationWait;
         await Promise.race([start(), new Promise(resolve => { registrationWait = setTimeout(resolve, SESSION_START_REGISTRATION_WAIT_MS); })]);
         clearTimeout(registrationWait);

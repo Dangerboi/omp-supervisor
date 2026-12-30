@@ -591,6 +591,9 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	}
 	logFile.Close()
 
+	if spec.Sync.Land == landApply && config.Land == "branch" {
+		return nil, fmt.Errorf(`"land" is "branch" for this repository, so no work may be written into the folder; nothing was started`)
+	}
 	land := spec.Sync.Land
 	if config.Land == "branch" {
 		land = config.Land
@@ -667,6 +670,9 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	job.mu.Unlock()
 
 	started = true
+	if job.Sync.Attached {
+		store.endUnread(job)
+	}
 	// The ref is written only once a record names the job, so a killed hub leaves none behind.
 	if err := snap.keep(context.Background()); err != nil {
 		close(launched)
@@ -715,6 +721,9 @@ func continueSyncLater(spec jobSpec, job *Job, limit time.Duration) (*Job, error
 	store.armDeadlineLocked(job)
 	job.mu.Unlock()
 
+	if job.Sync.Attached {
+		store.endUnread(job)
+	}
 	spec.attach = &workerAttach{job: job, logPath: job.LogPath}
 	spec.ctx = ctx
 	goSync(func() {
@@ -1515,6 +1524,9 @@ func (s *JobStore) resumeSyncJobs() {
 	})
 	for _, j := range jobs {
 		j.mu.Lock()
+		if j.Status == "running" && j.Sync.Attached {
+			s.endUnread(j)
+		}
 		if j.proposalPendingLocked() {
 			goSync(func() { s.decideProposal(j) })
 		}
