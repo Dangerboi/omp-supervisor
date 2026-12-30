@@ -596,11 +596,12 @@ type hostListed struct {
 	JobID   string `json:"job_id"`
 	RepoKey string `json:"repo_key"`
 	Created string `json:"created"`
-	Bytes   int64  `json:"bytes"`
+	// Bytes is nil where the host did not measure.
+	Bytes   *int64 `json:"bytes"`
 	Running bool   `json:"running"`
 }
 
-func hostSyncList(ctx context.Context, target *remoteMachine) ([]hostListed, error) {
+func hostSyncList(ctx context.Context, target *remoteMachine, sizes bool) ([]hostListed, error) {
 	const op = "sync_list"
 	hub, err := hubID()
 	if err != nil {
@@ -609,7 +610,8 @@ func hostSyncList(ctx context.Context, target *remoteMachine) ([]hostListed, err
 	request := struct {
 		Op    string `json:"op"`
 		HubID string `json:"hub_id"`
-	}{op, hub}
+		Sizes bool   `json:"sizes"`
+	}{op, hub, sizes}
 	var reply struct {
 		Checkouts []hostListed `json:"checkouts"`
 	}

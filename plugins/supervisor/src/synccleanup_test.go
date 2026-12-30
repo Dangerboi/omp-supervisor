@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,7 @@ process.stdin.on("data", function first(chunk) {
   process.stdin.off("data", first);
   process.stdin.pause();
   const op = JSON.parse(buffered.subarray(0, at)).op || "launch";
+  fs.appendFileSync(path.join(dir, "requests"), buffered.subarray(0, at + 1));
   const gate = path.join(dir, "gate-" + op);
   const pass = () => {
     if (fs.existsSync(gate)) return setTimeout(pass, 10);
@@ -557,5 +559,160 @@ func TestCheckoutTheHubDoesNotKnowIsListedAndKept(t *testing.T) {
 	globalStore.cleanCheckouts()
 	if !e.hasCheckout(forgotten) || e.hasCheckout(known) {
 		t.Fatalf("forgotten=%v known=%v", e.hasCheckout(forgotten), e.hasCheckout(known))
+	}
+}
+
+// uncollected runs a job whose work could not be collected within the limit.
+func (e *syncEnv) uncollected(prompt string) *Job {
+	e.t.Helper()
+	syncCollectLimit = 500 * time.Millisecond
+	e.cut("sync_collect", "connection reset")
+	job := e.run(prompt)
+	view := syncOf(e.t, e.final(job))
+	if view["error"] == nil || view["branch"] != nil {
+		e.t.Fatalf("the work was collected: %v", view)
+	}
+	e.uncut("sync_collect")
+	syncCollectLimit = time.Minute
+	return job
+}
+
+func (e *syncEnv) view(job *Job) map[string]any {
+	e.t.Helper()
+	_, result := callTool(e.t, handleResult, map[string]any{"job_id": job.ID})
+	return syncOf(e.t, result)
+}
+
+func TestCleanerCollectsAFinishedJobWhoseCollectionFailed(t *testing.T) {
+	for name, live := range map[string]bool{"omp ended": false, "omp may still run": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newCleanupEnv(t)
+			job := e.uncollected("[write kept.txt]")
+			job.mu.Lock()
+			job.Sync.HostLive = live
+			job.mu.Unlock()
+			stops := e.ops("job_stop")
+
+			globalStore.cleanCheckouts()
+
+			view := e.view(job)
+			if view["error"] != nil || view["branch"] != "supervisor/"+job.ID || e.branchFile(job, "kept.txt") == "" {
+				t.Fatalf("not collected: %v", view)
+			}
+			if !e.hasCheckout(job) {
+				t.Fatal("a checkout that is not due was removed")
+			}
+			if got := e.ops("job_stop") - stops; (got > 0) != live {
+				t.Errorf("job_stop ran %d times", got)
+			}
+		})
+	}
+}
+
+func TestRemovalRecordsWhatItCollected(t *testing.T) {
+	for name, tc := range map[string]struct {
+		prompt  string
+		changed bool
+	}{"work": {"[write kept.txt]", true}, "nothing": {"hello", false}} {
+		t.Run(name, func(t *testing.T) {
+			e := newCleanupEnv(t)
+			job := e.uncollected(tc.prompt)
+			if tc.changed {
+				// As a collection that fetched the result and failed to make the branch leaves it.
+				job.mu.RLock()
+				st := *job.Sync
+				job.mu.RUnlock()
+				collected, err := collectOnce(context.Background(), job, job.Machine, &st)
+				if err != nil {
+					t.Fatal(err)
+				}
+				syncRepoGit(t, e.repo, "update-ref", "-d", "refs/heads/"+collected.branch)
+			}
+			id := job.ID
+
+			res, out := callTool(t, handleCheckouts, map[string]any{"remove": id})
+
+			if res.IsError {
+				t.Fatalf("remove: %v", out)
+			}
+			view := e.view(job)
+			if view["error"] != nil || view["changed"] != tc.changed {
+				t.Fatalf("view: %v", view)
+			}
+			if branch, _ := view["branch"].(string); (branch != "") != tc.changed {
+				t.Errorf("branch = %q", branch)
+			}
+		})
+	}
+}
+
+func TestCheckoutWhoseRemovalBeganIsRemoved(t *testing.T) {
+	e := newCleanupEnv(t)
+	job := e.finished("[write kept.txt]")
+	ageJob(job, 8)
+	e.cut("sync_collect", `{"type":"error","op":"sync_collect","code":"checkout_removed","message":"its removal has begun"}`)
+
+	globalStore.cleanCheckouts()
+
+	if e.hasCheckout(job) {
+		t.Fatalf("stays: %s", keptReason(job))
+	}
+}
+
+func TestCheckoutDaysSetThePeriod(t *testing.T) {
+	e := newCleanupEnv(t)
+	t.Setenv("SUPERVISOR_CHECKOUT_DAYS", "2")
+	young, old := e.finished("[write a.txt]"), e.finished("[write b.txt]")
+	ageJob(young, 1)
+	ageJob(old, 3)
+
+	globalStore.cleanCheckouts()
+
+	if !e.hasCheckout(young) || e.hasCheckout(old) {
+		t.Fatalf("young kept=%v old kept=%v", e.hasCheckout(young), e.hasCheckout(old))
+	}
+}
+
+func TestCheckoutsOfAHostTheHubHasNoJobForAreListed(t *testing.T) {
+	e := newCleanupEnv(t)
+	job := e.finished("[write a.txt]")
+	globalStore.mu.Lock()
+	delete(globalStore.jobs, job.ID)
+	globalStore.mu.Unlock()
+
+	rows := e.checkouts(map[string]any{})
+
+	if len(rows) != 1 || rows[0]["job_id"] != job.ID || !strings.Contains(fmt.Sprint(rows[0]["stays"]), "no record") {
+		t.Fatalf("rows: %v", rows)
+	}
+}
+
+func TestCheckoutRowOfAContinuedJobNamesItsFolderAndUnmeasuredSize(t *testing.T) {
+	var entry hostListed
+	if err := json.Unmarshal([]byte(`{"job_id":"sub_first","bytes":null}`), &entry); err != nil {
+		t.Fatal(err)
+	}
+	later := &Job{ID: "sub_later", Status: "done", EndTime: time.Now(), Sync: &jobSync{CheckoutID: "sub_first"}}
+
+	data, err := json.Marshal(checkoutRow("host", entry, []*Job{later}))
+
+	if err != nil || !strings.Contains(string(data), `"checkout_id":"sub_first"`) || !strings.Contains(string(data), `"bytes":null`) {
+		t.Errorf("row: %s %v", data, err)
+	}
+}
+
+func TestCleanerAsksForNoSizes(t *testing.T) {
+	e := newCleanupEnv(t)
+	job := e.finished("[write a.txt]")
+	ageJob(job, 8)
+	requests := func() string {
+		data, _ := os.ReadFile(filepath.Join(e.host.Dir, "requests"))
+		return string(data)
+	}
+
+	globalStore.cleanCheckouts()
+
+	if got := requests(); !strings.Contains(got, `"op":"sync_list"`) || !strings.Contains(got, `"sizes":false`) {
+		t.Errorf("requests: %s", got)
 	}
 }

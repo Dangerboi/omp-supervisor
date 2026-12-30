@@ -109,6 +109,11 @@ process.stdin.on("data", function first(chunk) {
     fs.writeFileSync(path.join(dir, "hung-" + op), String(process.pid));
     return setInterval(() => {}, 1000);
   }
+  // A rule that is a JSON line is the host's refusal.
+  if (rule.startsWith("{")) {
+    process.stdout.write(rule + "\n");
+    process.exit(1);
+  }
   if (rule) {
     process.stderr.write(rule + "\n");
     process.exit(255);
@@ -575,6 +580,10 @@ func TestSyncedJobBringsBackACommitItsResultDoesNotReach(t *testing.T) {
 	}
 	if got := syncRepoGit(t, e.repo, "log", "-1", "--format=%s", ref); got != "side-work" {
 		t.Fatalf("extra/1 is %q", got)
+	}
+	warnings, _ := json.Marshal(view["warnings"])
+	if view["extras"] != float64(1) || !strings.Contains(string(warnings), "side-work") {
+		t.Fatalf("extras %v and warnings %s do not tell of the commit", view["extras"], warnings)
 	}
 }
 

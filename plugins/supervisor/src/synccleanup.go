@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -123,7 +124,7 @@ func (s *JobStore) claimCheckout(key checkoutKey, anyAge bool) (jobs []*Job, st 
 	due, stays := newest.removalLocked()
 	switch {
 	case newest.Sync.removing:
-		stays = "the checkout is already being removed"
+		stays = "the checkout is already being removed or collected"
 	case stays == "" && !anyAge && due.After(time.Now()):
 		stays = "the checkout is kept until " + due.UTC().Format(time.RFC3339)
 	}
@@ -150,7 +151,7 @@ func (j *Job) checkoutGoneLocked() error {
 	case st == nil:
 		return nil
 	case st.removing:
-		return fmt.Errorf("the checkout of job %s on %s is being removed right now; send the message again in a minute to see where its work is", j.ID, j.Machine)
+		return fmt.Errorf("the checkout of job %s on %s is being removed, or its work collected, right now; send the message again in a minute to see where its work is", j.ID, j.Machine)
 	case st.Removed.IsZero():
 		return nil
 	}
@@ -178,6 +179,12 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 		err = errors.New("something is still running in the checkout on the host")
 	case present:
 		err = bringBack(target, newest, st)
+		s.recordCollected(jobs)
+		// A removal that began refuses a collection; the work was fetched before it did.
+		var refused *hostError
+		if errors.As(err, &refused) && refused.Code == "checkout_removed" {
+			err = nil
+		}
 	}
 	if err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), checkoutHostLimit)
@@ -242,21 +249,20 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) error {
 	if err != nil {
 		return err
 	}
-	if collected.OnlyHere {
-		return fmt.Errorf("the checkout holds work that cannot be brought back: %s", hostText(strings.Join(collected.Warnings, " ")))
-	}
 	want := collected.Extras
 	// A setup commit alone is not the job's work.
 	if collected.Commit != st.Base && collected.Commit != collected.SetupBase {
 		want = append(slices.Clone(want), collected.Commit)
 	}
 	if collected.Changed {
-		missing, err := unheldCommit(ctx, root, []string{collected.Commit})
-		if err != nil {
-			return err
-		}
-		if missing != "" {
+		// Also where another ref holds the commit: the job names a branch of its own for its result.
+		if branch == "" && (st.ResultBranch == "" || st.Result != collected.Commit) {
 			if branch, err = setResult(ctx, root, j.ID, collected.Commit); err != nil {
+				return err
+			}
+		}
+		if isObjectID(collected.SetupBase) {
+			if _, err := gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+j.ID+"/setup", collected.SetupBase); err != nil {
 				return err
 			}
 		}
@@ -268,11 +274,24 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) error {
 	if missing != "" {
 		return fmt.Errorf("commit %s of the checkout is under no ref in %s", clipText(missing, 80), root)
 	}
-	if branch != "" {
-		changed := collected.Changed
-		j.mu.Lock()
-		j.Sync.Result, j.Sync.ResultBranch, j.Sync.Changed, j.Sync.Error = collected.Commit, branch, &changed, ""
-		j.mu.Unlock()
+	changed := collected.Changed
+	j.mu.Lock()
+	j.Sync.Changed, j.Sync.Extras, j.Sync.Error = &changed, len(collected.Extras), ""
+	j.Sync.SetupBase, j.Sync.Unfinished = collected.SetupBase, collected.Unfinished
+	if changed {
+		j.Sync.Result = collected.Commit
+		if branch != "" {
+			j.Sync.ResultBranch = branch
+		}
+	}
+	for _, warning := range collected.Warnings {
+		if warning = hostText(warning); !slices.Contains(j.Sync.Warnings, warning) {
+			j.Sync.Warnings = append(j.Sync.Warnings, warning)
+		}
+	}
+	j.mu.Unlock()
+	if collected.OnlyHere {
+		return fmt.Errorf("the checkout holds work that cannot be brought back: %s", hostText(strings.Join(collected.Warnings, " ")))
 	}
 	return nil
 }
@@ -302,7 +321,7 @@ func unheldCommit(ctx context.Context, root string, ids []string) (string, error
 }
 
 // listCheckouts asks one host for this hub's checkouts, by job id.
-func listCheckouts(machine string) (*remoteMachine, map[string]hostListed, error) {
+func listCheckouts(machine string, sizes bool) (*remoteMachine, map[string]hostListed, error) {
 	target, err := resolveRemoteMachine(machine)
 	if err != nil {
 		return nil, nil, err
@@ -312,7 +331,7 @@ func listCheckouts(machine string) (*remoteMachine, map[string]hostListed, error
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), checkoutHostLimit)
 	defer cancel()
-	found, err := hostSyncList(ctx, target)
+	found, err := hostSyncList(ctx, target, sizes)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -323,10 +342,11 @@ func listCheckouts(machine string) (*remoteMachine, map[string]hostListed, error
 	return target, listed, nil
 }
 
-// cleanCheckouts removes every checkout that is due, one host at a time. A host with nothing due is
-// not contacted.
+// cleanCheckouts fetches the work of finished jobs whose collection failed, and removes every checkout
+// that is due, one host at a time. A host with nothing to do is not contacted.
 func (s *JobStore) cleanCheckouts() {
 	s.cleanLandCheckouts()
+	s.collectLate()
 	due := map[string][]checkoutKey{}
 	now := time.Now()
 	for key, jobs := range s.checkoutJobs() {
@@ -343,7 +363,7 @@ func (s *JobStore) cleanCheckouts() {
 	}
 	sort.Strings(machines)
 	for _, machine := range machines {
-		target, listed, err := listCheckouts(machine)
+		target, listed, err := listCheckouts(machine, false)
 		if err != nil {
 			log.Printf("checkouts on %s are left for the next run: %v", machine, err)
 			continue
@@ -359,6 +379,81 @@ func (s *JobStore) cleanCheckouts() {
 				break
 			}
 		}
+	}
+}
+
+// collectLate collects once more what could not be collected when its job ended.
+func (s *JobStore) collectLate() {
+	away := map[string]bool{}
+	for key, jobs := range s.checkoutJobs() {
+		newest := jobs[0]
+		newest.mu.RLock()
+		st := newest.Sync
+		failed := newest.Status != "running" && st.Error != "" && st.Checkout != "" && st.Removed.IsZero() && !st.Discard
+		newest.mu.RUnlock()
+		if !failed || away[key.machine] {
+			continue
+		}
+		err := s.collectLateOne(key)
+		if err == nil {
+			continue
+		}
+		log.Printf("job %s: its work is still on %s: %s", key.id, key.machine, sanitizeSecretString(err.Error()))
+		var unreachable *hostUnreachable
+		away[key.machine] = errors.As(err, &unreachable)
+	}
+}
+
+func (s *JobStore) collectLateOne(key checkoutKey) error {
+	// The claim keeps a continuation from starting in the checkout meanwhile.
+	jobs, st, release, err := s.claimCheckout(key, true)
+	if err != nil {
+		return err
+	}
+	defer release()
+	target, err := resolveRemoteMachine(key.machine)
+	if err != nil {
+		return err
+	}
+	if target == nil {
+		return fmt.Errorf("machine %s is no longer configured as a remote host", key.machine)
+	}
+	if st.HostLive {
+		ctx, cancel := context.WithTimeout(context.Background(), checkoutHostLimit)
+		defer cancel()
+		if err := stopLateAgent(ctx, target, st); err != nil {
+			return err
+		}
+		jobs[0].mu.Lock()
+		jobs[0].Sync.HostLive = false
+		jobs[0].mu.Unlock()
+	}
+	err = bringBack(target, jobs[0], st)
+	s.recordCollected(jobs)
+	return err
+}
+
+func stopLateAgent(ctx context.Context, target *remoteMachine, st jobSync) error {
+	return stopHostAgent(ctx, target, st.CheckoutID)
+}
+
+// recordCollected saves the jobs of a checkout after a collection. The newest job's result holds the
+// work of the earlier ones, so their failure to collect is over with its own.
+func (s *JobStore) recordCollected(jobs []*Job) {
+	newest := jobs[0]
+	newest.mu.RLock()
+	collected, branch := newest.Sync.Error == "", newest.Sync.ResultBranch
+	newest.mu.RUnlock()
+	for _, j := range jobs {
+		j.mu.Lock()
+		if collected && j.Sync.Error != "" {
+			j.Sync.Error = ""
+			if j.Sync.ResultBranch == "" {
+				j.Sync.ResultBranch = branch
+			}
+		}
+		j.mu.Unlock()
+		s.save(j)
 	}
 }
 
@@ -392,6 +487,16 @@ func handleCheckouts(ctx context.Context, request mcp.CallToolRequest) (*mcp.Cal
 		}
 		byMachine[key.machine][key.id] = jobs
 	}
+	// A host no job of this hub names may still hold checkouts whose records are gone.
+	targets, err := loadRemoteMachines()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	for machine, target := range targets {
+		if byMachine[machine] == nil && !backendKind(target.Kind) && machine != localMachineName() {
+			byMachine[machine] = nil
+		}
+	}
 	machines := make([]string, 0, len(byMachine))
 	for machine := range byMachine {
 		if checkMachineVisible(ctx, machine) == nil {
@@ -399,23 +504,56 @@ func handleCheckouts(ctx context.Context, request mcp.CallToolRequest) (*mcp.Cal
 		}
 	}
 	sort.Strings(machines)
+	found := make([][]map[string]any, len(machines))
+	var wg sync.WaitGroup
+	for i, machine := range machines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			found[i] = hostCheckoutRows(ctx, machine, byMachine[machine])
+		}()
+	}
+	wg.Wait()
 	rows := []map[string]any{}
-	for _, machine := range machines {
-		_, listed, err := listCheckouts(machine)
-		if err != nil {
-			rows = append(rows, map[string]any{"host": machine, "error": sanitizeSecretString(err.Error())})
-			continue
-		}
-		ids := make([]string, 0, len(listed))
-		for id := range listed {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		for _, id := range ids {
-			rows = append(rows, checkoutRow(machine, listed[id], byMachine[machine][id]))
-		}
+	for _, of := range found {
+		rows = append(rows, of...)
 	}
 	return jsonToolResult(map[string]any{"checkouts": rows, "count": len(rows)})
+}
+
+// hostCheckoutRows lists one host's checkouts. jobs is nil for a host no job of this hub names.
+func hostCheckoutRows(ctx context.Context, machine string, jobs map[string][]*Job) []map[string]any {
+	failed := func(err error) []map[string]any {
+		return []map[string]any{{"host": machine, "error": sanitizeSecretString(err.Error())}}
+	}
+	if jobs == nil {
+		// An old launcher would take sync_list for a launch, and it holds no checkout.
+		target, err := resolveRemoteMachine(machine)
+		if err == nil {
+			_, err = probeHost(ctx, machine, target)
+		}
+		if err != nil {
+			var refused *hostError
+			if errors.As(err, &refused) && refused.Code == "old_launcher" {
+				return nil
+			}
+			return failed(err)
+		}
+	}
+	_, listed, err := listCheckouts(machine, true)
+	if err != nil {
+		return failed(err)
+	}
+	ids := make([]string, 0, len(listed))
+	for id := range listed {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	rows := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		rows = append(rows, checkoutRow(machine, listed[id], jobs[id]))
+	}
+	return rows
 }
 
 func checkoutRow(machine string, entry hostListed, jobs []*Job) map[string]any {
@@ -435,6 +573,9 @@ func checkoutRow(machine string, entry hostListed, jobs []*Job) map[string]any {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	row["job_id"], row["repo"] = j.ID, j.Sync.Root
+	if j.ID != entry.JobID {
+		row["checkout_id"] = entry.JobID
+	}
 	due, stays := j.removalLocked()
 	now := time.Now()
 	switch {
@@ -473,7 +614,7 @@ func removeCheckoutCall(ctx context.Context, args map[string]any, id string) (*m
 	if newest := globalStore.checkoutJobs()[key][0]; !callerLinkedJob(args, job) || !callerLinkedJob(args, newest) {
 		return mcp.NewToolResultError("caller session is not a parent of this job"), nil
 	}
-	target, listed, err := listCheckouts(key.machine)
+	target, listed, err := listCheckouts(key.machine, false)
 	if err == nil {
 		err = globalStore.removeCheckout(target, listed, key, true)
 	}
