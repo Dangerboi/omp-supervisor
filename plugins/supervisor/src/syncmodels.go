@@ -373,6 +373,19 @@ func hubGateway() *modelGateway {
 	return globalModelGateway
 }
 
+// closeGatewayOnStop ends the gateway's servers when the hub is told to stop. Linux ends them with
+// the hub anyway; elsewhere they would run on.
+func closeGatewayOnStop(stopped <-chan os.Signal, exit func(int)) {
+	<-stopped
+	modelGatewayMu.Lock()
+	gateway := globalModelGateway
+	modelGatewayMu.Unlock()
+	if gateway != nil {
+		gateway.Close()
+	}
+	exit(0)
+}
+
 // pruneModelGateway drops what an earlier hub left for jobs that are over, and its servers.
 func pruneModelGateway(store *JobStore) {
 	gateway := hubGateway()

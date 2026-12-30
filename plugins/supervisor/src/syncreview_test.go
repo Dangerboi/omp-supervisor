@@ -223,10 +223,10 @@ func TestAGatewayPortGivenUpSendsTheJobThroughOneReconnect(t *testing.T) {
 
 	for range 5 {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		lease, err := m.Acquire(ctx, "job_new", []string{accessModel})
+		_, err := m.Acquire(ctx, "job_new", []string{accessModel})
 		cancel()
 		if err == nil {
-			defer lease.Release()
+			defer m.Revoke("job_new")
 			break
 		}
 	}

@@ -25,6 +25,12 @@ var (
 	attachedLook   = time.Second
 )
 
+// The plugin's key for a moved spawn begins with offloadKeyPrefix.
+const (
+	offloadKeyPrefix = "offload:"
+	offloadKeyKept   = 24 * time.Hour
+)
+
 // spawnAsk is one spawn of a task call.
 type spawnAsk struct {
 	model, thinking string
@@ -272,10 +278,12 @@ func placeConfig(ctx context.Context, cwd, commonDir string, private *configKeys
 }
 
 // endUnread cancels an attached job that no session has read for attachedUnread while its agent is
-// still to finish: nothing would take its work.
+// still to finish: nothing would take its work. It counts its own looks, so that the time a
+// machine slept, when no session could read, is not counted.
 func (s *JobStore) endUnread(j *Job) {
 	goSync(func() {
-		since := time.Now()
+		var quiet time.Duration
+		var last time.Time
 		tick := time.NewTicker(attachedLook)
 		defer tick.Stop()
 		for range tick.C {
@@ -285,13 +293,11 @@ func (s *JobStore) endUnread(j *Job) {
 			switch {
 			case over:
 				return
-			case finished:
-				since = time.Now()
+			case finished || !seen.Equal(last):
+				quiet, last = 0, seen
 				continue
-			case seen.After(since):
-				since = seen
 			}
-			if time.Since(since) < attachedUnread {
+			if quiet += attachedLook; quiet < attachedUnread {
 				continue
 			}
 			s.addWarning(j, fmt.Sprintf("No session read this job for %s, so it was ended.", attachedUnread))

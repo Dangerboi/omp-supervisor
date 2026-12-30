@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -892,5 +893,50 @@ func TestSetEventFilterRejectionKeepsFullMode(t *testing.T) {
 	job.mu.RUnlock()
 	if status != "running" {
 		t.Fatalf("rejected filter changed status to %s", status)
+	}
+}
+
+func TestAMessageIsAnsweredWithinItsLimit(t *testing.T) {
+	old := steerLimit
+	t.Cleanup(func() { steerLimit = old })
+	steerLimit = 300 * time.Millisecond
+	for _, ready := range []bool{false, true} {
+		stdinRead, stdinWrite := io.Pipe()
+		stdoutRead, stdoutWrite := io.Pipe()
+		logFile, err := os.CreateTemp(t.TempDir(), "log")
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := newJobStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := startRPCChild(store, &Job{ID: "sub_slow", Status: "running", Steerable: true}, stdinWrite, stdoutRead, logFile, "the job's task")
+		// This omp takes its first prompt and answers nothing after it.
+		go func() {
+			scanner := bufio.NewScanner(stdinRead)
+			for first := true; scanner.Scan(); first = false {
+				var command struct{ ID, Type string }
+				_ = json.Unmarshal(scanner.Bytes(), &command)
+				if first {
+					fmt.Fprintf(stdoutWrite, `{"type":"response","id":%q,"command":%q,"success":true}`+"\n", command.ID, command.Type)
+				}
+			}
+		}()
+		if ready {
+			fmt.Fprintln(stdoutWrite, `{"type":"ready"}`)
+			<-child.prompted
+		}
+		began := time.Now()
+		_, err = child.steer("steer", "and this", nil)
+		if took := time.Since(began); err == nil || took > 3*time.Second {
+			t.Errorf("ready %v: %v after %s", ready, err, took)
+		}
+		if !ready && !strings.Contains(fmt.Sprint(err), "was not sent") {
+			t.Errorf("an unsent message: %v", err)
+		}
+		child.close()
+		stdoutWrite.Close()
+		<-child.done
 	}
 }

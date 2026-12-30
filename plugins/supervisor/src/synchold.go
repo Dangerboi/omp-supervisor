@@ -73,7 +73,7 @@ func (r *heldRelease) snapshot() *repoSnapshot {
 	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
 		root = st.CommonDir
 	}
-	return &repoSnapshot{Root: root, CommonDir: st.CommonDir, Subdir: st.Subdir, Branch: st.Branch, Head: st.Head, Base: st.Base, Clean: st.Base == st.Head, jobID: r.job.ID}
+	return &repoSnapshot{Root: root, CommonDir: st.CommonDir, Subdir: st.Subdir, Branch: st.Branch, Head: st.Head, Base: st.Base, jobID: r.job.ID}
 }
 
 // errStillWaiting says that no host of a held job can take it yet.

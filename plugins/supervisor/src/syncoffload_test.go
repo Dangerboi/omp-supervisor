@@ -182,7 +182,7 @@ func TestPlaceMovesWhenThisMachineIsLowOnMemory(t *testing.T) {
 	e := newOffloadEnv(t)
 	e.private["local"] = map[string]any{"limits": map[string]any{"agents": 30, "min_free_mb": 4096}}
 	e.save()
-	globalStore.placing().loads.record(localMachineName(), hostLoad{MemAvailableMB: 10, MemTotalMB: 100, CPUs: 1})
+	globalStore.placing().loads.record(localMachineName(), hostLoad{MemAvailableMB: 10, MemTotalMB: 100})
 	machines, _ := e.place(1, 0, nil)
 	e.expect([]string{e.host.Alias}, machines)
 }

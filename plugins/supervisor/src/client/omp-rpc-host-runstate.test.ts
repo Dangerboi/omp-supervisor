@@ -187,6 +187,22 @@ test("a turn that ends in chunks or in an error is recorded", async () => {
 	expect(await host.op({ op: "job_state" })).toMatchObject({ state: "finished", stop_reason: "error", report: "half" });
 });
 
+test("a failed prompt ends the record only when no turn is open", async () => {
+	const host = newHost();
+	const run = host.launch();
+	await host.started();
+	const failed = (error: unknown) => ({ type: "prompt_result", status: "error", error });
+	run.send({ type: "emit", frames: [{ type: "agent_start" }, message("half way"), failed("a later message was refused"), { type: "odd" }] });
+	await until("the output", () => run.output().includes('"odd"'));
+	expect(host.record().finished).toBe(false);
+	run.send({ type: "emit", frames: [message("all done"), { type: "agent_end", messages: [] }] });
+	await until("the finished turn", () => host.record()?.finished);
+	expect(host.record()).toMatchObject({ report: "all done", stop_reason: "stop", error: "" });
+
+	run.send({ type: "emit", frames: [failed("the first prompt was refused")] });
+	await until("the failed prompt", () => host.record()?.error === "the first prompt was refused");
+});
+
 test("a launch without a job leaves no marker or record", async () => {
 	const host = newHost();
 	const run = host.launch({});

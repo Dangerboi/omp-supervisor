@@ -90,9 +90,6 @@ func TestParseMacOSLoad(t *testing.T) {
 	if _, err := parseTopCPU("Processes: 1\n"); err == nil {
 		t.Fatal("a top output without a CPU line was accepted")
 	}
-	if load, err := parseLoadavg("{ 2.50 1.00 0.50 }\n"); err != nil || load != 2.5 {
-		t.Fatalf("loadavg: %v, %v", load, err)
-	}
 }
 
 func TestCPUPercentStaysInRange(t *testing.T) {

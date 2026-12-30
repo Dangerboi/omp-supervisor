@@ -15,9 +15,7 @@ import (
 type hostLoad struct {
 	MemAvailableMB int     `json:"mem_available_mb"`
 	MemTotalMB     int     `json:"mem_total_mb"`
-	CPUs           int     `json:"cpus"`
 	CPUPercent     float64 `json:"cpu_percent"`
-	Load1          float64 `json:"load1"`
 }
 
 const (
@@ -86,16 +84,6 @@ func parseTopCPU(out string) (float64, error) {
 		return 0, fmt.Errorf("top: no idle share in %q", line)
 	}
 	return cpuPercent(int64((100-idle)*100), 100*100), nil
-}
-
-// parseLoadavg reads the first number of /proc/loadavg or of sysctl's "{ 1.0 2.0 3.0 }".
-func parseLoadavg(out string) (float64, error) {
-	for _, field := range strings.Fields(out) {
-		if field != "{" {
-			return strconv.ParseFloat(field, 64)
-		}
-	}
-	return 0, errors.New("no load average")
 }
 
 type loadSample struct {

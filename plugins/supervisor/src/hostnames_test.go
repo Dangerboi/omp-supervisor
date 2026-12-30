@@ -59,11 +59,12 @@ func hiddenEnv(t *testing.T, alias string) holdEnv {
 func syncedRecord(t *testing.T, id, name string) *Job {
 	t.Helper()
 	said := "ssh: connect to host " + name + " port 22: refused"
+	note := func(text string) hostNote { return hostNote{Machine: "sync-host", Text: text} }
 	record, err := json.Marshal(map[string]any{
 		"id": id, "status": "error", "machine": "sync-host", "report": "setup said: " + said, "report_from": "sync-host",
 		"sync": map[string]any{
-			"base": "abc", "error": "collect: " + said, "kept": "kept: " + said, "warnings": []string{"warned: " + said},
-			"landing": map[string]any{"state": "waiting", "reason": "landing: " + said},
+			"base": "abc", "error": note("collect: " + said), "kept": note("kept: " + said), "warnings": []hostNote{note("warned: " + said)},
+			"landing": map[string]any{"state": "waiting", "reason": note("landing: " + said)},
 		},
 	})
 	if err != nil {
@@ -117,7 +118,7 @@ func TestCleaningTouchesOnlyWhatAHostSaid(t *testing.T) {
 func TestEveryTextFromAHostIsCleanedOnItsWayOut(t *testing.T) {
 	e := hiddenEnv(t, "jumpbox")
 	job := syncedRecord(t, "sub_synced", "jumpbox")
-	reconnecting := jobFrom(t, `{"id":"sub_again","status":"running","machine":"sync-host","sync":{"base":"abc","phase":"reconnecting","last_error":"ssh: jumpbox refused"}}`)
+	reconnecting := jobFrom(t, `{"id":"sub_again","status":"running","machine":"sync-host","sync":{"base":"abc","phase":"reconnecting","last_error":{"machine":"sync-host","text":"ssh: jumpbox refused"}}}`)
 	said := func(what, text string) {
 		t.Helper()
 		if strings.Contains(text, "jumpbox") || !strings.Contains(text, "another host") {
@@ -271,5 +272,18 @@ func TestAHeldJobWaitsOutAGatewayThatCannotStart(t *testing.T) {
 func TestAHeldJobWaitsOutAGitLock(t *testing.T) {
 	if !waitsOn(&gitError{command: "update-ref", err: errors.New("exit status 128"), stderr: "fatal: Unable to create '/repo/.git/refs/x.lock': File exists."}) {
 		t.Error("a git lock ends a held job")
+	}
+}
+
+func TestAQuotaEndKeepsTheMachineOfWhatItQuotes(t *testing.T) {
+	store, err := newJobStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &Job{ID: "sub_quota", Status: "running", Machine: "secretbox"}
+	job.mu.Lock()
+	store.endAfterQuotaLocked(job, "failed to launch: ssh: connect to host secretbox.example")
+	if job.ReportFrom != "secretbox" {
+		t.Fatalf("report from %q", job.ReportFrom)
 	}
 }

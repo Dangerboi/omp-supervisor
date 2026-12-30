@@ -53,6 +53,10 @@ func startCheckoutCleaner() (stop func()) {
 			goSync(func() {
 				defer close(ran)
 				globalStore.cleanCheckouts()
+				// Each moved spawn left a key, and none matters once its job could have ended.
+				if globalIdempotency != nil {
+					globalIdempotency.prune(idempotencyRun, offloadKeyPrefix, time.Now().Add(-offloadKeyKept))
+				}
 			})
 			<-ran
 			timer.Reset(interval)

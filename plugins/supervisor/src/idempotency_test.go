@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -392,5 +393,42 @@ func TestSameLaunchWrittenAnotherWayHasTheSameFingerprint(t *testing.T) {
 		if runFingerprint(map[string]any{"sync": pair[0]}) == runFingerprint(map[string]any{"sync": pair[1]}) {
 			t.Errorf("%s: %v and %v match", name, pair[0], pair[1])
 		}
+	}
+}
+
+// Each spawn the plugin moves leaves a key, so the hub forgets the old ones as it cleans checkouts.
+func TestOldKeysOfMovedSpawnsAreForgotten(t *testing.T) {
+	base := t.TempDir()
+	keys, err := newIdempotencyStore(base, func(idempotencyKind, string, string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := newJobStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKeys, oldStore, delay := globalIdempotency, globalStore, checkoutCleanupDelay
+	globalIdempotency, globalStore, checkoutCleanupDelay = keys, jobs, time.Millisecond
+	t.Cleanup(func() { globalIdempotency, globalStore, checkoutCleanupDelay = oldKeys, oldStore, delay })
+	for _, key := range []struct {
+		name string
+		age  time.Duration
+	}{{"offload:old", 25 * time.Hour}, {"offload:new", time.Hour}, {"chosen by hand", 25 * time.Hour}} {
+		if _, _, err := keys.begin(context.Background(), idempotencyRun, "", key.name, "f"); err != nil {
+			t.Fatal(err)
+		}
+		keys.finish(idempotencyRun, "", key.name, "sub_"+key.name[:1])
+		keys.records[idempotencyRecordID(idempotencyRun, "", key.name)].UpdatedAt = time.Now().Add(-key.age)
+	}
+	stop := startCheckoutCleaner()
+	time.Sleep(200 * time.Millisecond)
+	stop()
+	var left []string
+	for _, rec := range keys.records {
+		left = append(left, rec.Key)
+	}
+	slices.Sort(left)
+	if files, err := os.ReadDir(filepath.Join(base, "idempotency")); err != nil || len(files) != 2 || !slices.Equal(left, []string{"chosen by hand", "offload:new"}) {
+		t.Fatalf("left %v, files %v %v", left, files, err)
 	}
 }

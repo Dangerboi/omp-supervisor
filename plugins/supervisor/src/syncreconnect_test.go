@@ -818,6 +818,15 @@ func TestCancelAndDeadlineWhileReconnectingStopTheHostsOmp(t *testing.T) {
 			job.mu.Unlock()
 			globalStore.expireDeadline(job)
 		}},
+		// As after a sleep: the job is past its deadline and its timer has not fired.
+		{"deadline nobody saw pass", "error", deadlineExpired, func(e reconnectEnv, job *Job) {
+			job.mu.Lock()
+			job.Deadline = time.Now()
+			job.mu.Unlock()
+			if err := os.Remove(filepath.Join(e.host.Dir, "cut-job_state")); err != nil {
+				e.t.Error(err)
+			}
+		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newReconnectEnv(t)

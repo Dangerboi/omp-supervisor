@@ -326,6 +326,8 @@ const (
 
 var (
 	rpcAckTimeout = 15 * time.Second
+	// steerLimit is all a message may take to be answered; the plugin waits 30 s for it.
+	steerLimit = 25 * time.Second
 
 	rpcSettleTimeout = 60 * time.Second
 
@@ -521,21 +523,24 @@ func (c *rpcChild) steer(mode, text string, source *PromptSource) (rpcFrame, err
 	}
 	// The child is known before omp is ready. A message written ahead of the job's own prompt would
 	// start the turn, and omp would refuse the prompt.
+	until := time.Now().Add(steerLimit)
 	select {
 	case <-c.prompted:
 	case <-c.done:
 		return rpcFrame{}, fmt.Errorf("rpc stdin is closed")
-	case <-time.After(rpcAckTimeout):
-		return rpcFrame{}, fmt.Errorf("the job's omp has not taken its first prompt yet; send the message again in a moment")
+	case <-time.After(min(rpcAckTimeout, steerLimit)):
+		return rpcFrame{}, fmt.Errorf("the job's omp has not taken its first prompt yet, so the message was not sent; send it again in a moment")
 	}
 	command := c.promptCommand(text, source)
 	command["streamingBehavior"] = behavior
-	return c.command(command, rpcAckTimeout, false)
+	return c.command(command, min(rpcAckTimeout, max(time.Until(until), time.Second)), false)
 }
 
-func (c *rpcChild) getState() (rpcState, error) {
+func (c *rpcChild) getState() (rpcState, error) { return c.stateWithin(rpcAckTimeout) }
+
+func (c *rpcChild) stateWithin(limit time.Duration) (rpcState, error) {
 	var st rpcState
-	frame, err := c.command(map[string]any{"type": "get_state"}, rpcAckTimeout, false)
+	frame, err := c.command(map[string]any{"type": "get_state"}, limit, false)
 	if err != nil {
 		return st, err
 	}
@@ -1205,7 +1210,8 @@ func (c *rpcChild) stalled() {
 	if c.job.Report != "" {
 		report += "\n\nLast output:\n" + c.job.Report
 	}
-	c.job.Report, c.job.reportPinned = report, true
+	c.job.hostReportLocked(report)
+	c.job.reportPinned = true
 	c.store.endSyncLocked(c.job, syncEnd{Status: "error", ExitCode: -1})
 	c.job.mu.Unlock()
 	c.store.save(c.job)
@@ -1619,6 +1625,7 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 		return nil, fmt.Errorf("job %s lost its RPC pipe (the supervisor restarted after the job started), so it cannot be steered. Cancel it and start a fresh run{\"steerable\": true}, or schedule a follow-up", jobID)
 	}
 
+	until := time.Now().Add(steerLimit)
 	ack, err := child.steer(mode, text, source)
 	if err != nil {
 		return nil, fmt.Errorf("steer failed: %v", err)
@@ -1632,7 +1639,8 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 		"session_id": sessionID,
 		"ack":        ack.Command,
 	}
-	if st, err := child.getState(); err == nil {
+	// Only extra information, so it gets what is left.
+	if st, err := child.stateWithin(max(time.Until(until), time.Second)); err == nil {
 		resp["streaming"] = st.IsStreaming
 		resp["queued_messages"] = st.QueuedMessageCount
 	}

@@ -228,7 +228,6 @@ test("host_load measures the machine without starting omp", async () => {
 	const host = newHost('echo started > "$HOME/started"\n');
 	const { code, reply } = await host.op({ op: "host_load" });
 	expect(code).toBe(0);
-	expect(reply.cpus).toBe(os.cpus().length);
 	// Within a tenth of what this process reads, so that bytes or KB would show.
 	expect(Math.abs(reply.mem_total_mb - os.totalmem() / (1 << 20))).toBeLessThan(os.totalmem() / (1 << 20) / 10);
 	expect(reply.mem_available_mb).toBeGreaterThan(0);

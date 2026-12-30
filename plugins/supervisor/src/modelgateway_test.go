@@ -337,8 +337,8 @@ func TestModelGatewayLeases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.Release()
-	a.Release()
+	m.Revoke("job_a")
+	m.Revoke("job_a")
 	after, err := os.Stat(clientsFile)
 	if err != nil {
 		t.Fatal(err)
@@ -353,10 +353,6 @@ func TestModelGatewayLeases(t *testing.T) {
 		t.Fatalf("granted models: %v", got)
 	}
 	again := acquireGateway(t, m, "job_b")
-	b.Release()
-	if len(f.entries(t)) != 1 {
-		t.Fatal("releasing a replaced lease removed the new entry")
-	}
 	if got := gatewayStatus(t, m, again); got != http.StatusOK {
 		t.Fatalf("new token: %d", got)
 	}
@@ -512,12 +508,36 @@ func TestModelGatewayRefusals(t *testing.T) {
 	}
 }
 
+func TestModelGatewayStopsWithTheHub(t *testing.T) {
+	f := newGatewayFixture(t)
+	m := f.gateway(t)
+	modelGatewayMu.Lock()
+	old := globalModelGateway
+	globalModelGateway = m
+	modelGatewayMu.Unlock()
+	t.Cleanup(func() {
+		modelGatewayMu.Lock()
+		globalModelGateway = old
+		modelGatewayMu.Unlock()
+	})
+	acquireGateway(t, m, "job_a")
+	stopped := make(chan os.Signal, 1)
+	stopped <- os.Interrupt
+	code := -1
+	closeGatewayOnStop(stopped, func(c int) { code = c })
+	if code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	f.await(t, "stopped auth-gateway")
+	f.await(t, "stopped auth-broker")
+}
+
 func TestModelGatewayStopsWhenIdle(t *testing.T) {
 	f := newGatewayFixture(t)
 	m := f.gateway(t)
 	m.idle = 10 * time.Millisecond
-	lease := acquireGateway(t, m, "job_a")
-	lease.Release()
+	acquireGateway(t, m, "job_a")
+	m.Revoke("job_a")
 	f.await(t, "stopped auth-gateway")
 	f.await(t, "stopped auth-broker")
 	acquireGateway(t, m, "job_b")
@@ -684,7 +704,7 @@ func TestGatewayLeavesAPortThatStaysTaken(t *testing.T) {
 	moved := make(chan string, 10)
 	m.moved = func(jobID string) { moved <- jobID }
 	held := acquireGateway(t, m, "job_held")
-	defer held.Release()
+	defer m.Revoke("job_held")
 	m.procMu.Lock()
 	m.stop(m.gateway, 5*time.Second)
 	taken, err := net.Listen("tcp", held.Addr)
@@ -716,7 +736,7 @@ func TestGatewayLeavesAPortThatStaysTaken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no new job gets the gateway while another holds its old port: %v", err)
 	}
-	defer lease.Release()
+	defer m.Revoke("job_new")
 	if lease.Addr == held.Addr {
 		t.Errorf("the lease names the taken port %s", lease.Addr)
 	}

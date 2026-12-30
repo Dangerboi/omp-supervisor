@@ -35,13 +35,23 @@ var (
 )
 
 // watched notes that the session that started the job read its events, or says that it is ending.
+// A job its session reads is attached to it from then on, as a continuation is not at its start.
 func (s *JobStore) watched(j *Job, session string, gone bool) {
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	if j.Sync == nil || session == "" || session != j.RootSessionID {
+		j.mu.Unlock()
 		return
 	}
+	attach := !j.Sync.Attached && j.Sync.Land == landApply && j.Status == "running"
+	if attach {
+		j.Sync.Attached = true
+	}
 	j.Sync.seen, j.Sync.gone = time.Now(), gone
+	j.mu.Unlock()
+	if attach {
+		s.save(j)
+		s.endUnread(j)
+	}
 }
 
 // sessionThere waits for a look of the session that started an attached job, which a hub that has

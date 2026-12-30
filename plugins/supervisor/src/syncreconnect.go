@@ -244,8 +244,15 @@ func stopHostAgent(ctx context.Context, target *remoteMachine, checkoutID, launc
 func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 	j.mu.Lock()
 	st := j.Sync
-	if j.Status != "running" || st.Pending != nil || st.Phase != syncReconnecting || j.deadlinePassedLocked(time.Now()) {
+	if j.Status != "running" || st.Pending != nil || st.Phase != syncReconnecting {
 		j.mu.Unlock()
+		return nil
+	}
+	if j.deadlinePassedLocked(time.Now()) {
+		// Its timer may not have fired yet, as after a sleep, and an extension would then leave
+		// the job reconnecting with nobody trying.
+		j.mu.Unlock()
+		s.expireDeadline(j)
 		return nil
 	}
 	if j.SessionID == "" && validSessionID(state.SessionID) {

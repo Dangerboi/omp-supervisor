@@ -12,12 +12,14 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -2914,6 +2916,9 @@ func main() {
 	globalStore.resumeSyncJobs()
 	globalStore.resumeQuotaWaits()
 	startCheckoutCleaner()
+	stopped := make(chan os.Signal, 1)
+	signal.Notify(stopped, os.Interrupt, syscall.SIGTERM)
+	go closeGatewayOnStop(stopped, os.Exit)
 	if globalAgents.auth.disabled {
 		log.Printf("Agent registry: registration DISABLED (SUPERVISOR_REGISTRY_DISABLED)")
 	} else if globalAgents.auth.tokenPath != "" {

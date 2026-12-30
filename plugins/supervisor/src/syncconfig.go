@@ -29,10 +29,9 @@ type repoConfig struct {
 	SecretScan bool
 	HostCopies map[string]string
 	MaxNewMB   int
-	Source     string
 }
 
-var commandPlatforms = []string{"linux", "darwin", "win32", "default"}
+var commandPlatforms = append(slices.Clone(osNeeds), "default")
 
 // configKeys is one entry as written; a nil field was not set.
 type configKeys struct {
@@ -327,7 +326,6 @@ func repoEnabled(commonDir string) error {
 // loadRepoConfig refuses a repository the user has not turned on. A key of the private entry
 // replaces the committed one.
 func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*repoConfig, error) {
-	file := reposFile()
 	private, err := enabledEntry(snap.CommonDir)
 	if err != nil {
 		return nil, err
@@ -336,11 +334,10 @@ func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*
 	if err != nil {
 		return nil, err
 	}
-	cfg := &repoConfig{SecretScan: true, MaxNewMB: defaultMaxNewMB, Source: file, HostCopies: private.hostCopies}
+	cfg := &repoConfig{SecretScan: true, MaxNewMB: defaultMaxNewMB, HostCopies: private.hostCopies}
 	layers := []*configKeys{private}
 	if committed != nil {
 		layers = []*configKeys{committed, private}
-		cfg.Source += " and the committed " + committedConfigName
 	}
 	var setup, check map[string]string
 	for _, keys := range layers {

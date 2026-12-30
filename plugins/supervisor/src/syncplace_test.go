@@ -16,6 +16,23 @@ import (
 
 const placeModel = "openai/gpt-place"
 
+func noteTexts(notes []hostNote) []string {
+	texts := make([]string, len(notes))
+	for i, note := range notes {
+		texts[i] = note.Text
+	}
+	return texts
+}
+
+// stopPlacement ends the sampling of a test's store.
+func (s *JobStore) stopPlacement() {
+	p := s.placing()
+	p.mu.Lock()
+	p.stop()
+	p.mu.Unlock()
+	p.wg.Wait()
+}
+
 // placeEnv is a sync env with several hosts, each the real launcher under its own home behind the
 // fake ssh. The env's own host keeps its wrapper, which records the ops.
 type placeEnv struct {

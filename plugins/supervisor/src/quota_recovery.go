@@ -284,14 +284,16 @@ func (s *JobStore) failQuotaResume(j *Job, attempt int, err error) {
 
 func (s *JobStore) endAfterQuotaLocked(j *Job, report string) {
 	if j.Sync != nil {
-		j.Report, j.reportPinned = report, true
+		j.hostReportLocked(report)
+		j.reportPinned = true
 		s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: 1})
 		j.mu.Unlock()
 		log.Printf("job %s: %s", j.ID, report)
 		return
 	}
 	j.Status, j.ExitCode = "error", 1
-	j.Report, j.reportPinned = report, true
+	j.hostReportLocked(report)
+	j.reportPinned = true
 	if j.EndTime.IsZero() {
 		j.EndTime = time.Now()
 	}

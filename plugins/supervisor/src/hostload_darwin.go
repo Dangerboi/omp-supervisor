@@ -5,13 +5,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
 	"strconv"
 	"strings"
 )
 
 func measureLocalLoad(ctx context.Context) (hostLoad, error) {
-	load := hostLoad{CPUs: runtime.NumCPU()}
+	var load hostLoad
 	// The two samples of top, one second apart, are the window.
 	top, err := loadCommand(ctx, "/usr/bin/top", "-l", "2", "-n", "0", "-s", strconv.Itoa(int(loadWindow.Seconds())))
 	if err != nil {
@@ -36,12 +35,7 @@ func measureLocalLoad(ctx context.Context) (hostLoad, error) {
 		return load, fmt.Errorf("sysctl hw.memsize: %w", err)
 	}
 	load.MemTotalMB = int(total >> 20)
-	loadavg, err := loadCommand(ctx, "/usr/sbin/sysctl", "-n", "vm.loadavg")
-	if err != nil {
-		return load, err
-	}
-	load.Load1, err = parseLoadavg(loadavg)
-	return load, err
+	return load, nil
 }
 
 func loadCommand(ctx context.Context, path string, args ...string) (string, error) {

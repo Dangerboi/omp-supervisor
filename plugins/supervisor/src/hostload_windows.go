@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -21,9 +20,8 @@ type memoryStatusEx struct {
 	totalVirtual, availVirtual, availX uint64
 }
 
-// measureLocalLoad leaves Load1 at 0: Windows has no load average.
 func measureLocalLoad(ctx context.Context) (hostLoad, error) {
-	load := hostLoad{CPUs: runtime.NumCPU()}
+	var load hostLoad
 	if err := ctx.Err(); err != nil {
 		return load, err
 	}

@@ -185,7 +185,6 @@ function readOmpSupervisorMcpUrl(pi) {
 }
 const AGENT_PROMPT_MAX_BYTES = 256 * 1024;
 
-// The definition `task` would run under this name, as the fields a job on another host takes.
 // Why the hub put a job of machine "auto" where it is, and why not elsewhere.
 function placementText(placement) {
     if (!isRecord(placement)) return "";
@@ -193,6 +192,7 @@ function placementText(placement) {
     return `\nThe hub chose ${placement.machine}: ${placement.reason}.${left.length ? ` Left out: ${left.join("; ")}.` : ""}`;
 }
 
+// The definition `task` would run under this name, as the fields a job on another host takes.
 async function remoteAgentDefinition(pi, ctx, name, params) {
     const refuse = text => ({ error: `${text} Nothing was sent.` });
     let discovery, resolver, taskSettings;
@@ -1617,7 +1617,12 @@ function createTaskOffload(pi, tracker, pluginTracks) {
     // One for each call being looked at: omp gives a handler no signal, but it ends the agent's loop on Esc.
     const inFlight = new Set();
     const keptHere = new Set();
-    const spawnKey = (agent, task) => `${agent || "task"}\0${task}`;
+    const hashed = text => createHash("sha256").update(text).digest("hex");
+    const spawnKey = (agent, task) => hashed(`${agent || "task"}\0${task}`);
+    const finished = job => {
+        const status = (tracker.lookup(job.jobId) ?? job).finalStatus;
+        return Boolean(status) && completionStatus(status) === "done";
+    };
     const ended = job => {
         const status = (tracker.lookup(job.jobId) ?? job).finalStatus;
         return Boolean(status) && completionStatus(status) !== "done";
@@ -1742,13 +1747,18 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         try {
             await ctx.sessionManager.ensureOnDisk?.();
         } catch { }
-        const key = canonical([sessionId, path.resolve(ctx.cwd || process.cwd()), input]);
+        const key = hashed(canonical([sessionId, path.resolve(ctx.cwd || process.cwd()), input]));
+        for (const [other, kept] of moved) if (Date.now() - kept.at >= OFFLOAD_WINDOW_MS) moved.delete(other);
         for (;;) {
             const earlier = moved.get(key);
             if (!earlier) break;
             if (Date.now() - earlier.at < OFFLOAD_WINDOW_MS && !earlier.jobs.some(ended)) {
                 const reason = await earlier.reason;
-                if (reason && !earlier.jobs.some(ended)) return { block: true, reason };
+                if (reason && !earlier.jobs.some(ended)) {
+                    if (!earlier.jobs.every(finished)) return { block: true, reason };
+                    const names = earlier.jobs.map(job => job.agentId || job.jobId).join(", ");
+                    return { block: true, reason: `This same call already ran on other hosts and its agents finished (${names}), so nothing was started now. Read them with history://<id>. To run it again, change the call or wait ${OFFLOAD_WINDOW_MS / 60000} minutes.` };
+                }
             }
             if (moved.get(key) === earlier) moved.delete(key);
         }
@@ -2056,7 +2066,17 @@ function createRemoteTool(pi, tracker, identity, hostQuestions) {
                 const text = params.message?.trim();
                 if (!text) return fail(`${op} requires the text to deliver in message.`, { op, jobId });
                 const { source } = callerSource(ctx);
-                return call(op, pick([["job_id", jobId], ["text", text], ["source", source], ["mode", params.mode], ["sender_session_id", callerSid], ...callerProof]), params, signal, jobId);
+                const sent = await call(op, pick([["job_id", jobId], ["text", text], ["source", source], ["mode", params.mode], ["sender_session_id", callerSid], ...callerProof]), params, signal, jobId);
+                const receipt = sent.details.payload;
+                if (!receipt?.continued || !String(receipt.job_id || "").startsWith("sub_")) return sent;
+                // Followed like any job of this session: the hub applies a moved job's work only while it is read.
+                const old = tracker.lookup(jobId);
+                const job = await tracker.adopt({
+                    jobId: receipt.job_id, name: old?.name || receipt.job_id, machine: old?.machine, model: old?.model, thinking: old?.thinking, startedAt: Date.now(),
+                    ...(old?.offload ? { offload: callerSid, agent: old.agent, assignment: old.assignment } : {}),
+                }, ctx);
+                sent.content.push({ type: "text", text: `The job had ended, so this runs as the new job ${job.jobId}.${job.tracking === "agent" ? ` It runs as subagent ${job.agentId}.` : ""} Its result arrives on its own.` });
+                return sent;
             }
             if (op === "subagents") {
                 const action = params.action ?? "list";

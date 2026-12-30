@@ -22,7 +22,7 @@ func TestMeasureLocalLoadOnThisHost(t *testing.T) {
 	if want := int(uint64(info.Totalram) * uint64(info.Unit) >> 20); load.MemTotalMB < want-1 || load.MemTotalMB > want+1 {
 		t.Fatalf("total memory %d MB, the kernel says %d MB", load.MemTotalMB, want)
 	}
-	if load.CPUs < 1 || load.CPUs > 4096 || load.CPUPercent < 0 || load.CPUPercent > 100 || load.Load1 < 0 {
+	if load.CPUPercent < 0 || load.CPUPercent > 100 {
 		t.Fatalf("cpu: %+v", load)
 	}
 }
@@ -36,11 +36,11 @@ func TestMeasureLocalLoadStopsWithItsContext(t *testing.T) {
 }
 
 func TestParseProcStat(t *testing.T) {
-	busy, total, cpus, err := parseProcStat("cpu  10 1 5 100 20 2 3 4 7 7\ncpu0 1 0 0 0\ncpu1 1 0 0 0\nintr 5\n")
-	if err != nil || busy != 25 || total != 145 || cpus != 2 {
-		t.Fatalf("busy %d total %d cpus %d err %v", busy, total, cpus, err)
+	busy, total, err := parseProcStat("cpu  10 1 5 100 20 2 3 4 7 7\ncpu0 1 0 0 0\ncpu1 1 0 0 0\nintr 5\n")
+	if err != nil || busy != 25 || total != 145 {
+		t.Fatalf("busy %d total %d err %v", busy, total, err)
 	}
-	if _, _, _, err := parseProcStat("intr 5\n"); err == nil {
+	if _, _, err := parseProcStat("intr 5\n"); err == nil {
 		t.Fatal("a stat without CPU lines was accepted")
 	}
 }

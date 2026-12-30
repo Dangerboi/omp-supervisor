@@ -113,11 +113,7 @@ type hostHello struct {
 	Protocol int      `json:"protocol"`
 	Features []string `json:"features"`
 	Platform string   `json:"platform"`
-	Arch     string   `json:"arch"`
-	Home     string   `json:"home"`
 	Omp      string   `json:"omp"`
-	Git      string   `json:"git"`
-	Node     string   `json:"node"`
 	// Tools are the asked ones found on the host's PATH.
 	Tools []string `json:"tools"`
 }
@@ -143,13 +139,12 @@ type hostCheckout struct {
 type hostCollected struct {
 	Commit string `json:"commit"`
 	// SetupBase is the commit of what setup left, and Unfinished what the agent left half done.
-	SetupBase          string   `json:"setup_base"`
-	Unfinished         []string `json:"unfinished"`
-	CommittedLeftovers bool     `json:"committed_leftovers"`
-	Changed            bool     `json:"changed"`
-	Extras             []string `json:"extras"`
-	Bytes              int64    `json:"bytes"`
-	Warnings           []string `json:"warnings"`
+	SetupBase  string   `json:"setup_base"`
+	Unfinished []string `json:"unfinished"`
+	Changed    bool     `json:"changed"`
+	Extras     []string `json:"extras"`
+	Bytes      int64    `json:"bytes"`
+	Warnings   []string `json:"warnings"`
 	// OnlyHere says the checkout holds work the result and extras do not carry.
 	OnlyHere bool `json:"only_here"`
 }

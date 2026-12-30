@@ -39,7 +39,7 @@ func TestRepoConfigMergesPrivateOverCommitted(t *testing.T) {
 	}
 	want := &repoConfig{
 		Setup: "committed setup", Check: "committed linux", EnvFile: "committed.env", Needs: []string{"docker"},
-		SecretScan: true, MaxNewMB: 7, Source: got.Source,
+		SecretScan: true, MaxNewMB: 7,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("committed only: %+v", got)
@@ -56,7 +56,7 @@ func TestRepoConfigMergesPrivateOverCommitted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = &repoConfig{Setup: "private setup", EnvFile: "~/private.env", Needs: []string{}, MaxNewMB: 500, Source: got.Source}
+	want = &repoConfig{Setup: "private setup", EnvFile: "~/private.env", Needs: []string{}, MaxNewMB: 500}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("private over committed: %+v", got)
 	}

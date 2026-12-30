@@ -62,14 +62,6 @@ func (s *JobStore) placing() *placer {
 	return s.place
 }
 
-func (s *JobStore) stopPlacement() {
-	p := s.placing()
-	p.mu.Lock()
-	p.stop()
-	p.mu.Unlock()
-	p.wg.Wait()
-}
-
 // runningAgents counts every job with its running subagents. A job that has ended is listed with
 // none, which ends the reservation that became it.
 func (s *JobStore) runningAgents() runningAgents {

@@ -3,7 +3,6 @@ package main
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"maps"
 	"net"
@@ -24,25 +23,6 @@ import (
 type hostNote struct {
 	Machine string `json:"machine,omitempty"`
 	Text    string `json:"text,omitempty"`
-}
-
-// UnmarshalJSON also reads a record that holds the text alone.
-func (n *hostNote) UnmarshalJSON(data []byte) error {
-	var text string
-	if json.Unmarshal(data, &text) == nil {
-		*n = hostNote{Machine: "unknown", Text: text}
-		return nil
-	}
-	type plain hostNote
-	return json.Unmarshal(data, (*plain)(n))
-}
-
-func noteTexts(notes []hostNote) []string {
-	texts := make([]string, len(notes))
-	for i, note := range notes {
-		texts[i] = note.Text
-	}
-	return texts
 }
 
 // addWarningsLocked keeps what was said about machine, each text once.

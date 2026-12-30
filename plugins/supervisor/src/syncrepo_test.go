@@ -179,7 +179,7 @@ func TestSnapshotHoldsTheWorkingTreeAndLeavesTheRepoAlone(t *testing.T) {
 		t.Errorf("temp files left: %v %v", left, err)
 	}
 	wantTree(t, snapshotTree(t, repo, snap.Base), want)
-	if snap.Head != head || snap.Clean || snap.Branch != "main" || snap.Root != repo || snap.Subdir != "" || len(snap.Warnings) != 0 {
+	if snap.Head != head || snap.Base == snap.Head || snap.Branch != "main" || snap.Root != repo || snap.Subdir != "" || len(snap.Warnings) != 0 {
 		t.Errorf("snapshot = %+v", snap)
 	}
 	if got := syncRepoGit(t, repo, "rev-parse", "refs/omp-supervisor/job1/base"); got != snap.Base {
@@ -190,7 +190,7 @@ func TestSnapshotHoldsTheWorkingTreeAndLeavesTheRepoAlone(t *testing.T) {
 	}
 
 	committed := mustSnapshot(t, repo, "job2", true)
-	if committed.Base != head || !committed.Clean {
+	if committed.Base != head || committed.Base != committed.Head {
 		t.Errorf("from commit = %+v, want HEAD %s", committed, head)
 	}
 }
@@ -198,7 +198,7 @@ func TestSnapshotHoldsTheWorkingTreeAndLeavesTheRepoAlone(t *testing.T) {
 func TestSnapshotOfACleanTreeIsHead(t *testing.T) {
 	repo := newTestRepo(t)
 	snap := mustSnapshot(t, repo, "job1", false)
-	if snap.Base != snap.Head || !snap.Clean {
+	if snap.Base != snap.Head {
 		t.Errorf("snapshot = %+v", snap)
 	}
 }
@@ -391,7 +391,7 @@ func TestSnapshotBeforeTheFirstCommitHasNoParent(t *testing.T) {
 
 	snap := mustSnapshot(t, repo, "job1", false)
 
-	if snap.Head != "" || snap.Clean || snap.Branch != "main" {
+	if snap.Head != "" || snap.Branch != "main" {
 		t.Errorf("snapshot = %+v", snap)
 	}
 	if parents := syncRepoGit(t, repo, "log", "-1", "--format=%P", snap.Base); parents != "" {

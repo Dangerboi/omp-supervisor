@@ -23,7 +23,6 @@ type repoSnapshot struct {
 	Branch    string // short branch name, "" when HEAD is detached
 	Head      string // "" before the first commit
 	Base      string // the snapshot commit
-	Clean     bool   // Base == Head
 	Warnings  []string
 
 	jobID string
@@ -235,7 +234,6 @@ func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (_ *r
 			return nil, fmt.Errorf("snapshot of %q failed: %w", snap.Root, err)
 		}
 	}
-	snap.Clean = snap.Base == snap.Head
 
 	if !fromCommit {
 		if snap.Warnings, err = submoduleWarnings(ctx, snap.Root, indexEnv); err != nil {

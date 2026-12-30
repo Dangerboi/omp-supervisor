@@ -84,10 +84,10 @@ function hubPlacing(spawns: object[], more: Hub = () => undefined): Hub {
 }
 
 async function harness(hub: Hub, { context = {}, settings = {}, entries = [] as unknown[], api = undefined as undefined | ((path: string, body: any) => object) } = {}) {
-  const calls: Call[] = [], hooks = new Map(), started: { spec: any; run: any; id: string }[] = [], sent: any[] = [];
+  const registered: any[] = [], calls: Call[] = [], hooks = new Map(), started: { spec: any; run: any; id: string }[] = [], sent: any[] = [];
   const pi = {
     on: (event: string, fn: unknown) => hooks.set(event, fn), getSessionName: () => "offload", registerCommand(name: string, spec: any) { hooks.set(`command:${name}`, spec.handler); },
-    registerTool() {}, typebox: { Type: new Proxy({}, { get: () => (...args: unknown[]) => ({ args }) }) },
+    registerTool(tool: any) { registered.push(tool); }, typebox: { Type: new Proxy({}, { get: () => (...args: unknown[]) => ({ args }) }) },
     getAllTools: () => [{ name: "read" }],
     pi: { VERSION: "19.9.0", Settings: { instance: {} }, settings: { getGlobalSettings: () => settings, getProjectSettings: () => ({}) } },
     sendUserMessage() {}, sendMessage: (message: unknown) => sent.push(message), appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
@@ -119,7 +119,7 @@ async function harness(hub: Hub, { context = {}, settings = {}, entries = [] as 
     const answer = await hooks.get("tool_call")({ toolName: "task", toolCallId: id, input }, ctx);
     return { id, answer };
   };
-  return { calls, hooks, started, ctx, entries, task, sent: (name: string) => calls.filter(call => call.name === name).map(call => call.args) };
+  return { calls, hooks, started, ctx, entries, task, tool: (name: string) => registered.find(tool => tool.name === name), sent: (name: string) => calls.filter(call => call.name === name).map(call => call.args) };
 }
 
 const batch = (...items: object[]) => ({ context: "shared background", tasks: items.length ? items : [
@@ -461,4 +461,27 @@ test("a half written folder is reported as such, with its commands whole", async
   const text = await h.started[0].run(signal());
   expect(text).not.toContain("Nothing was changed");
   expect(text).toContain(partial);
+});
+
+test("a repeat of a moved call whose agents have finished says so and starts nothing", async () => {
+  const h = await harness(hubPlacing([there(1), there(2), there(3)], (name, args) => name === "events" ? { job_id: args.job_id, ...page("done") }
+    : name === "result" ? { status: "done", report: "r" } : undefined));
+  await h.task(batch());
+  for (const { run } of h.started) await run(signal());
+  const { answer } = await h.task(batch());
+  expect(answer.block).toBe(true);
+  expect(answer.reason).toContain("agents finished (One, Two, Three), so nothing was started now");
+  expect(answer.reason).not.toContain("are running");
+  expect(h.sent("run")).toHaveLength(3);
+});
+
+test("a message that continues a moved job is followed by this session, which reads it", async () => {
+  const h = await harness(hubPlacing([there()], (name, args) => name === "message" ? { job_id: "sub_next", continued: true, continued_job_id: args.job_id }
+    : name === "events" ? { job_id: args.job_id, ...page("done") } : name === "result" ? { status: "done", report: "r" } : undefined));
+  await h.task(batch({ name: "One", agent: "task", task: "w", solutionSpace: "x" }));
+  const sent = await h.tool("remote").execute("call-msg", { op: "message", to: "sub_1", message: "and more" }, undefined, undefined, h.ctx);
+  expect(sent.content.at(-1).text).toContain("the new job sub_next");
+  expect(h.started.map(({ spec }) => [spec.name, spec.task])).toEqual([["One", "w"], ["One", "w"]]);
+  await h.started[1].run(signal());
+  expect(h.sent("events").filter(args => args.job_id === "sub_next")[0]).toMatchObject({ watcher_session_id: "sess-offload" });
 });

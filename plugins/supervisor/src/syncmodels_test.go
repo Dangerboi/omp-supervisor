@@ -477,7 +477,7 @@ func TestSyncedModelMustPassTheRulesOfTheCaller(t *testing.T) {
 		access, lease, _, err := chooseModelAccess(context.Background(), target, e.host.Alias, "job_rules",
 			modelWanted{Raw: raw, Plan: fallbackPlan{Policy: accessTask}, Rules: rules})
 		if lease != nil {
-			lease.Release()
+			hubGateway().Revoke("job_rules")
 		}
 		return access, err
 	}

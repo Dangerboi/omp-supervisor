@@ -1266,9 +1266,8 @@ const SYNC_OPS = {
         if (!Number.isFinite(available) || !Number.isFinite(installed))
             throw new HostError("host_error", "This host's memory cannot be read");
         await sendReply({
-            type: "host_load", mem_available_mb: available, mem_total_mb: installed, cpus: os.cpus().length,
+            type: "host_load", mem_available_mb: available, mem_total_mb: installed,
             cpu_percent: total > 0 ? Math.min(100, Math.max(0, (after.busy - before.busy) / total * 100)) : 0,
-            load1: os.loadavg()[0],
         });
     },
     async hello(request, { home, binary }) {
@@ -2244,7 +2243,7 @@ function assistantText(message) {
 }
 // Follows omp's frames as they pass and keeps the session id and the last finished turn in the record.
 function frameWatcher(record, save, stopping, finished) {
-    let parts = [], size = 0, skipping = false, endChunk = "", report = "", stopReason = "", failure = "", aside = false;
+    let parts = [], size = 0, skipping = false, endChunk = "", report = "", stopReason = "", failure = "", aside = false, open = false;
     const note = message => {
         // What is said after a message of another job or of the hub is not the task's report.
         if (message?.role === "user")
@@ -2261,6 +2260,7 @@ function frameWatcher(record, save, stopping, finished) {
         // A turn cut off because the launcher is ending omp did not finish.
         if (stopReason === "aborted" && stopping())
             return;
+        open = false;
         Object.assign(record, { finished: true, report, stop_reason: stopReason, error: failure });
         save();
         finished();
@@ -2296,6 +2296,7 @@ function frameWatcher(record, save, stopping, finished) {
         }
         else if (type === "agent_start") {
             stopReason = failure = "";
+            open = true;
             record.finished = false;
             delete record.code;
             save();
@@ -2314,7 +2315,8 @@ function frameWatcher(record, save, stopping, finished) {
             note(Array.isArray(frame.messages) ? frame.messages.findLast(message => message?.role === "assistant") : undefined);
             finish();
         }
-        else if (frame.status === "error") {
+        // A prompt refused while a turn goes on leaves that turn to end by itself; the cost cap ends it.
+        else if (frame.status === "error" && (!open || frame.error?.code === "cost_cap")) {
             if (frame.error?.code === "cost_cap")
                 record.code = "cost_cap";
             stopReason = "error";

@@ -126,6 +126,49 @@ func TestAnAttachedJobNobodyReadsIsEnded(t *testing.T) {
 		e.cut("job_state", "connection reset")
 		unread(t, e, e.restart(job))
 	})
+	t.Run("a follow-up, attached once read", func(t *testing.T) {
+		e := newLandEnv(t)
+		args := e.args("[write first.txt]")
+		// With an agent, as a moved spawn has, its continuation is launched in the background.
+		args["sync"] = map[string]any{"land": "apply", "attached": true, "agent": map[string]any{"name": "helper"}}
+		args["root_session_id"], args["parent_session_id"] = "parent", "parent"
+		job := e.applying(args)
+		read := func(job *Job) {
+			callTool(t, handleEvents, map[string]any{"job_id": job.ID, "watcher_session_id": "parent"})
+		}
+		e.until("the first agent to be done", func() bool {
+			read(job)
+			status, _ := syncState(job)
+			return status != "running"
+		})
+		res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[hold]", "mode": "follow_up"})
+		if res.IsError {
+			t.Fatalf("steer: %v", out)
+		}
+		next := e.job(out)
+		e.held(next, 1)
+		// Whoever sent the message need not be able to read the job it started.
+		time.Sleep(2 * attachedUnread)
+		if status, _ := syncState(next); status != "running" {
+			t.Fatalf("a follow-up nobody has read was ended: %s", status)
+		}
+		read(next)
+		unread(t, e, next)
+	})
+	t.Run("asleep", func(t *testing.T) {
+		e, job := start(t, true)
+		e.held(job, 1)
+		callTool(t, handleEvents, map[string]any{"job_id": job.ID, "watcher_session_id": "parent"})
+		// Held, the job cannot be looked at, as while the machine sleeps.
+		job.mu.Lock()
+		time.Sleep(2 * attachedUnread)
+		job.mu.Unlock()
+		time.Sleep(10 * attachedLook)
+		if status, _ := syncState(job); status != "running" {
+			t.Fatalf("ended for the time nobody could look: %s", status)
+		}
+		unread(t, e, job)
+	})
 	t.Run("not attached", func(t *testing.T) {
 		e, job := start(t, false)
 		e.held(job, 1)

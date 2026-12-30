@@ -103,21 +103,6 @@ type gatewayLease struct {
 	client  *gatewayClient
 }
 
-// Release revokes the token; the gateway notices within 10 s. It does nothing
-// once a later Acquire for the same job has replaced this lease.
-func (l *gatewayLease) Release() {
-	m := l.gateway
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	l.client.dropped = true
-	if m.clients[l.jobID] != l.client {
-		return
-	}
-	delete(m.clients, l.jobID)
-	m.saveLocked()
-	m.armIdleLocked()
-}
-
 // movedAway reports a lease that was revoked because the gateway had to take another port.
 func (l *gatewayLease) movedAway() bool {
 	l.gateway.mu.Lock()

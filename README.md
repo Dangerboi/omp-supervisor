@@ -47,6 +47,8 @@ Prebuilt binaries for Linux, macOS, and Windows are published on the [GitHub rel
 
 When you start the binary yourself without the plugin wrapper, it listens on `127.0.0.1:8000` by default (`FASTMCP_HOST` and `FASTMCP_PORT`). When the plugin starts the binary, it sets `FASTMCP_PORT` from `SUPERVISOR_PORT` (default `18200`).
 
+Before going back to an older release, let synced jobs finish and collect their work. An older hub does not know about them: it marks a running one as failed and forgets that it was synced, so its work is never fetched, also after you update again.
+
 ### Connection file
 
 Clients read `~/.omp/agent/supervisor-connection.json` at every session start. Keep this file private (`0600` on Unix, owner-only on Windows) and never commit it.
@@ -171,7 +173,7 @@ The session stores only job IDs, wave names, and event cursors, so resuming a se
 
 ### Steering, continuing, and deadlines
 
-- **Mid-run steering:** `steer` (alias `message`) delivers input to a running RPC job. Set `mode` to `steer` (default, interrupts the current turn), `aside` (lands at a step boundary without aborting the active tool batch), or `follow_up` (runs when the agent would otherwise finish). `aside` needs an `omp` build that supports it for jobs; stock `omp` does not report that support, so use `steer` or `follow_up` there. Print-mode jobs and jobs whose hub restarted cannot be steered mid-run. A message to a [synced job](#running-a-job-on-a-copy-of-your-files) that is preparing, in setup, waiting for a host or reconnecting is kept and delivered once when its agent takes input.
+- **Mid-run steering:** `steer` (alias `message`) delivers input to a running RPC job. Set `mode` to `steer` (default, interrupts the current turn), `aside` (lands at a step boundary without aborting the active tool batch), or `follow_up` (runs when the agent would otherwise finish). `aside` needs an `omp` build that supports it for jobs; stock `omp` does not report that support, so use `steer` or `follow_up` there. Print-mode jobs and jobs whose hub restarted cannot be steered mid-run. A message to a [synced job](#running-a-job-on-a-copy-of-your-files) that is preparing, in setup, waiting for a host or reconnecting is kept and delivered once when its agent takes input. A message to any other job that is still starting waits for its omp to take the first prompt, at most 25 seconds in all, and is otherwise refused as not sent; send it again. A message that omp has not answered within that time may still arrive.
 - **Continuing finished jobs:** Sending `steer` or `message` to a finished `omp` job (`done`, `error`, or `canceled`) launches a new job that resumes the original session (`-r`), inheriting machine, `cwd`, model selector, effort, tool limits, and `maxTime`. Sending to an older link in a continuation chain walks forward to the newest link.
 - **Deadlines and `extend`:** Remote `omp` jobs and agent backend jobs default to `maxTime: "6h"` (local `omp` jobs without `max_time` have no limit). Valid durations run from `1s` to `24h`. Use `extend` with `to` and either `maxTime` (new total limit from start, such as `8h`) or `add` (added to the current deadline, such as `2h`). When a deadline expires, the Supervisor aborts the job with status `error`, exit code `124`, and `termination_reason` set to `timed_out`.
 
@@ -302,7 +304,7 @@ A **need** is a tag of the host, an operating system (`linux`, `darwin`, `win32`
 
 **What counts as an agent:** every unfinished job this hub has on the host, synced or not, and each of its running subagents. A synced job keeps its place until its status is final, also while it is set up, reconnects, is paused for quota, has its work collected, or lands. A refused launch gives its place back. After a hub restart the count follows from the saved jobs. A hub counts only its own jobs: when two hubs, or you, use one host, they see each other only through the memory and CPU the host reports.
 
-**CPU** counts only once it has been measured for 30 seconds. After a launch with `auto`, the hub measures every host every 10 seconds for 10 minutes. The first launch after a quiet time goes by memory and agent count alone.
+**CPU** counts only once it has been measured for 30 seconds. After a launch with `auto`, the hub measures every host every 10 seconds for 10 minutes. The first launch or moved `task` call after a quiet time goes by memory and agent count alone, however busy the CPU is.
 
 The host is chosen once. A repeated launch with the same `idempotencyKey`, a continued job, a quota resume and a reconnect stay on it. If the launch fails after the choice, for example in the secret scan, no other host is tried. A named `machine` is used even when it is full or lacks a need.
 

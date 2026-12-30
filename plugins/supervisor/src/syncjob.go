@@ -291,7 +291,7 @@ func (s *jobSync) next() *jobSync {
 		}
 	}
 	return &jobSync{
-		SetupBase: s.SetupBase, FrameBase: frame, Land: s.Land, Attached: s.Attached, Repair: repair,
+		SetupBase: s.SetupBase, FrameBase: frame, Land: s.Land, Repair: repair,
 		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
 		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind, HostCopy: s.HostCopy,
 		Setup: s.Setup, Check: s.Check, Platform: s.Platform, EnvFile: s.EnvFile, Agent: s.Agent, Access: s.Access, PickID: s.PickID,
@@ -731,9 +731,6 @@ func continueSyncLater(spec jobSpec, job *Job, limit time.Duration) (*Job, error
 	store.armDeadlineLocked(job)
 	job.mu.Unlock()
 
-	if job.Sync.Attached {
-		store.endUnread(job)
-	}
 	spec.attach = &workerAttach{job: job, logPath: job.LogPath}
 	spec.ctx = ctx
 	goSync(func() {

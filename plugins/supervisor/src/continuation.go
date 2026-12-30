@@ -160,7 +160,7 @@ func launchContinuation(tail *Job, spec jobSpec) (*Job, error) {
 	}
 	child, err := startJob(spec)
 	if err != nil {
-		return nil, fmt.Errorf("continuing job %s failed to launch: %v", tailID, err)
+		return nil, fmt.Errorf("continuing job %s failed to launch: %w", tailID, err)
 	}
 
 	child.mu.Lock()

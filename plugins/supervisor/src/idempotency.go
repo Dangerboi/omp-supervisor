@@ -256,6 +256,23 @@ func (s *IdempotencyStore) abort(kind idempotencyKind, scope, key string) {
 	}
 }
 
+// prune forgets the keys of one kind that begin with prefix and were last touched before before.
+// A launch still under way keeps its record.
+func (s *IdempotencyStore) prune(kind idempotencyKind, prefix string, before time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, rec := range s.records {
+		if rec.Kind != kind || !strings.HasPrefix(rec.Key, prefix) || !rec.UpdatedAt.Before(before) || s.inflight[id] != nil {
+			continue
+		}
+		if err := os.Remove(filepath.Join(s.dir, id+".json")); err != nil && !os.IsNotExist(err) {
+			log.Printf("Warning: failed to forget idempotency_key %q: %v", rec.Key, err)
+			continue
+		}
+		delete(s.records, id)
+	}
+}
+
 // revoke gives a launch up, also one that has not arrived yet, and returns what it has launched.
 func (s *IdempotencyStore) revoke(kind idempotencyKind, scope, key string) (string, error) {
 	id := idempotencyRecordID(kind, scope, key)

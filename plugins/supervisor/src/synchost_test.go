@@ -151,7 +151,7 @@ func TestSyncHostRoundTripBringsTheHostsEditBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !collected.Changed || !collected.CommittedLeftovers || branch == "" {
+	if !collected.Changed || branch == "" {
 		t.Fatalf("collected %+v onto branch %q", collected, branch)
 	}
 	got, err := exec.CommandContext(ctx, "git", "-C", repo, "show", branch+":agent.txt").CombinedOutput()
