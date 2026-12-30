@@ -182,12 +182,7 @@ func runGitleaks(ctx context.Context, bin, off string, snap *repoSnapshot, merge
 		"--exit-code", strconv.Itoa(gitleaksFoundExit), "--report-format", "json", "--report-path", "-", "--log-opts", logOpts, ".")
 	// gitleaks looks for the ignore file from its working directory.
 	cmd.Dir = snap.Root
-	for _, kv := range os.Environ() {
-		if name, _, _ := strings.Cut(kv, "="); !gitLocalEnv[name] {
-			cmd.Env = append(cmd.Env, kv)
-		}
-	}
-	cmd.Env = append(cmd.Env, "GIT_NO_REPLACE_OBJECTS=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = append(gitEnv(), "GIT_NO_REPLACE_OBJECTS=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
 	cmd.Env = append(cmd.Env, snap.env...)
 	report := &cappedBuffer{max: maxScanReport}
 	var complained anyOutput

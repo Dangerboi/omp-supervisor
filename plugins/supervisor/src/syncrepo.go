@@ -91,6 +91,17 @@ func gitExitCode(err error) int {
 	return -1
 }
 
+// gitEnv is this process's environment without what would point git elsewhere, and without drop.
+func gitEnv(drop ...string) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if name, _, _ := strings.Cut(kv, "="); !gitLocalEnv[name] && !slices.Contains(drop, name) {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
 func runGit(ctx context.Context, dir string, env []string, stdin io.Reader, stdout io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", append([]string{
 		"-c", "core.hooksPath=" + os.DevNull,
@@ -100,12 +111,7 @@ func runGit(ctx context.Context, dir string, env []string, stdin io.Reader, stdo
 		"-c", "maintenance.auto=false",
 	}, args...)...)
 	cmd.Dir = dir
-	for _, kv := range os.Environ() {
-		if name, _, _ := strings.Cut(kv, "="); !gitLocalEnv[name] {
-			cmd.Env = append(cmd.Env, kv)
-		}
-	}
-	cmd.Env = append(cmd.Env, "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = append(gitEnv(), "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
 	cmd.Env = append(cmd.Env, env...)
 	stderr := &tailBuffer{max: maxGitStderrBytes}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
@@ -385,17 +391,24 @@ func (a *anyOutput) Write(p []byte) (int, error) {
 }
 
 func refuseUnfinished(ctx context.Context, root string) error {
-	var unmerged anyOutput
-	if err := runGit(ctx, root, nil, nil, &unmerged, "ls-files", "-u", "-z"); err != nil {
-		return err
-	}
-	const advice = `; finish or abort it, or sync with from: "commit"`
+	state, unmerged, err := unfinished(ctx, root)
 	if unmerged {
-		return errors.New("cannot snapshot: the index has unresolved conflicts" + advice)
+		state = "the index has unresolved conflicts"
+	} else if state != "" {
+		state += " is in progress"
 	}
-	gitDir, err := gitOutput(ctx, root, nil, "rev-parse", "--path-format=absolute", "--git-dir")
-	if err != nil {
+	if err != nil || state == "" {
 		return err
+	}
+	return errors.New("cannot snapshot: " + state + `; finish or abort it, or sync with from: "commit"`)
+}
+
+// unfinished says what is left half done in a worktree: the operation that is under way, "" for
+// none, and whether the index has conflicts.
+func unfinished(ctx context.Context, worktree string) (operation string, unmerged bool, err error) {
+	gitDir, err := gitOutput(ctx, worktree, nil, "rev-parse", "--path-format=absolute", "--git-dir")
+	if err != nil {
+		return "", false, err
 	}
 	for _, state := range []struct{ path, name string }{
 		{"MERGE_HEAD", "a merge"},
@@ -406,12 +419,15 @@ func refuseUnfinished(ctx context.Context, root string) error {
 		{"sequencer", "a cherry-pick or revert of several commits"},
 	} {
 		if _, err := os.Lstat(filepath.Join(gitDir, state.path)); err == nil {
-			return errors.New("cannot snapshot: " + state.name + " is in progress" + advice)
+			operation = state.name
+			break
 		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
+			return "", false, err
 		}
 	}
-	return nil
+	var listed anyOutput
+	err = runGit(ctx, worktree, nil, nil, &listed, "ls-files", "-u", "-z")
+	return operation, bool(listed), err
 }
 
 // copyIndex keeps the index's modification time: git compares it with file

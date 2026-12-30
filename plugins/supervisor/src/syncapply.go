@@ -24,6 +24,8 @@ const (
 	landApply   = "apply"
 	applyStem   = "apply-"
 	applyFolder = "your folder"
+
+	landSessionEnded = "the session that started the job ended before its result"
 )
 
 var (
@@ -112,23 +114,42 @@ func holdIndex(ctx context.Context, root, jobID string) (release func(), err err
 		}
 	}
 	err = retryMove(ctx, func() (bool, error) {
-		file, err := os.OpenFile(lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if errors.Is(err, fs.ErrExist) {
-			if held, readErr := os.ReadFile(lock); readErr == nil && bytes.Equal(held, mine) {
-				return false, nil
-			}
-			return true, fmt.Errorf("%s exists: a git command runs there, or one was interrupted and left it", lock)
-		}
-		if err != nil {
+		err := placeLock(lock, lock+".omp-"+jobID, mine)
+		if !errors.Is(err, fs.ErrExist) {
 			return false, err
 		}
-		_, err = file.Write(mine)
-		return false, errors.Join(err, file.Close())
+		if held, readErr := os.ReadFile(lock); readErr == nil && bytes.Equal(held, mine) {
+			return false, nil
+		}
+		return true, fmt.Errorf("%s exists: a git command runs there, or one was interrupted and left it", lock)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return release, nil
+}
+
+// placeLock makes lock holding mine: written to draft and linked into place, so that it is never
+// there half written. It fails with fs.ErrExist while the lock is taken.
+func placeLock(lock, draft string, mine []byte) error {
+	defer os.Remove(draft)
+	if err := os.WriteFile(draft, mine, 0o644); err != nil {
+		return err
+	}
+	err := os.Link(draft, lock)
+	if err == nil || errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	// Not every file system has hard links.
+	file, err := os.OpenFile(lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(mine)
+	if err = errors.Join(err, file.Close()); err != nil {
+		_ = os.Remove(lock)
+	}
+	return err
 }
 
 // applyStop says why nothing may be written any more, "" when it may. It is asked right before the
@@ -140,8 +161,8 @@ func (j *Job) applyStop(ctx context.Context) string {
 	switch {
 	case ctx.Err() != nil || st.Landing.cancelAsked || j.Status != "running" || st.Pending == nil || st.Pending.Status != "done":
 		return landCanceledBy
-	case st.Attached && (st.gone || time.Since(st.seen) >= applyWatchFresh):
-		return "the session that started the job ended before its result"
+	case st.Attached && st.gone:
+		return landSessionEnded
 	}
 	return ""
 }
@@ -186,6 +207,14 @@ func (s *JobStore) applyTree(ctx context.Context, j *Job, t *target, env []strin
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), landMoveLimit)
 	defer cancel()
 	landStep("saved")
+	// A session that has not looked for a while gets the time to, before the folder is locked.
+	j.mu.RLock()
+	attached := j.Sync.Attached
+	j.mu.RUnlock()
+	if attached && !sessionThere(ctx, j) {
+		unmoved()
+		return landWait("%s, so nothing was changed in %s", landSessionEnded, root), false
+	}
 	release, err := holdIndex(writeCtx, root, j.ID)
 	if err != nil {
 		unmoved()
@@ -216,7 +245,7 @@ func (s *JobStore) applyTree(ctx context.Context, j *Job, t *target, env []strin
 		return landWait("%s, so nothing was changed in %s", why, root), false
 	}
 	landStep("write")
-	if err := moveGitEnv(writeCtx, root, env, "read-tree", "-m", "-u", "--no-recurse-submodules", t.Tip, after); err != nil {
+	if err := moveGit(writeCtx, root, env, "read-tree", "-m", "-u", "--no-recurse-submodules", t.Tip, after); err != nil {
 		written, _, readErr := sortWritten(writeCtx, root, t.Tip, after, changed, gitKilled(err))
 		if readErr == nil && len(written) == 0 {
 			unmoved()
@@ -225,17 +254,17 @@ func (s *JobStore) applyTree(ctx context.Context, j *Job, t *target, env []strin
 		return partialApply(writeCtx, root, t.Tip, after, written, errors.Join(err, readErr)), false
 	}
 	landStep("applied")
-	return appliedOutcome(writeCtx, root, env, t.Tip, after, changed), false
+	return appliedOutcome(writeCtx, root, env, t.Tip, after), false
 }
 
 // appliedOutcome looks for what was written. What git only noted in the index, as it does outside a
 // sparse checkout or for a submodule, is not in the folder: then all of it is taken back.
-func appliedOutcome(ctx context.Context, root string, env []string, before, after string, changed []string) landOutcome {
-	kept, err := indexOnly(ctx, root, env, before, after, changed)
+func appliedOutcome(ctx context.Context, root string, env []string, before, after string) landOutcome {
+	kept, err := indexOnly(ctx, root, env, before, after)
 	if err == nil && len(kept) == 0 {
 		return landOutcome{landed: true, applied: true}
 	}
-	if back := moveGitEnv(ctx, root, env, "read-tree", "-m", "-u", "--no-recurse-submodules", after, before); back != nil {
+	if back := moveGit(ctx, root, env, "read-tree", "-m", "-u", "--no-recurse-submodules", after, before); back != nil {
 		return partialApply(ctx, root, before, after, kept, errors.Join(err, back))
 	}
 	if err != nil {
@@ -246,7 +275,7 @@ func appliedOutcome(ctx context.Context, root string, env []string, before, afte
 
 // indexOnly returns those of paths that the index env names holds as after does and the folder does
 // not.
-func indexOnly(ctx context.Context, root string, env []string, before, after string, paths []string) ([]string, error) {
+func indexOnly(ctx context.Context, root string, env []string, before, after string) ([]string, error) {
 	flags, err := gitOutput(ctx, root, env, "ls-files", "-v", "-z")
 	if err != nil {
 		return nil, err
@@ -465,6 +494,7 @@ func partialApply(ctx context.Context, root, before, after string, paths []strin
 	if len(paths) > 0 {
 		fmt.Fprintf(&b, "; these files there are not as before the apply: %s", namedPaths(paths))
 	}
+	fmt.Fprintf(&b, ". The commands work until the job's checkout is removed, about %d days after it ends", int(checkoutKeep().Hours())/24)
 	fmt.Fprintf(&b, ". Your index is as it was. Save your own edits and files at the paths of the change first. To finish, run `%s`. To undo, run `%s`.", command(before, after), command(after, before))
 	out := landWait("%s holds part of the change", root)
 	out.partial, out.keep = b.String(), true
@@ -507,7 +537,7 @@ func (s *JobStore) takeUpApply(j *Job, st jobSync, l landState) (landOutcome, bo
 		}
 	}
 	if done {
-		out := appliedOutcome(ctx, root, env, l.Before, l.Commit, changed)
+		out := appliedOutcome(ctx, root, env, l.Before, l.Commit)
 		out.keep = out.keep || out.partial != ""
 		return out, true
 	}

@@ -268,29 +268,13 @@ func refuseRebasing(common, ref string) error {
 }
 
 func refuseBusyWorktree(ctx context.Context, worktree string) error {
-	gitDir, err := gitOutput(ctx, worktree, nil, "rev-parse", "--path-format=absolute", "--git-dir")
-	if err != nil {
+	operation, unmerged, err := unfinished(ctx, worktree)
+	switch {
+	case err != nil:
 		return err
-	}
-	for _, state := range []struct{ path, name string }{
-		{"MERGE_HEAD", "a merge"},
-		{"rebase-merge", "a rebase"},
-		{"rebase-apply", "a rebase or am"},
-		{"CHERRY_PICK_HEAD", "a cherry-pick"},
-		{"REVERT_HEAD", "a revert"},
-		{"sequencer", "a cherry-pick or revert of several commits"},
-	} {
-		if _, err := os.Lstat(filepath.Join(gitDir, state.path)); err == nil {
-			return fmt.Errorf("%s is in progress in %q", state.name, worktree)
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-	}
-	var unmerged anyOutput
-	if err := runGit(ctx, worktree, nil, nil, &unmerged, "ls-files", "-u", "-z"); err != nil {
-		return err
-	}
-	if unmerged {
+	case operation != "":
+		return fmt.Errorf("%s is in progress in %q", operation, worktree)
+	case unmerged:
 		return fmt.Errorf("the index of %q has unresolved conflicts", worktree)
 	}
 	return nil
@@ -334,41 +318,23 @@ func dirtyOverlap(ctx context.Context, t *target, changedPaths []string) ([]stri
 			}
 		}
 	}
-	staged, err := gitOutput(ctx, t.Worktree, nil, "ls-files", "-s", "-z")
-	if err != nil {
-		return nil, err
-	}
-	ignoreCase, err := gitOutput(ctx, t.Worktree, nil, "config", "--type=bool", "--get", "core.ignorecase")
-	if err != nil && gitExitCode(err) != 1 {
-		return nil, err
-	}
-	fold := func(p string) string { return p }
-	if ignoreCase == "true" {
-		// Else a rename that changes only the case finds its own file in the way.
-		fold = strings.ToLower
-	}
-	tracked := map[string]bool{} // true for a gitlink
-	for _, entry := range splitNUL(staged) {
-		if meta, path, ok := strings.Cut(entry, "\t"); ok {
-			tracked[fold(path)] = strings.HasPrefix(meta, "160000 ")
-		}
-	}
-
-	var overlap []string
+	var overlap, clean []string
 	for _, path := range changedPaths {
 		hit := dirty[path] || holdsDirty[path]
 		for i := 0; !hit && i < len(path); i++ {
 			hit = path[i] == '/' && dirty[path[:i]]
 		}
-		if !hit {
-			if hit, err = untrackedInTheWay(t.Worktree, path, tracked, fold); err != nil {
-				return nil, err
-			}
-		}
 		if hit {
 			overlap = append(overlap, path)
+		} else {
+			clean = append(clean, path)
 		}
 	}
+	ignored, err := ignoredInTheWay(ctx, t.Worktree, nil, clean)
+	if err != nil {
+		return nil, err
+	}
+	overlap = append(overlap, ignored...)
 	slices.Sort(overlap)
 	return slices.Compact(overlap), nil
 }
@@ -749,12 +715,7 @@ func landFailure(parent, limited context.Context, step string, limit time.Durati
 func runUserGit(ctx context.Context, dir string, drop, env []string, stdout, stderr io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	for _, kv := range os.Environ() {
-		if name, _, _ := strings.Cut(kv, "="); !gitLocalEnv[name] && !slices.Contains(drop, name) {
-			cmd.Env = append(cmd.Env, kv)
-		}
-	}
-	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "SSH_ASKPASS_REQUIRE=never")
+	cmd.Env = append(gitEnv(drop...), "GIT_TERMINAL_PROMPT=0", "SSH_ASKPASS_REQUIRE=never")
 	cmd.Env = append(cmd.Env, env...)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	detachFromTerminal(cmd)
@@ -940,24 +901,16 @@ func moveCheckedOut(ctx context.Context, t *target, commit string) error {
 // bringOver takes index and files from one commit to another: git keeps staged and flagged
 // entries, applies filters and sparse rules, and takes and frees the index lock.
 func bringOver(ctx context.Context, worktree, from, to string) error {
-	if err := refreshIndex(ctx, worktree); err != nil {
+	// git looks at files whose times changed: read-tree refuses them unread.
+	if err := moveGit(ctx, worktree, nil, "update-index", "-q", "--refresh"); err != nil {
 		return err
 	}
-	return moveGit(ctx, worktree, "read-tree", "-m", "-u", "--no-recurse-submodules", from, to)
-}
-
-// refreshIndex has git look at files whose times changed: read-tree refuses them unread.
-func refreshIndex(ctx context.Context, worktree string) error {
-	return moveGit(ctx, worktree, "update-index", "-q", "--refresh")
+	return moveGit(ctx, worktree, nil, "read-tree", "-m", "-u", "--no-recurse-submodules", from, to)
 }
 
 // moveGit runs a git command of a move in a process group of its own, so that what kills the hub's
 // does not cut it off halfway. Its messages go to a file: a pipe to a dead hub would kill it.
-func moveGit(ctx context.Context, dir string, args ...string) error {
-	return moveGitEnv(ctx, dir, nil, args...)
-}
-
-func moveGitEnv(ctx context.Context, dir string, env []string, args ...string) error {
+func moveGit(ctx context.Context, dir string, env []string, args ...string) error {
 	said, err := os.CreateTemp("", "omp-land-git-*")
 	if err != nil {
 		return err
@@ -969,12 +922,7 @@ func moveGitEnv(ctx context.Context, dir string, env []string, args ...string) e
 		"-c", "gc.auto=0",
 	}, args...)...)
 	cmd.Dir = dir
-	for _, kv := range os.Environ() {
-		if name, _, _ := strings.Cut(kv, "="); !gitLocalEnv[name] {
-			cmd.Env = append(cmd.Env, kv)
-		}
-	}
-	cmd.Env = append(cmd.Env, "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "SSH_ASKPASS_REQUIRE=never")
+	cmd.Env = append(gitEnv(), "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "SSH_ASKPASS_REQUIRE=never")
 	cmd.Env = append(cmd.Env, env...)
 	cmd.Stderr = said
 	detachFromTerminal(cmd)
@@ -1011,7 +959,7 @@ func partialMove(ctx context.Context, t *target, commit string, paths []string, 
 	reset := func(from, to string) string {
 		return fmt.Sprintf("git -C %s read-tree --reset -u %s %s", wt, from, to)
 	}
-	fmt.Fprintf(&b, ". Save your own edits and files at the paths of the landing first.")
+	fmt.Fprintf(&b, ". Save your own edits and files at the paths of the landing first. The commands name a commit that no branch holds, which git keeps for about two weeks.")
 	if lock, err := indexLock(ctx, t.Worktree); err == nil {
 		if _, err := os.Lstat(lock); err == nil {
 			fmt.Fprintf(&b, " Remove %s once no git command runs there.", lock)
