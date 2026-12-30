@@ -143,6 +143,33 @@ func withLevel(model, level string) string {
 	return model + ":" + level
 }
 
+// hostModelRefusal says why a job's model can run neither on the host's login nor through this
+// machine's gateway, or "". It takes no lease, so a choice of hosts can ask every one of them.
+func hostModelRefusal(ctx context.Context, remote *remoteMachine, want modelWanted, roles map[string]string, served func() map[string]bool) (string, error) {
+	selector := firstNonEmpty(want.Model, want.Raw)
+	model, _ := hubSelector(ctx, selector, roles)
+	if model == "" {
+		host, err := loadMachineModels(ctx, remote, true)
+		if err != nil || len(host.Catalog) > 0 {
+			return "", err
+		}
+		return fmt.Sprintf("this machine's omp names no model for %q, and omp there lists none it has a login for", firstNonEmpty(selector, defaultModelSelector)), nil
+	}
+	if want.Destination != nil {
+		model = want.Destination.route(model)
+	}
+	for _, rule := range want.Rules {
+		if !rule.admits(model) {
+			return fmt.Sprintf("%s resolves to %s here, but %s allows only %s", firstNonEmpty(selector, "the default model"), model, rule.Source, strings.Join(rule.Patterns, ", ")), nil
+		}
+	}
+	available, err := hostModelAccess(ctx, remote, []string{model})
+	if err != nil || slices.Contains(available, model) || served()[model] {
+		return "", err
+	}
+	return fmt.Sprintf("no login for %s there, and none on this machine to pass on", model), nil
+}
+
 // chooseModelAccess decides, before anything of the repository is copied, what the job's models run on:
 // the host's login when it has the job's model, else a lease on this machine's gateway. A nil access
 // means this machine names no model, and the host's settings decide as they do without sync.

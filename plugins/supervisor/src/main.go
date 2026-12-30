@@ -254,6 +254,9 @@ type JobStore struct {
 	jobs    map[string]*Job
 	dataDir string
 	logsDir string
+
+	placeOnce sync.Once
+	place     *placer
 }
 
 const (
@@ -1194,7 +1197,7 @@ func registerTools(s *server.MCPServer) {
 
 	runTool := mcp.NewTool("run",
 		mcp.WithDescription("Launch, resume or continue a child OMP process on a machine from machines (launch targets, not live session IDs). Remote jobs use RPC and remain steerable."),
-		mcp.WithString("machine", mcp.Description("Exact id from machines; omitted uses the machine machines marks default (the Supervisor host when none is). Not an agent_id from agents. Unknown machines fail, never fall back locally.")),
+		mcp.WithString("machine", mcp.Description("Exact id from machines; omitted uses the machine machines marks default (the Supervisor host when none is). Not an agent_id from agents. Unknown machines fail, never fall back locally. With sync, \"auto\" picks the SSH host: the receipt's placement says which one and why each other one was left out.")),
 		mcp.WithString("prompt", mcp.Required(), mcp.Description("Prompt to execute")),
 		sourceOption,
 		mcp.WithString("model", mcp.Description("Same model menu as the task tool, checked against the destination machine; omitted = the destination's @default.")),
@@ -1223,7 +1226,7 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("max_cost", mcp.Description("USD budget for the job (omp --max-cost); omp hosts only")),
 		mcp.WithObject("sync",
 			mcp.Description("SSH hosts only: run the job in its own checkout, made from a snapshot of the git repository at cwd on the Supervisor host (uncommitted and untracked files included, ignored ones not). The result comes back to that repository as the branch supervisor/<job_id>; taking the snapshot does not change the caller's branch, index or files. from: \"working\" (default) or \"commit\" (HEAD only). land: \"auto\" (default) puts the work of a job that ends done onto the branch it started from as one commit, after a clean merge and the check command of the repo config, without touching uncommitted work; \"branch\" leaves it on supervisor/<job_id> only. agent: the definition of a task agent {name, system_prompt, tools, model, thinking, spawns, source, omp_version}: its prompt is appended to the host omp's, its tools are narrowed by tools and policy, and model and thinking of this call win over its own. The new files are scanned for secrets and measured before anything is sent; allow_large: true passes the size limit, only after the user agreed."),
-			mcp.Properties(map[string]any{"from": map[string]any{"type": "string", "enum": []string{"working", "commit"}}, "land": map[string]any{"type": "string", "enum": []string{"auto", "branch"}}, "allow_large": map[string]any{"type": "boolean"}, "agent": map[string]any{"type": "object"}}),
+			mcp.Properties(map[string]any{"from": map[string]any{"type": "string", "enum": []string{"working", "commit"}}, "land": map[string]any{"type": "string", "enum": []string{"auto", "branch"}}, "allow_large": map[string]any{"type": "boolean"}, "needs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "agent": map[string]any{"type": "object"}}),
 			func(schema map[string]any) { schema["additionalProperties"] = false },
 		),
 		callerModelPolicyOption,
@@ -1507,6 +1510,8 @@ type jobSpec struct {
 	ctx context.Context
 	// lease is the one the launch chose its model access with, for the first omp start.
 	lease *gatewayLease
+	// placed is set for a launch whose host was chosen.
+	placed *placedLaunch
 }
 
 func startJob(spec jobSpec) (*Job, error) {
@@ -1529,6 +1534,14 @@ func startJob(spec jobSpec) (*Job, error) {
 			return nil, err
 		}
 		spec.Machine = machine
+	}
+	if strings.TrimSpace(spec.Machine) == autoMachine {
+		placed, err := store.placeSyncJob(spec)
+		if err != nil {
+			return nil, err
+		}
+		defer placed.done()
+		spec.Machine, spec.placed = placed.machine, placed
 	}
 	if b, alias, err := resolveBackend(spec.Machine); err != nil {
 		return nil, err
@@ -1599,6 +1612,8 @@ func startJob(spec jobSpec) (*Job, error) {
 			return nil, fmt.Errorf("sync starts in a new checkout, which has no previous session to continue; drop continue or sync")
 		case spec.attach == nil && spec.Sync.prior == nil && normalizeSessionID(spec.SessionID) != "":
 			return nil, fmt.Errorf("sync starts in a new checkout, and a session_id resumes a session of another folder; drop session_id or sync")
+		case spec.attach == nil && spec.placed == nil && len(spec.Sync.Needs) > 0:
+			return nil, fmt.Errorf(`sync.needs chooses a host, so it only works with machine "auto"`)
 		case spec.attach == nil && spec.Sync.prior != nil && spec.Sync.prior.Checkout == "":
 			return nil, fmt.Errorf("the job ended before a checkout was made on the host; start a new run with sync")
 		}
@@ -1662,7 +1677,11 @@ func startJob(spec jobSpec) (*Job, error) {
 		jobID, logPath = spec.attach.job.ID, spec.attach.logPath
 		logFlags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
 	} else {
-		jobID = generateJobID()
+		if spec.placed != nil {
+			jobID = spec.placed.jobID
+		} else {
+			jobID = generateJobID()
+		}
 		logPath = filepath.Join(store.logsDir, fmt.Sprintf("%s.log", jobID))
 	}
 
@@ -2424,6 +2443,9 @@ func (j *Job) addExecutionMetadataLocked(out map[string]any) {
 	out["session_id"] = j.SessionID
 	if view := j.syncViewLocked(); view != nil {
 		out["sync"] = view
+	}
+	if j.Sync != nil && j.Sync.Placement != nil {
+		out["placement"] = j.Sync.Placement
 	}
 	if j.ContinuedFromJobID != "" {
 		out["continued_from_job_id"] = j.ContinuedFromJobID

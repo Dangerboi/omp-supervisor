@@ -83,6 +83,18 @@ test("a synced spawn sends sync with an absolute cwd that defaults to the sessio
   ]);
 });
 
+test("an auto spawn's receipt names the chosen host and why the others were left out", async () => {
+  const placement = { machine: "box", reason: "0 of 32 agents in use", left_out: [{ machine: "old", reason: "lacks the needs: gpu" }] };
+  const h = await harness(name => name === "capabilities" ? synced
+    : name === "events" ? events("running")
+    : { job_id: "sub_s", status: "running", machine: "box", placement, sync: { phase: "preparing" } });
+  const res = await h.run({ op: "spawn", message: "task", machine: "auto", sync: { needs: ["gpu"] } });
+  expect(h.sent("run").map(args => [args.machine, args.sync])).toEqual([["auto", { needs: ["gpu"] }]]);
+  expect(res.content[0].text).toContain("as sub_s on box");
+  expect(res.content[0].text).toContain("The hub chose box: 0 of 32 agents in use. Left out: old (lacks the needs: gpu).");
+  expect(res.details.machine).toBe("box");
+});
+
 test("a hub that does not confirm sync gets no launch", async () => {
   for (const capabilities of [undefined, { protocolVersion: 1, operations: { run: { allowed: true, ready: true } } }]) {
     const h = await harness(name => name === "capabilities" ? capabilities : { job_id: "sub_s", status: "running" });

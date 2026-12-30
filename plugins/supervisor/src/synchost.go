@@ -118,6 +118,8 @@ type hostHello struct {
 	Omp      string   `json:"omp"`
 	Git      string   `json:"git"`
 	Node     string   `json:"node"`
+	// Tools are the asked ones found on the host's PATH.
+	Tools []string `json:"tools"`
 }
 
 type syncReceive struct {
@@ -351,7 +353,7 @@ func oldLauncher(alias string, target *remoteMachine) error {
 	return &hostError{Op: "hello", Code: "old_launcher", Message: message}
 }
 
-func probeHost(ctx context.Context, alias string, target *remoteMachine) (*hostHello, error) {
+func probeHost(ctx context.Context, alias string, target *remoteMachine, tools ...string) (*hostHello, error) {
 	connect := 10 * time.Second
 	if target.ProxyCommand != "" || target.FactoryComputer != "" {
 		connect = 90 * time.Second
@@ -359,7 +361,10 @@ func probeHost(ctx context.Context, alias string, target *remoteMachine) (*hostH
 	ctx, cancel := context.WithTimeout(ctx, connect+hostHelloTimeout)
 	defer cancel()
 	// A launcher without protocol 2 takes this for a launch and refuses its cwd instead of starting omp.
-	request := map[string]string{"op": "hello", "cwd": "\x00"}
+	request := map[string]any{"op": "hello", "cwd": "\x00"}
+	if len(tools) > 0 {
+		request["tools"] = tools
+	}
 	var hello hostHello
 	err := hostCall(ctx, target, "hello", request, nil, func(line []byte, _ io.Reader) error {
 		return hostReply("hello", line, &hello, func() bool { return true })
@@ -384,6 +389,11 @@ func hostSyncHave(ctx context.Context, target *remoteMachine, repoKey string) ([
 	gate := removalGate(target)
 	gate.RLock()
 	defer gate.RUnlock()
+	return hostHave(ctx, target, repoKey)
+}
+
+// hostHave asks without the removal gate, for a caller that sends nothing on the answer.
+func hostHave(ctx context.Context, target *remoteMachine, repoKey string) ([]string, error) {
 	const op = "sync_have"
 	request := struct {
 		Op      string `json:"op"`

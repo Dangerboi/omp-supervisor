@@ -330,6 +330,11 @@ func canonicalSync(raw any) any {
 			delete(out, key)
 		}
 	}
+	if needs, set := out["needs"]; set {
+		if list, ok := needs.([]any); needs == nil || ok && len(list) == 0 {
+			delete(out, "needs")
+		}
+	}
 	if agent, ok := out["agent"].(map[string]any); ok {
 		agent = maps.Clone(agent)
 		delete(agent, "model")

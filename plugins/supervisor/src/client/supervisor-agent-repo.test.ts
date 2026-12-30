@@ -146,7 +146,7 @@ test("sync.allow_large is offered by the remote tool and reaches the hub", async
   expect(launches.map(args => args.sync)).toEqual([{ allow_large: true }]);
 });
 
-test.skipIf(process.platform === "win32")("target add over an existing entry keeps its maxCommands and description", async () => {
+test.skipIf(process.platform === "win32")("target add over an existing entry keeps its maxCommands, description and placing settings", async () => {
   // An ssh that runs the remote command here, so the probe and the install are real.
   const bin = join(home, "bin"), remote = join(home, "remote");
   mkdirSync(bin); mkdirSync(remote);
@@ -155,11 +155,11 @@ test.skipIf(process.platform === "win32")("target add over an existing entry kee
   process.env.PATH = `${bin}:${process.env.PATH}`;
   const machines = join(home, ".omp", "supervisor", "machines.json");
   mkdirSync(join(home, ".omp", "supervisor"), { recursive: true });
-  writeFileSync(machines, JSON.stringify({ box: { sshHost: "old", description: "build box", maxCommands: 5 } }));
+  writeFileSync(machines, JSON.stringify({ box: { sshHost: "old", description: "build box", maxCommands: 5, limits: { agents: 4 }, group: "rack", tags: ["gpu"] } }));
   globalThis.fetch = async () => Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "{\"machines\":[{\"id\":\"box\"}]}" }] } });
   const { run } = load(shippedAgent);
   expect(await run("target add box box.example")).toContain(`replaced box in ${machines}`);
-  expect(JSON.parse(readFileSync(machines, "utf8")).box).toMatchObject({ sshHost: "box.example", description: "build box", maxCommands: 5 });
+  expect(JSON.parse(readFileSync(machines, "utf8")).box).toMatchObject({ sshHost: "box.example", description: "build box", maxCommands: 5, limits: { agents: 4 }, group: "rack", tags: ["gpu"] });
 }, 30000);
 
 test("on waits while the hub rewrites the file, and takes over a lock a killed writer left", async () => {

@@ -204,9 +204,8 @@ func resolvedPath(path string) string {
 	return path
 }
 
-// privateEntry returns the entry of folder, or nil when the private file has none. Every entry is
-// checked, so a mistake does not wait for the launch of its own repository.
-func privateEntry(file, folder string) (*configKeys, error) {
+// privateEntries reads the private file, which may not exist.
+func privateEntries(file string) (map[string]json.RawMessage, error) {
 	data, err := os.ReadFile(file)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -218,10 +217,24 @@ func privateEntry(file, folder string) (*configKeys, error) {
 	if err := json.Unmarshal(data, &entries); err != nil {
 		return nil, fmt.Errorf("the repo config %s is not a JSON object of repository folders: %w", file, err)
 	}
+	return entries, nil
+}
+
+// privateEntry returns the entry of folder, or nil when the private file has none. Every entry is
+// checked, so a mistake does not wait for the launch of its own repository.
+func privateEntry(file, folder string) (*configKeys, error) {
+	entries, err := privateEntries(file)
+	if err != nil {
+		return nil, err
+	}
 	wanted := resolvedPath(folder)
 	var found *configKeys
 	var foundKey string
 	for _, key := range slices.Sorted(maps.Keys(entries)) {
+		// The hub's own settings, which placing reads.
+		if key == "groups" || key == "local" {
+			continue
+		}
 		where := file + ": " + strconv.Quote(key)
 		path := key
 		if rest, ok := strings.CutPrefix(key, "~/"); ok {

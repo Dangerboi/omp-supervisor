@@ -57,7 +57,9 @@ type syncSpec struct {
 	From       string
 	AllowLarge bool
 	// Land is "branch" when the call asks the work to wait, else empty.
-	Land  string
+	Land string
+	// Needs are what a host chosen for this call must have.
+	Needs []string
 	agent *agentSpec
 	// prior is set by a continuation, which reuses the finished job's checkout.
 	prior *jobSync
@@ -83,6 +85,9 @@ type jobSync struct {
 	Head      string `json:"head,omitempty"`
 	Base      string `json:"base"`
 	RepoKey   string `json:"repo_key"`
+
+	// Placement is how the host was chosen; a continuation makes no choice and has none.
+	Placement *placement `json:"placement,omitempty"`
 
 	// CheckoutID is the job the host filed the checkout under: a continuation keeps the first job's.
 	CheckoutID string `json:"checkout_id"`
@@ -199,8 +204,23 @@ func syncArg(args map[string]any) (*syncSpec, error) {
 			}
 			continue
 		}
+		if key == "needs" {
+			const want = "sync.needs must be a list of non-empty strings"
+			list, ok := value.([]any)
+			if !ok && value != nil {
+				return nil, errors.New(want)
+			}
+			for _, item := range list {
+				need, _ := item.(string)
+				if need == "" {
+					return nil, errors.New(want)
+				}
+				spec.Needs = append(spec.Needs, need)
+			}
+			continue
+		}
 		if key != "from" {
-			return nil, fmt.Errorf(`sync has no option %q; it takes from: "working" (the default) or "commit", land, allow_large and agent`, key)
+			return nil, fmt.Errorf(`sync has no option %q; it takes from: "working" (the default) or "commit", land, allow_large, needs and agent`, key)
 		}
 		from, _ := value.(string)
 		if from != "working" && from != "commit" {
@@ -407,24 +427,35 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		return nil, err
 	}
 	// Every step before the answer shares one limit: each has its own, and together they pass the plugin's.
-	ctx, cancelLaunch := context.WithTimeout(context.Background(), syncLaunchLimit)
-	defer cancelLaunch()
+	placed := spec.placed
+	var ctx context.Context
+	if placed != nil {
+		ctx = placed.ctx
+	} else {
+		var cancelLaunch context.CancelFunc
+		ctx, cancelLaunch = context.WithTimeout(context.Background(), syncLaunchLimit)
+		defer cancelLaunch()
+	}
 	defer func() {
 		if err != nil && ctx.Err() != nil {
 			err = fmt.Errorf("the launch did not finish within %s, so nothing was started: %w", syncLaunchLimit, err)
 		}
 	}()
 	// Only the user's private entry turns a repository on, and nothing is read or asked before it does.
-	commonDir, err := repoCommonDir(ctx, cwd)
-	if err != nil {
-		return nil, err
-	}
-	if err := repoEnabled(commonDir); err != nil {
-		return nil, err
-	}
-	hello, err := probeHost(ctx, spec.Machine, remote)
-	if err != nil {
-		return nil, err
+	var hello *hostHello
+	if placed != nil {
+		hello = placed.hello
+	} else {
+		commonDir, err := repoCommonDir(ctx, cwd)
+		if err != nil {
+			return nil, err
+		}
+		if err := repoEnabled(commonDir); err != nil {
+			return nil, err
+		}
+		if hello, err = probeHost(ctx, spec.Machine, remote); err != nil {
+			return nil, err
+		}
 	}
 	hub, err := hubID()
 	if err != nil {
@@ -445,8 +476,10 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 			hubGateway().Revoke(job.ID)
 		}
 	}()
-	snap, err := takeSnapshot(ctx, cwd, job.ID, spec.Sync.From == "commit")
-	if err != nil {
+	var snap *repoSnapshot
+	if placed != nil {
+		snap = placed.snap
+	} else if snap, err = takeSnapshot(ctx, cwd, job.ID, spec.Sync.From == "commit"); err != nil {
 		return nil, err
 	}
 	defer snap.discard()
@@ -500,6 +533,12 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	job.captureDone = make(chan struct{})
 	if limit > 0 {
 		job.Deadline = job.StartTime.Add(limit)
+	}
+	if placed != nil {
+		job.Sync.Placement = &placed.chosen
+		// Before the job is counted, so that no other choice counts it twice.
+		placed.slot.attach(job.ID)
+		spec.placed = nil
 	}
 	store.add(job)
 	job.mu.Lock()

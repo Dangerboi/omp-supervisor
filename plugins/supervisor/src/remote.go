@@ -38,16 +38,28 @@ type remoteMachine struct {
 
 	// MaxCommands bounds the setup and check commands of synced jobs running at once; 0 means 2.
 	MaxCommands int `json:"maxCommands,omitempty"`
+
+	// What placing a job reads; parsed only then.
+	Limits json.RawMessage `json:"limits,omitempty"`
+	Group  json.RawMessage `json:"group,omitempty"`
+	Tags   json.RawMessage `json:"tags,omitempty"`
+}
+
+func remoteMachinesFile() (string, error) {
+	if p := os.Getenv("SUPERVISOR_REMOTE_MACHINES_FILE"); p != "" {
+		return p, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".omp", "supervisor", "machines.json"), nil
 }
 
 func loadRemoteMachines() (map[string]remoteMachine, error) {
-	p := os.Getenv("SUPERVISOR_REMOTE_MACHINES_FILE")
-	if p == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, err
-		}
-		p = filepath.Join(home, ".omp", "supervisor", "machines.json")
+	p, err := remoteMachinesFile()
+	if err != nil {
+		return nil, err
 	}
 	data, err := os.ReadFile(p)
 	if err != nil {
@@ -267,6 +279,7 @@ type machineView struct {
 	DefaultCWD   string              `json:"default_cwd,omitempty"`
 	Default      bool                `json:"default,omitempty"`
 	Capabilities machineCapabilities `json:"capabilities"`
+	Placement    *hostState          `json:"placement,omitempty"`
 }
 
 func listMachineViews(caller callerIdentity) ([]machineView, error) {
@@ -377,5 +390,11 @@ func handleMachines(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	return jsonToolResult(map[string]any{"machines": machines, "count": len(machines)})
+	out := map[string]any{"machines": machines, "count": len(machines)}
+	if globalStore != nil {
+		if err := globalStore.describeHosts(machines); err != nil {
+			out["placement_error"] = err.Error()
+		}
+	}
+	return jsonToolResult(out)
 }

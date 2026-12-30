@@ -186,6 +186,13 @@ function readOmpSupervisorMcpUrl(pi) {
 const AGENT_PROMPT_MAX_BYTES = 256 * 1024;
 
 // The definition `task` would run under this name, as the fields a job on another host takes.
+// Why the hub put a job of machine "auto" where it is, and why not elsewhere.
+function placementText(placement) {
+    if (!isRecord(placement)) return "";
+    const left = Array.isArray(placement.left_out) ? placement.left_out.map(host => `${host.machine} (${host.reason})`) : [];
+    return `\nThe hub chose ${placement.machine}: ${placement.reason}.${left.length ? ` Left out: ${left.join("; ")}.` : ""}`;
+}
+
 async function remoteAgentDefinition(pi, ctx, name, params) {
     const refuse = text => ({ error: `${text} Nothing was sent.` });
     let discovery, resolver, taskSettings;
@@ -1453,9 +1460,9 @@ function createRemoteTool(pi, tracker, identity) {
         offset: num("jobs: page offset; continue with the returned next_offset"),
         limit: num("events/jobs/list/models/sessions: max rows; session: max messages"),
         query: str("models: substring of provider, id or selector; list/sessions: substring match"),
-        machine: str("spawn/models/session/machines: exact id from machines; omitted means the default launch target"),
+        machine: str("spawn/models/session/machines: exact id from machines; omitted means the default launch target. spawn with sync: \"auto\" lets the hub pick an SSH host by load and needs"),
         cwd: str("spawn/schedule: working directory on the destination (spawn with sync: a directory of your repo on the hub's machine, default this session's); sessions: working-directory substring"),
-        sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])), land: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("branch")])), allow_large: bool("only for after the user agreed to send large files") })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>. When the job ends done it is also put on the branch it started from as one commit, after a clean merge and the repo's check command; otherwise, or with {land: \"branch\"}, it only waits on supervisor/<job id>. Uncommitted work is never overwritten." })),
+        sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])), land: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("branch")])), allow_large: bool("only for after the user agreed to send large files"), needs: Type.Optional(Type.Array(Type.String(), { description: "with machine auto: tags, linux/darwin/win32, or programs the host must have, on top of the repo's needs" })) })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>. When the job ends done it is also put on the branch it started from as one commit, after a clean merge and the repo's check command; otherwise, or with {land: \"branch\"}, it only waits on supervisor/<job id>. Uncommitted work is never overwritten." })),
         agent: str("spawn with sync: run the job as this `task` agent, sending the hub its name, system prompt, tools, model, thinking level, spawns and your omp version."),
         model: str("spawn/schedule: model override, interpreted on the destination"),
         thinking: str("spawn/schedule: reasoning effort"),
@@ -1601,7 +1608,7 @@ function createRemoteTool(pi, tracker, identity) {
                     ["secondary_parents", params.parents ?? params.secondaryParents], ["options", params.options], ...durable.pairs,
                 ]);
                 // With sync the hub scans the files and may start a model gateway before it answers.
-                if (sync) onUpdate?.({ content: [{ type: "text", text: `Starting ${name}${args.machine ? ` on ${args.machine}` : ""}: the hub is taking and checking a snapshot of your repo, which can take several minutes.` }], details: { op } });
+                if (sync) onUpdate?.({ content: [{ type: "text", text: `Starting ${name}${args.machine ? ` on ${args.machine === "auto" ? "a host the hub picks" : args.machine}` : ""}: the hub is taking and checking a snapshot of your repo, which can take several minutes.` }], details: { op } });
                 const res = await callSupervisorTool(resolveEndpoint(), "run", args, { signal, timeoutMs: sync ? SYNC_SPAWN_TIMEOUT_MS : 60000 });
                 if (!res.ok) {
                     const unanswered = sync && (res.error === "aborted" || res.error.endsWith("timed out")) ? "The hub goes on without this call, so the job may still start: find it with op jobs before spawning again. " : "";
@@ -1634,7 +1641,7 @@ function createRemoteTool(pi, tracker, identity) {
                 const summary = `${verb} ${job.name || name} as ${jobId}${machine ? ` on ${machine}` : ""} (status ${receipt.status || "running"}${phase ? `, ${phase}` : ""}${model ? `, model ${model}` : ""}).`;
                 const warned = [...(agent?.warnings ?? []), ...(receipt.sync?.warnings ?? [])];
                 const warnings = warned.length ? `\nWarnings: ${warned.join("; ")}` : "";
-                return { content: [{ type: "text", text: `${summary}${warnings}\n${next}` }], details: { op, jobId, name: job.name || name, machine, status: receipt.status, model, agentId: job.agentId, ...(replay ? { idempotentReplay: true } : {}), payload: receipt } };
+                return { content: [{ type: "text", text: `${summary}${placementText(receipt.placement)}${warnings}\n${next}` }], details: { op, jobId, name: job.name || name, machine, status: receipt.status, model, agentId: job.agentId, ...(replay ? { idempotentReplay: true } : {}), payload: receipt } };
             }
             if (op === "list") {
                 return call("agents", pick([["machine", params.machineFilter], ["limit", params.limit], ["query", params.query], ["include_grok", params.includeGrok === true ? true : undefined]]), params, signal);
@@ -2084,6 +2091,7 @@ async function targetAdd(tokens, endpoint) {
         ...(factoryComputer ? { factoryComputer } : {}),
         ...(sshOptions.length ? { sshOptions } : {}),
         ...(previous.maxCommands ? { maxCommands: previous.maxCommands } : {}),
+        ...Object.fromEntries(["limits", "group", "tags"].filter(key => previous[key] !== undefined).map(key => [key, previous[key]])),
         home: toPosix(probe.home),
         ...(previous.default === true ? { default: true } : {}),
     };

@@ -1213,14 +1213,72 @@ async function spoolStdin(file, header) {
         await handle.close();
     }
 }
+// Which of the names are programs on PATH, as a setup or check command would find them.
+function toolsOnPath(names) {
+    if (!Array.isArray(names) || names.length > 64 || !names.every(name => typeof name === "string" && /^[A-Za-z0-9_+][A-Za-z0-9_.+-]{0,63}$/.test(name)))
+        throw new HostError("invalid_request", "Invalid tools");
+    const windows = process.platform === "win32";
+    const extensions = windows ? ["", ...(process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";")] : [""];
+    const folders = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+    const runs = file => {
+        try {
+            if (!windows)
+                fs.accessSync(file, fs.constants.X_OK);
+            return fs.statSync(file).isFile();
+        }
+        catch {
+            return false;
+        }
+    };
+    return names.filter(name => folders.some(folder => extensions.some(extension => runs(path.join(folder, name + extension)))));
+}
+// Available memory is what can be handed out without swapping, which os.freemem() is not everywhere.
+function memoryMB() {
+    const mb = bytes => Math.floor(bytes / (1 << 20));
+    if (process.platform === "linux") {
+        const meminfo = fs.readFileSync("/proc/meminfo", "utf8");
+        const field = name => Number(meminfo.match(new RegExp(`^${name}:\\s+(\\d+) kB`, "m"))?.[1]) * 1024;
+        return [mb(field("MemAvailable")), mb(field("MemTotal"))];
+    }
+    if (process.platform === "darwin") {
+        const out = spawnSync("vm_stat", [], { encoding: "utf8", timeout: 10000 }).stdout || "";
+        const page = Number(out.match(/page size of (\d+)/)?.[1]);
+        const pages = ["free", "inactive", "speculative"].reduce((sum, name) => sum + Number(out.match(new RegExp(`^Pages ${name}:\\s+(\\d+)`, "m"))?.[1]), 0);
+        return [mb(pages * page), mb(os.totalmem())];
+    }
+    return [mb(os.freemem()), mb(os.totalmem())];
+}
+function cpuTimes() {
+    let busy = 0, total = 0;
+    for (const { times } of os.cpus()) {
+        const all = times.user + times.nice + times.sys + times.idle + times.irq;
+        busy += all - times.idle;
+        total += all;
+    }
+    return { busy, total };
+}
 const SYNC_OPS = {
-    async hello(_request, { home, binary }) {
+    async host_load() {
+        const before = cpuTimes();
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        const after = cpuTimes(), total = after.total - before.total;
+        const [available, installed] = memoryMB();
+        if (!Number.isFinite(available) || !Number.isFinite(installed))
+            throw new HostError("host_error", "This host's memory cannot be read");
+        await sendReply({
+            type: "host_load", mem_available_mb: available, mem_total_mb: installed, cpus: os.cpus().length,
+            cpu_percent: total > 0 ? Math.min(100, Math.max(0, (after.busy - before.busy) / total * 100)) : 0,
+            load1: os.loadavg()[0],
+        });
+    },
+    async hello(request, { home, binary }) {
+        const tools = request.tools === undefined ? [] : toolsOnPath(request.tools);
         const version = (command, args, env) => {
             const run = spawnSync(command, args, { env, encoding: "utf8", timeout: 10000, windowsHide: true });
             return run.status === 0 ? run.stdout.trim().split("\n")[0].trim() : "";
         };
         await sendReply({
-            type: "hello", protocol: HOST_PROTOCOL, features: ["sync", "agent", "launch_id"], platform: process.platform, arch: process.arch, home,
+            type: "hello", protocol: HOST_PROTOCOL, features: ["sync", "agent", "launch_id", "host_load"], platform: process.platform, arch: process.arch, home, tools,
             omp: version(binary, ["--version"]), git: version("git", ["--version"], gitEnv()).replace(/^git version /, ""), node: process.versions.node,
         });
     },

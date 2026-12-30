@@ -41,12 +41,14 @@ type hostCandidate struct {
 	Machine, Platform string
 	Tags, Tools       []string
 	Unreachable       string
-	Refused           string
-	Skipped           bool
-	NoModel           string
-	HasRepo           bool
-	Limits            hostLimits
-	History           loadHistory
+	// Unusable is why a host that answered cannot be placed on at all.
+	Unusable string
+	Refused  string
+	Skipped  bool
+	NoModel  string
+	HasRepo  bool
+	Limits   hostLimits
+	History  loadHistory
 }
 
 type leftOutHost struct {
@@ -78,6 +80,9 @@ func (c *hostCandidate) lacks(needs []string) []string {
 func (c *hostCandidate) leftOut(req placementRequest, used map[string]int, groups agentGroups, now time.Time) string {
 	if c.Unreachable != "" {
 		return "unreachable: " + c.Unreachable
+	}
+	if c.Unusable != "" {
+		return c.Unusable
 	}
 	if reason := c.History.full(c.Limits, now); reason != "" {
 		return "full: " + reason

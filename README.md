@@ -196,7 +196,7 @@ You need:
 
 - A hub newer than 0.13.0, and a session on the hub's own machine, because the hub reads your files.
 - `git` 2.40 or newer and [`gitleaks`](https://github.com/gitleaks/gitleaks) on the hub's machine.
-- An SSH `omp` host with `git` and the current launcher. Update the launcher by running `/supervisor target add <name> <sshHost>` again on the hub host, with the same flags as before. This rewrites the host's entry in `machines.json` without its `policy`, so copy that first and put it back.
+- An SSH `omp` host with `git` and the current launcher. Update the launcher by running `/supervisor target add <name> <sshHost>` again on the hub host, with the same flags as before. This rewrites the host's entry in `machines.json` without its `policy`, so copy that first and put it back. `limits`, `group`, `tags` and `maxCommands` are kept.
 
 #### Turn a repo on
 
@@ -233,6 +233,7 @@ Its work waits on supervisor/<job id> because <reason>; see it with `git diff <b
 | `{"from": "commit"}` | Sends your current commit without uncommitted changes. |
 | `{"land": "branch"}` | Never lands; the work waits on its branch. The default is `"auto"`. |
 | `{"allow_large": true}` | Skips the [size limit](#secret-scan-and-size-limit) for this launch. |
+| `{"needs": ["gpu"]}` | With `machine: "auto"` only: what the [chosen host](#let-the-hub-choose-the-host) must have, besides the repo's `needs`. |
 
 While the job is `running`, `sync.phase` in `status` shows what it is doing. `/supervisor jobs` shows it too, except for `working`.
 
@@ -247,6 +248,52 @@ While the job is `running`, `sync.phase` in `status` shows what it is doing. `/s
 | `repairing` | The job's agent is fixing a [conflict or a failed check](#repair). |
 
 The work is in your repo only once the status is final.
+
+#### Let the hub choose the host
+
+With `"machine": "auto"`, a synced job runs on whichever SSH `omp` host can take it:
+
+```json
+{ "op": "spawn", "machine": "auto", "sync": true, "message": "Fix the failing parser test." }
+```
+
+`auto` needs `sync`, and never picks the hub's own machine. The answer names the chosen host, why it was chosen, and why each other host was left out. The same text is in the receipt as `placement: {machine, reason, left_out}`. When no host fits, the launch is refused with every reason, and nothing is started. `auto` is a reserved machine name.
+
+A host is left out when it:
+
+- does not answer in 30 seconds (a host behind a proxy gets 80 seconds more);
+- is full: its agent limit or its group's limit is reached, less than 4096 MB of memory is available, or its CPU was above 80% for the last 30 seconds;
+- is refused by the access or model policy. It is named in `left_out` also for a caller whose `machines` list hides it;
+- lacks a need;
+- has no login for the job's model while the hub machine has none it can pass on;
+- runs a launcher too old to report its load. Update it with `/supervisor target add`.
+
+Among the others, a host that already holds a copy of the repo wins, then the one using the smallest share of its agent limit, then the one with the most available memory.
+
+A **need** is a tag of the host, an operating system (`linux`, `darwin`, `win32`), or a program on the host's `PATH`. The `PATH` is the one of the non-login ssh shell that runs the launcher. Needs come from `needs` in the [repo config](#config-files) and from `sync.needs`. Program lookups are kept for 10 minutes.
+
+**What counts as an agent:** every unfinished job this hub has on the host, synced or not, and each of its running subagents. A synced job keeps its place until its status is final, also while it is set up, reconnects, is paused for quota, has its work collected, or lands. A refused launch gives its place back. After a hub restart the count follows from the saved jobs. A hub counts only its own jobs: when two hubs, or you, use one host, they see each other only through the memory and CPU the host reports.
+
+**CPU** counts only once it has been measured for 30 seconds. After a launch with `auto`, the hub measures every host every 10 seconds for 10 minutes. The first launch after a quiet time goes by memory and agent count alone.
+
+The host is chosen once. A repeated launch with the same `idempotencyKey`, a continued job, a quota resume and a reconnect stay on it. If the launch fails after the choice, for example in the secret scan, no other host is tried. A named `machine` is used even when it is full or lacks a need.
+
+To change the limits, add to a host's entry in `machines.json`:
+
+```json
+{ "buildbox": { "limits": { "agents": 8, "min_free_mb": 8192, "max_cpu_percent": 90 }, "group": "rack", "tags": ["gpu"] } }
+```
+
+`group` shares one agent limit between machines. Define groups in the private `repos.json`, beside the repo entries. `local` there takes the same three keys for the hub's own machine, whose jobs then count toward its group:
+
+```json
+{
+	"groups": { "rack": { "agents": 12 } },
+	"local": { "group": "rack" }
+}
+```
+
+A mistake in these settings refuses launches with `auto` only. `remote` op `machines` shows a `placement` row per machine once any of them is set or `auto` has been used: agents in use, the limit, the group, the tags, why it is full, and the latest load while the hub is measuring.
 
 #### What is sent
 
@@ -284,7 +331,7 @@ Settings come from two files. Both are read again at every launch.
 | `check` | Yes | Yes | None | Command in the same form as `setup`, run before the work [lands](#landing). |
 | `land` | Yes | `branch` only | `auto` | `branch` keeps the work from landing. A private `auto` overrides a committed `branch`; `sync.land: "branch"` in the call always applies. |
 | `repair_tries` | Yes | No | `2` | How often the job's agent may [repair](#repair) a failed landing, from `0` to `10`. |
-| `needs` | Yes | Yes | None | List of strings. Not used in this version. |
+| `needs` | Yes | Yes | None | What a host must have when [the hub chooses it](#let-the-hub-choose-the-host). Ignored for a named `machine`. |
 | `proposed`, `proposals` | Yes | No | None | Written by the hub with the [commands it worked out](#proposed-commands). |
 
 Example for `repos.json`:
@@ -304,6 +351,7 @@ Example for `repos.json`:
 - `setup` and `check` are one command, or an object with a command for `linux`, `darwin`, `win32` or `default`. An empty string means none.
 - A committed `setup` runs on your host. If you do not trust the repo, set your own `setup` in the private entry, or `""` for none.
 - An unknown key or a wrong value refuses the launch and names the file and the key. In `repos.json` this applies to every entry, not only the one in use.
+- The top-level keys `groups` and `local` of `repos.json` are not repo entries; they [set limits for `auto`](#let-the-hub-choose-the-host).
 
 #### Setup
 
@@ -1060,6 +1108,7 @@ Every key variable except `DEVIN_API_KEY` supports a `<VAR>_FILE` counterpart th
 | `description`, `hostname`, `platform`, `architecture` | Any | Optional metadata returned by `machines` (`platform`: `linux`, `darwin`, `win32`; `architecture`: `arm64`, `x64`). |
 | `proxyCommand`, `factoryComputer`, `sshOptions` | SSH `omp` host | Optional SSH relay settings (`proxyCommand` and `factoryComputer` are mutually exclusive). |
 | `maxCommands` | SSH `omp` host | How many [setup commands](#setup) of synced jobs may run there at once (default `2`). |
+| `limits`, `group`, `tags` | SSH `omp` host | What [`machine: "auto"`](#let-the-hub-choose-the-host) reads: `limits` is `{agents, min_free_mb, max_cpu_percent}` (default `32`, `4096`, `80`), `group` names a shared limit, `tags` is a list of strings. |
 | `policy` | Any (including local hub ID) | Machine access policy (`callers`, `models`, `tools`, `options`, `model_ids`). |
 
 ## Troubleshooting

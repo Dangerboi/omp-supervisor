@@ -52,6 +52,22 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 - **`the launch did not finish within 8m0s`**: the hub gave up before the plugin did, so no job was started. The error ends with the step it was in: reaching the host, the model gateway, the snapshot or the secret scan.
 - **`Supervisor run failed: ... timed out`**: the plugin stopped waiting (after 10 minutes for a synced job, else 60 seconds), but the launch may still go through. Look at `remote` op `jobs` before you try again. An `idempotencyKey` makes a retry safe.
 
+**Choosing the host (`machine: "auto"`)**
+
+- **`no host fits this job`**: the error names each host and its reason.
+  - `unreachable:` ssh failed or the host did not answer in time. Check `ssh -o BatchMode=yes <sshHost> echo ok` on the hub machine.
+  - `full: agent limit reached` or `full: agent limit of group "..." reached`: wait, cancel a job, or raise the limit in `limits` or `groups`. `remote` op `jobs` shows what is running.
+  - `full: ... MB of memory available` or `full: CPU above ...`: something on the host uses it, perhaps another hub or you. Free it, or change `min_free_mb` or `max_cpu_percent`.
+  - `refused by policy:` the access or model policy does not allow this launch there.
+  - `lacks the needs:` add the tag to the host's `tags`, or install the program where the non-login ssh shell finds it. A new program is seen after at most 10 minutes. To change what the repo asks, edit `needs`.
+  - `no model access:` run `omp login <provider>` on the host or on the hub machine.
+  - `its launcher is too old`: run the `/supervisor target add ...` command from the reason.
+- **`needs an SSH omp host, and machines.json has none`**: add one with `/supervisor target add`.
+- **`machine "auto" chooses the host of a synced job`**: add `sync`, or name a machine.
+- **`sync.needs chooses a host`**: use it with `machine: "auto"`, or drop it.
+
+To run on a host regardless, name it as `machine`.
+
 **The repo**
 
 - **`sync is not turned on for <folder>`**: run `/supervisor repo on` in the repo. A committed `.omp-supervisor.json` never turns it on.

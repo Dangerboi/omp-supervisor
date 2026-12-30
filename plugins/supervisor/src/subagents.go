@@ -147,6 +147,13 @@ func (c *rpcChild) subscribeSubagents() {
 	}
 	c.job.mu.Lock()
 	c.job.SubagentsRecorded = err == nil
+	// Those of an earlier omp of this job ended with it, without saying so.
+	for i := range c.job.Subagents {
+		if r := &c.job.Subagents[i]; r.EndedAt == nil {
+			now := time.Now().UTC()
+			r.EndedAt, r.Status = &now, ""
+		}
+	}
 	c.job.mu.Unlock()
 }
 

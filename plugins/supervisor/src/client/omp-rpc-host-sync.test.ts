@@ -206,8 +206,35 @@ test("hello reports protocol 2 without starting omp", async () => {
 	const host = newHost('[ "$*" = "--version" ] && echo "omp/9.9.9" && exit 0\necho started > "$HOME/started"\n');
 	const { code, reply } = await host.op({ op: "hello", cwd: "\u0000" });
 	expect(code).toBe(0);
-	expect(reply).toMatchObject({ protocol: 2, features: ["sync", "agent", "launch_id"], home: host.home, omp: "omp/9.9.9" });
+	expect(reply).toMatchObject({ protocol: 2, features: ["sync", "agent", "launch_id", "host_load"], home: host.home, omp: "omp/9.9.9" });
 	expect(reply.git).toMatch(/^\d/);
+	expect(fs.existsSync(path.join(host.home, "started"))).toBe(false);
+});
+
+test("hello names the asked tools that are programs on PATH", async () => {
+	const host = newHost();
+	const bin = path.join(host.home, "bin");
+	fs.mkdirSync(path.join(bin, "folder-tool"), { recursive: true });
+	fs.writeFileSync(path.join(bin, "present-tool"), "#!/bin/sh\n", { mode: 0o755 });
+	fs.writeFileSync(path.join(bin, "plain-file"), "no", { mode: 0o644 });
+	const PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+	const { reply } = await host.op({ op: "hello", cwd: "\u0000", tools: ["missing-tool", "present-tool", "plain-file", "folder-tool"] }, undefined, { PATH });
+	expect(reply.tools).toEqual(["present-tool"]);
+	const bad = await host.op({ op: "hello", cwd: "\u0000", tools: ["../bin/present-tool"] }, undefined, { PATH });
+	expect(bad.reply).toMatchObject({ type: "error", code: "invalid_request" });
+});
+
+test("host_load measures the machine without starting omp", async () => {
+	const host = newHost('echo started > "$HOME/started"\n');
+	const { code, reply } = await host.op({ op: "host_load" });
+	expect(code).toBe(0);
+	expect(reply.cpus).toBe(os.cpus().length);
+	// Within a tenth of what this process reads, so that bytes or KB would show.
+	expect(Math.abs(reply.mem_total_mb - os.totalmem() / (1 << 20))).toBeLessThan(os.totalmem() / (1 << 20) / 10);
+	expect(reply.mem_available_mb).toBeGreaterThan(0);
+	expect(reply.mem_available_mb).toBeLessThanOrEqual(reply.mem_total_mb);
+	expect(reply.cpu_percent).toBeGreaterThanOrEqual(0);
+	expect(reply.cpu_percent).toBeLessThanOrEqual(100);
 	expect(fs.existsSync(path.join(host.home, "started"))).toBe(false);
 });
 
