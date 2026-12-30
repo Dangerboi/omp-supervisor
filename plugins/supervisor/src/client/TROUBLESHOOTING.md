@@ -61,7 +61,7 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
   - `refused by policy:` the access or model policy does not allow this launch there.
   - `lacks the needs:` add the tag to the host's `tags`, or install the program where the non-login ssh shell finds it. A new program is seen after at most 10 minutes. To change what the repo asks, edit `needs`.
   - `no model access:` run `omp login <provider>` on the host or on the hub machine.
-  - `its launcher is too old`: run the `/supervisor target add ...` command from the reason.
+  - `the launcher on "<name>" is too old for sync`: see the entry above.
 - **`needs an SSH omp host, and machines.json has none`**: add one with `/supervisor target add`.
 - **`machine "auto" chooses the host of a synced job`**: add `sync`, or name a machine.
 - **`sync.needs chooses a host`**: use it with `machine: "auto"`, or drop it.

@@ -368,7 +368,7 @@ func hostReply(op string, line []byte, into any, complete func() bool) error {
 }
 
 // targetAddCommand is the command that installs the current launcher over this alias: target add
-// rebuilds the entry from its arguments and keeps only the description and the default mark.
+// takes how the machine is reached from its arguments and keeps every other setting of the entry.
 func targetAddCommand(alias string, target *remoteMachine) string {
 	words := []string{"/supervisor target add", alias, target.SSHHost}
 	if _, rest, ok := strings.Cut(target.Command, target.Home+"/"); ok {

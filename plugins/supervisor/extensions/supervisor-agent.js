@@ -2578,7 +2578,7 @@ async function gitPath(dir, ...args) {
     return res.stdout.replace(/\r?\n$/, "");
 }
 
-// Only who holds the .break file removes an old lock, after looking again, as in syncpropose.go.
+// Only who holds the .break file removes an old lock, after looking again, as in syncconfig.go.
 function breakStaleLock(lock) {
     const guard = `${lock}.break`;
     try {
@@ -2593,7 +2593,7 @@ function breakStaleLock(lock) {
     }
 }
 
-// Creating the file is the lock, as in syncpropose.go; one older than half a minute was left behind.
+// Creating the file is the lock, as in syncconfig.go; one older than half a minute was left behind.
 async function lockFile(lock) {
     mkdirSync(path.dirname(lock), { recursive: true });
     for (const deadline = Date.now() + 10000; ; await sleep(20)) {

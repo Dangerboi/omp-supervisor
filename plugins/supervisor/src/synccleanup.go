@@ -408,7 +408,7 @@ func (s *JobStore) cleanLandCheckouts() {
 	for _, j := range s.jobs {
 		j.mu.RLock()
 		// A proposal being checked holds its check checkout like a landing.
-		if j.Sync != nil && j.Sync.LandCheckout && j.Sync.Phase != syncLanding && (j.Sync.Proposal == nil || j.Sync.Proposal.State != "") {
+		if j.Sync != nil && j.Sync.LandCheckout && j.Status != "running" && (j.Sync.Proposal == nil || j.Sync.Proposal.State != "") {
 			left = append(left, j)
 		}
 		j.mu.RUnlock()

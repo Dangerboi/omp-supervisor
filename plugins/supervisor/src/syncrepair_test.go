@@ -676,3 +676,29 @@ func TestRepairAfterAFailedSetupIsGivenTheSetupCommand(t *testing.T) {
 		t.Fatalf("repair prompt: %s", prompt)
 	}
 }
+
+func TestTheCleanerLeavesTheCheckOfARunningJobAlone(t *testing.T) {
+	e := newLandEnv(t)
+	// The check of the branch by itself waits, so that only the removal after it fails.
+	e.configure(map[string]any{"check": `test ! -e extra.txt || exit 0; test ! -e new.txt || exit 1; touch "$HOME/checking"; until test -e "$HOME/cut"; do sleep 0.05; done`})
+	e.onRepair(`until test -e "$HOME/go-on"; do sleep 0.05; done; echo more > extra.txt`)
+	file := func(name string) {
+		if err := os.WriteFile(filepath.Join(e.host.Home, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	job := e.run("[write new.txt]")
+	e.until("the check to run", func() bool { _, err := os.Stat(filepath.Join(e.host.Home, "checking")); return err == nil })
+	e.cut("sync_remove", "connection reset")
+	file("cut")
+	e.until("the repair to run", func() bool { return e.lines("prompts.jsonl") == 2 })
+	e.uncut("sync_remove")
+
+	globalStore.cleanCheckouts()
+	if _, err := os.Stat(e.hostCheckout("land-" + job.ID)); err != nil {
+		t.Errorf("the cleaner took a checkout the next check uses: %v", err)
+	}
+	file("go-on")
+	e.lands(job)
+	e.checkCheckoutGone(job)
+}

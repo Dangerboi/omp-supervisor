@@ -243,7 +243,7 @@ While the job is `running`, `sync.phase` in `status` shows what it is doing. `/s
 
 | Phase | Meaning |
 | --- | --- |
-| `waiting for host` | The host [does not answer](#when-a-host-does-not-answer); nothing has been sent. |
+| `waiting for host` | The host [does not answer](#when-a-host-does-not-answer); nothing has been sent, unless the host was lost again after it took the job. |
 | `preparing` | The snapshot is being sent, or a continued job is being started. |
 | `setup` | The setup command is running or waiting for its turn. |
 | `working` | The agent is running. |

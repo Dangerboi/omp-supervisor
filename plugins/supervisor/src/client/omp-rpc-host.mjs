@@ -2192,6 +2192,7 @@ function changedTracked(checkout, gitDir) {
 const RUN_MARKER = "OMP_SUPERVISOR_RUN";
 // omp keeps a frame under 1 MiB and cuts a larger one into chunks, so a line past this is not a frame.
 const WATCH_LINE_LIMIT = 4 * 1024 * 1024;
+// recordTextLimit in the hub's said.go tells a cut text by this length.
 const WATCH_TEXT_LIMIT = 64 * 1024;
 const STALL_LIMIT = 120000;
 const WATCHED_FRAMES = new Set(["agent_start", "agent_end", "message_end", "prompt_result", "response", "rpc_chunk", "notice"]);
