@@ -285,6 +285,9 @@ func (j *Job) syncViewLocked() map[string]any {
 		landed := map[string]any{"state": l.State, "verified": l.Verified, "branch": st.Branch}
 		if l.State == landLanded {
 			landed["commit"] = l.Commit
+			if l.HooksChanged {
+				landed["hooks_changed"] = true
+			}
 		}
 		if l.Reason != "" {
 			landed["reason"] = l.Reason

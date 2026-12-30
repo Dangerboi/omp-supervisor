@@ -26,7 +26,10 @@ type repoSnapshot struct {
 	Clean     bool   // Base == Head
 	Warnings  []string
 
-	jobID   string
+	jobID string
+	// known are commits the host already holds besides what a remote has: they are not scanned or
+	// measured again.
+	known   []string
 	objects string   // temporary folder of the snapshot's new objects, "" once moved or discarded
 	env     []string // lets git read them
 }

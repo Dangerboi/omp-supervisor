@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -30,6 +31,11 @@ const (
 func checkSnapshotSafe(ctx context.Context, snap *repoSnapshot, cfg *repoConfig, allowLarge bool) error {
 	if !allowLarge {
 		if err := checkSnapshotSize(ctx, snap, cfg.MaxNewMB); err != nil {
+			var large *tooLargeError
+			// A landing has no way to be allowed: the advice is for a launch.
+			if errors.As(err, &large) && snap.known == nil {
+				return fmt.Errorf("%w\nAsk the user. Only after they agreed, launch again with sync.allow_large: true.", err)
+			}
 			return err
 		}
 	}
@@ -59,6 +65,7 @@ func checkSnapshotSize(ctx context.Context, snap *repoSnapshot, maxMB int) error
 	case snap.Head != "":
 		args = append(args, snap.Head)
 	}
+	args = append(args, snap.known...)
 
 	objects, objectsIn := io.Pipe()
 	sizes, sizesIn := io.Pipe()
@@ -100,9 +107,12 @@ func checkSnapshotSize(ctx context.Context, snap *repoSnapshot, maxMB int) error
 	for _, file := range biggest {
 		fmt.Fprintf(&b, "\n  %s (%s)", clipText(file.path, 200), megabytes(file.bytes))
 	}
-	b.WriteString("\nAsk the user. Only after they agreed, launch again with sync.allow_large: true.")
-	return fmt.Errorf("%s", b.String())
+	return &tooLargeError{b.String()}
 }
+
+type tooLargeError struct{ message string }
+
+func (e *tooLargeError) Error() string { return e.message }
 
 // keepBiggest holds the largest paths seen, each once however many versions of it there are.
 func keepBiggest(kept []sizedPath, file sizedPath) []sizedPath {
@@ -156,7 +166,7 @@ func scanSnapshot(ctx context.Context, snap *repoSnapshot) error {
 		return err
 	}
 	// git has no remerge diff for an octopus merge and says so on stdout, which reads as clean.
-	octopus, err := gitOutput(ctx, snap.Root, append([]string{"GIT_NO_REPLACE_OBJECTS=1"}, snap.env...), "rev-list", "--min-parents=3", "--max-count=1", snap.Base, "--not", "--remotes")
+	octopus, err := gitOutput(ctx, snap.Root, append([]string{"GIT_NO_REPLACE_OBJECTS=1"}, snap.env...), append([]string{"rev-list", "--min-parents=3", "--max-count=1", snap.Base, "--not", "--remotes"}, snap.known...)...)
 	if err != nil || octopus == "" {
 		return err
 	}
@@ -167,7 +177,7 @@ func runGitleaks(ctx context.Context, bin, off string, snap *repoSnapshot, merge
 	// A file marked binary or -diff shows no diff without --text. A conflicted file of a remerge
 	// diff reaches gitleaks with its prefix still on, so the prefix is one no path starts with.
 	logOpts := merges + " --text --no-textconv --no-ext-diff --no-color --no-show-signature -l0 --src-prefix=a/ --dst-prefix=./ " +
-		snap.Base + " --not --remotes"
+		strings.Join(append([]string{snap.Base, "--not", "--remotes"}, snap.known...), " ")
 	cmd := exec.CommandContext(ctx, bin, "git", "--no-banner", "--no-color", "--log-level", "error", "--redact",
 		"--exit-code", strconv.Itoa(gitleaksFoundExit), "--report-format", "json", "--report-path", "-", "--log-opts", logOpts, ".")
 	// gitleaks looks for the ignore file from its working directory.

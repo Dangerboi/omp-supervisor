@@ -125,6 +125,10 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 - **`the job's checkout on <host> could not be prepared for a repair`**: the reason follows. The work is on its branch.
 - **`the <name> hook`** or signing failed: run the hook or your signing setup by hand in the repo.
 - **`kept moving`**: the branch changed during every check. Steer the job when it is quieter.
+- **`the combined commit could not be sent`** with `gitleaks found secrets` or `over the limit`: something you committed since the launch must not or cannot go to the host. Remove it, or merge the branch yourself.
+- **`the change touches ..., which belongs to the hooks folder`**: read the change on the branch, then merge it yourself.
+- **`the hooks cannot run: the worktree the job started in is gone`**: merge the branch yourself in a worktree that has the hooks.
+- **`index.lock exists`**: another git command ran in the repo for more than 20 seconds, or one was interrupted and left the file. Remove the file it names once no git command runs.
 
 ### The job's work is still on the host
 

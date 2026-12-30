@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -23,6 +24,7 @@ const (
 	landCleanupLimit   = 2 * time.Minute
 	maxLandOutputBytes = 4096
 	maxLandTitleBytes  = 200
+	landChecksPassed   = "passed"
 	landFolderPrefix   = "omp-land-"
 	landMarkerName     = "omp-supervisor-landing.json"
 )
@@ -490,6 +492,14 @@ func commitLanding(ctx context.Context, o landOptions) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if o.Verified && staged != o.Tree {
+		// The check ran on the tree as it was before the hooks.
+		const trailer = "\nChecks: " + landChecksPassed
+		if at := strings.LastIndex(string(raw), trailer+"\n"); at >= 0 {
+			at += len(trailer)
+			raw = slices.Concat(raw[:at], []byte(", before the hooks changed files"), raw[at:])
+		}
+	}
 	var message strings.Builder
 	if err := runGit(ctx, tree, nil, strings.NewReader(string(raw)), &message, "stripspace"); err != nil {
 		return "", err
@@ -537,7 +547,7 @@ func landMessage(o landOptions) string {
 	}
 	checks := "none (unverified)"
 	if o.Verified {
-		checks = "passed"
+		checks = landChecksPassed
 	}
 	return fmt.Sprintf("%s\n\nSupervisor-Job: %s\nChecks: %s\n", title, o.JobID, checks)
 }
@@ -548,15 +558,23 @@ func runLandHooks(ctx context.Context, o landOptions, tree, gitDir, msgFile stri
 	if err != nil && gitExitCode(err) != 1 {
 		return err
 	}
-	// Hooks that a tool generates into an ignored folder, as husky does, are
-	// only in the user's checkout; without this they would be skipped silently.
 	if hooks != "" && !filepath.IsAbs(hooks) {
+		changed, err := landChangedPaths(ctx, o.Root, o.Parent, o.Tree)
+		if err != nil {
+			return err
+		}
+		if path := changedHook(tree, hooks, changed); path != "" {
+			return fmt.Errorf("the change touches %s, which belongs to the hooks folder %s (core.hooksPath); hooks the job wrote do not run on this machine", path, hooks)
+		}
+		// Hooks that a tool generates into an ignored folder, as husky does, are
+		// only in the user's checkout; without this they would be skipped silently.
 		if _, err := os.Stat(filepath.Join(tree, hooks)); errors.Is(err, fs.ErrNotExist) {
-			top, err := gitOutput(ctx, o.Root, nil, "rev-parse", "--show-toplevel")
-			if err == nil {
-				if _, err := os.Stat(filepath.Join(top, hooks)); err == nil {
-					config = []string{"-c", "core.hooksPath=" + filepath.Join(top, hooks)}
-				}
+			folder, err := userHooksDir(ctx, o.Root, hooks)
+			if err != nil {
+				return err
+			}
+			if folder != "" {
+				config = []string{"-c", "core.hooksPath=" + folder}
 			}
 		}
 	}
@@ -571,6 +589,81 @@ func runLandHooks(ctx context.Context, o landOptions, tree, gitDir, msgFile stri
 		}
 	}
 	return nil
+}
+
+// userHooksDir finds a relative hooks folder that the merged files do not hold: in the job's
+// worktree, where a commit of the user's would look, and in the main one once that is gone.
+// "" means a commit there would run no hooks either.
+func userHooksDir(ctx context.Context, root, hooks string) (string, error) {
+	top, err := gitOutput(ctx, root, nil, "rev-parse", "--show-toplevel")
+	gone := err != nil
+	if gone {
+		list, err := gitOutput(ctx, root, nil, "worktree", "list", "--porcelain", "-z")
+		if err != nil {
+			return "", err
+		}
+		top, _ = strings.CutPrefix(strings.SplitN(list, "\x00", 2)[0], "worktree ")
+	}
+	folder := filepath.Join(top, hooks)
+	if info, err := os.Stat(folder); err == nil && info.IsDir() {
+		return folder, nil
+	}
+	if gone {
+		return "", fmt.Errorf("the hooks cannot run: the worktree the job started in is gone, and core.hooksPath %q is neither in the merged files nor in %s", hooks, top)
+	}
+	return "", nil
+}
+
+// changedHook returns a changed path that is part of the hooks folder, or of what a hook in it
+// links to inside the repository.
+func changedHook(tree, hooks string, changed []string) string {
+	var parts []string
+	for _, name := range []string{"", "pre-commit", "prepare-commit-msg", "commit-msg"} {
+		parts = append(parts, linkedPaths(tree, filepath.ToSlash(filepath.Join(hooks, name)))...)
+	}
+	for i := range parts {
+		// A file system may ignore case.
+		parts[i] = strings.ToLower(parts[i])
+	}
+	for _, path := range changed {
+		lower := strings.ToLower(path)
+		for _, part := range parts {
+			if part == "." || lower == part || strings.HasPrefix(lower, part+"/") {
+				return path
+			}
+		}
+	}
+	return ""
+}
+
+// linkedPaths lists the symlinks on the way to rel and where it ends, as far as that is inside tree.
+func linkedPaths(tree, rel string) []string {
+	var paths []string
+	todo := strings.Split(rel, "/")
+	at := "."
+	for links := 0; len(todo) > 0; {
+		next := path.Join(at, todo[0])
+		todo = todo[1:]
+		if next == ".." || strings.HasPrefix(next, "../") {
+			return paths
+		}
+		target, err := os.Readlink(filepath.Join(tree, filepath.FromSlash(next)))
+		if err != nil || links > 40 {
+			at = next
+			continue
+		}
+		links++
+		paths = append(paths, next)
+		if filepath.IsAbs(target) {
+			inside, err := filepath.Rel(tree, target)
+			if err != nil {
+				return paths
+			}
+			target, at = inside, "."
+		}
+		todo = append(strings.Split(filepath.ToSlash(target), "/"), todo...)
+	}
+	return append(paths, at)
 }
 
 func landFailure(parent, limited context.Context, step string, limit time.Duration, output *tailBuffer, err error) error {
@@ -614,59 +707,6 @@ func gitOutputUser(ctx context.Context, dir string, args ...string) (string, err
 	var out strings.Builder
 	err := runUserGit(ctx, dir, nil, nil, &out, io.Discard, args...)
 	return strings.TrimSuffix(out.String(), "\n"), err
-}
-
-// moveBranch puts commit, whose parent is t.Tip, on the branch.
-func moveBranch(ctx context.Context, t *target, commit string) error {
-	// The branch may have moved, or been checked out elsewhere, since t was read.
-	now, err := landTarget(ctx, t.Root, t.Branch)
-	if err != nil {
-		return err
-	}
-	if now.Tip != t.Tip {
-		return &landTipMovedError{t.Branch, t.Tip, now.Tip}
-	}
-	ref := "refs/heads/" + t.Branch
-	tipMoved := func() error {
-		if got, err := gitCommit(ctx, t.Root, ref); err == nil && got != t.Tip {
-			return &landTipMovedError{t.Branch, t.Tip, got}
-		}
-		return nil
-	}
-	if now.Worktree == "" {
-		_, err := gitOutput(ctx, t.Root, nil, "update-ref", "-m", "omp-supervisor: land", ref, commit, t.Tip)
-		if err != nil {
-			if moved := tipMoved(); moved != nil {
-				return moved
-			}
-		}
-		return err
-	}
-	changed, err := landChangedPaths(ctx, t.Root, t.Tip, commit)
-	if err != nil {
-		return err
-	}
-	overwrite := func() error {
-		paths, err := dirtyOverlap(ctx, now, changed)
-		if err == nil && len(paths) > 0 {
-			return &landOverwriteError{paths}
-		}
-		return err
-	}
-	if err := overwrite(); err != nil {
-		return err
-	}
-	_, err = gitOutput(ctx, now.Worktree, nil, "merge", "--quiet", "--ff-only", "--no-squash", "--no-autostash",
-		"--no-overwrite-ignore", "--no-verify-signatures", commit)
-	if err != nil {
-		if moved := tipMoved(); moved != nil {
-			return moved
-		}
-		if blocked := overwrite(); blocked != nil {
-			return blocked
-		}
-	}
-	return err
 }
 
 func containsLanding(ctx context.Context, root, branch, commit string) (bool, error) {

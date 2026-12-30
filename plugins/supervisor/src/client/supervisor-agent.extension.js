@@ -852,7 +852,7 @@ function syncLine(sync, jobId) {
     const extras = sync.extras > 0 ? sync.extras : 0;
     const kept = where => `${extras} ${extras === 1 ? "commit or stash of the agent is" : "commits or stashes of the agent are"} kept ${where}as refs/omp-supervisor/${jobId}/extra/<n>`;
     const beside = extras ? ` ${kept("beside it ")}.` : "";
-    if (sync.landed && landing?.commit) return `Its work landed as ${String(landing.commit).slice(0, 8)} on ${landing.branch} (${landing.verified ? "checks passed" : "unverified: no check command"}).${beside}`;
+    if (sync.landed && landing?.commit) return `Its work landed as ${String(landing.commit).slice(0, 8)} on ${landing.branch} (${landing.verified ? landing.hooks_changed ? "checks passed, before the hooks changed files" : "checks passed" : "unverified: no check command"}).${beside}`;
     if (!sync.branch) {
         if (extras) return `There is no branch, but ${kept("")}.`;
         return sync.changed === false ? "Nothing changed, so there is no branch." : "";

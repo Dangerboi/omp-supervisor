@@ -277,7 +277,7 @@ Settings come from two files. Both are read again at every launch.
 | --- | --- | --- | --- | --- |
 | `enabled` | Yes | No | `false` | Turns `sync` on for the repo. Read before anything of the repo is copied. |
 | `setup` | Yes | Yes | None | Command that prepares a new checkout. |
-| `env_file` | Yes | Yes | None | File on the host with variables for setup and the agent. |
+| `env_file` | Yes | Yes | None | File on the host with variables for setup, check and the agent. |
 | `max_new_mb` | Yes | Yes | `100` | Size limit for new files, in MB. |
 | `secret_scan` | Yes | No | `true` | `false` turns the secret scan off. |
 | `host_copies` | Yes | No | None | The host's own copy of the repo, per machine. See [Faster checkouts with ovnfs](#faster-checkouts-with-ovnfs). |
@@ -310,13 +310,13 @@ Example for `repos.json`:
 
 - It runs through `sh -c`, on Windows through `cmd /d /s /c`. The shell is not a login shell, so tools that only your profile puts on `PATH` need a full path.
 - It has 30 minutes, and that time counts toward the job's `maxTime`.
-- At most 2 setup commands run at once on a host. `maxCommands` in `machines.json` changes that.
+- At most 2 setup or check commands run at once on a host. `maxCommands` in `machines.json` changes that.
 - If the connection drops, it runs again, at most 3 times.
 - Processes it leaves in the background are stopped when it ends.
 - If it fails or runs out of time, the job ends as an error with the last output, and the agent never starts.
-- If it changes tracked files, those changes come back as part of the job's work, with a warning.
+- If it changes tracked files, those changes are committed before the agent starts, with a warning. They are not landed.
 
-`env_file` is a path on the host, absolute or relative to the home folder. It holds `KEY=VALUE` lines; empty lines and lines that start with `#` are skipped. The agent gets these variables too, so it can read any secret in the file.
+`env_file` is a path on the host, absolute or relative to the home folder. It holds `KEY=VALUE` lines; empty lines and lines that start with `#` are skipped. `check` and the agent get these variables too, so the agent can read any secret in the file.
 
 #### What comes back
 
@@ -332,21 +332,26 @@ To follow up, send `steer` or `message` to the finished job. It continues in the
 
 #### Landing
 
-A job that ends `done` is merged onto the current tip of the branch it started from and committed there as one commit. Your uncommitted edits from the snapshot are not part of it. The commit has your identity, the job's title and the trailers `Supervisor-Job:` and `Checks: passed` or `Checks: none (unverified)`.
+A job that ends `done` is merged onto the current tip of the branch it started from and committed there as one commit. Your uncommitted edits from the snapshot are not part of it. The commit has your identity, the job's title and the trailers `Supervisor-Job:` and `Checks: passed`, `Checks: passed, before the hooks changed files` or `Checks: none (unverified)`.
 
-- **Checks:** with a `check` command, the hub runs `setup` and then `check` on the job's host, in a fresh checkout of the merged files, each for at most 30 minutes. Without one the work lands as unverified.
-- **Hooks and signing:** `pre-commit`, `prepare-commit-msg` and `commit-msg` run on the hub's machine, for at most 5 minutes together. The commit is signed when `commit.gpgsign` is on. Neither gets a terminal.
-- **Your worktree:** if the branch is checked out, staged, unstaged and untracked work stays as it is. If the landing touches a file you have changed or not committed, nothing lands.
+- **Checks:** with a `check` command, the hub runs `setup` and then `check` on the job's host, in a fresh checkout of the merged files, each for at most 30 minutes. Without one the work lands as unverified. Before the merged files are sent, the secret scan and the size limit run again over what the host does not have yet, such as commits you made since the launch. A finding keeps the work from landing; `sync.allow_large` does not apply here.
+- **Hooks and signing:** `pre-commit`, `prepare-commit-msg` and `commit-msg` run on the hub's machine, for at most 5 minutes together. The commit is signed when `commit.gpgsign` is on. Neither gets a terminal. Hooks run in a temporary worktree that has no ignored files, so a hook that needs something like `node_modules` refuses every landing. A hooks folder inside the repo (`core.hooksPath`) is used as it was before the job: a job that changes it, or a file a hook there links to, does not land. A hook can still run other files that the job changed, as it does when an agent on your machine commits.
+- **Your worktree:** if the branch is checked out, staged, unstaged and untracked work stays as it is. If the landing touches a file you have changed or not committed, nothing lands. While the branch moves, the hub holds the worktree's `index.lock`, so `git switch`, `add` and `commit` wait or fail for that moment. If git is busy there, the hub tries again for 20 seconds. A cancel does not stop the move. If the hub restarts during it, the next start finishes or undoes it; files you changed meanwhile keep your content and the result names them.
 - **Order:** one landing per repo at a time. If the branch moves during the checks, the hub merges and checks again, up to 3 times.
 
-The work waits on `supervisor/<job id>`, with the reason in `sync.landing.reason`, when:
+A job that failed, was cancelled or passed its deadline never lands. Its work is on `supervisor/<job id>`.
 
-- The job failed, was cancelled or passed its deadline.
+The work of a job that ended `done` waits on that branch, with the reason in `sync.landing.reason`, when:
+
+- `land` is `branch` in the private entry when the landing starts.
 - The merge has a conflict or a check fails, and [repair](#repair) does not solve it.
 - A hook or the signing fails.
 - The start was a detached `HEAD`, the branch is gone, or a merge or rebase is in progress in its worktree.
 - The agent left something unfinished, or conflict markers in a file.
-- The job changed nothing, or the branch already holds the change.
+- The branch already holds the change.
+- The scan or the size check found something in what would be sent to the host.
+
+A job that changed nothing has no branch, and `sync.landing.reason` says so.
 
 `sync.landed` says whether the work is on the branch; `status` `done` does not. `cancel` during a landing stops it and the work waits on its branch. Once the branch is moving, the cancel is too late.
 
@@ -362,7 +367,7 @@ After a merge conflict or a failed check, the job's agent is resumed in its sess
 
 #### Cancel, deadline and errors
 
-Once setup or the agent has started, a job that fails, is cancelled or passes its deadline still returns its partial work. Collecting has its own limit of 5 minutes, beyond the deadline, and retries errors until then. When it fails, `sync.error` says where the work is, and the hub tries again once an hour. Cancel a second time to give up collecting; the work then stays on the host.
+Once setup or the agent has started, a job that fails, is cancelled or passes its deadline still returns its partial work. Collecting has its own limit of 5 minutes, beyond the deadline, and retries errors until then. When it fails, `sync.error` says where the work is, and the hub tries again once an hour. Cancel a second time to give up collecting; the work then stays on the host until the hourly run fetches it.
 
 - **Cancelled while preparing:** nothing ran, and the snapshot is removed.
 - **Cost limit reached:** the job ends as `error` with exit code `3` and `termination_reason` `cost_cap`. A continuation counts what the session already spent.
