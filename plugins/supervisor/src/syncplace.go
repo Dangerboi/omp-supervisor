@@ -172,6 +172,7 @@ func (j *Job) addHostDown(out map[string]any, caller callerIdentity) {
 	shown := []hostDownInfo{}
 	for _, host := range down {
 		if visible(host.Machine) {
+			host.Reason = unnamed(host.Reason, targets, visible)
 			host.Via = slices.DeleteFunc(slices.Clone(host.Via), hidden)
 			shown = append(shown, host)
 		}
@@ -441,10 +442,7 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 			if c.Unreachable == "" {
 				continue
 			}
-			info, err := downInfo(ctx, spec.Caller, c.Machine, hosts[c.Machine], c.Unreachable)
-			if err != nil {
-				return nil, err
-			}
+			info := hostDownInfo{Machine: c.Machine, Reason: c.Unreachable, Via: hostVia(ctx, hosts[c.Machine])}
 			if spec.HostDown == hostDownSkip {
 				info.Skipped = true
 				if err := s.skips().set(sessionKey(spec.Caller, spec.RootSessionID), c.Machine, true); err != nil {

@@ -151,8 +151,8 @@ func (spec jobSpec) canAnswer() bool {
 }
 
 // hostVia names the hosts a machine is reached through: its "via", else what ssh would jump
-// through. hidden reports names the caller must not learn.
-func hostVia(ctx context.Context, target *remoteMachine, hidden func(string) bool) []string {
+// through.
+func hostVia(ctx context.Context, target *remoteMachine) []string {
 	var named []string
 	if target.Via != "" {
 		named = []string{target.Via}
@@ -177,7 +177,7 @@ func hostVia(ctx context.Context, target *remoteMachine, hidden func(string) boo
 			}
 		}
 	}
-	return slices.DeleteFunc(named, hidden)
+	return named
 }
 
 // hiddenNames reports a configured machine the caller may not see, by its name or its ssh host.
@@ -205,18 +205,6 @@ func unnamed(text string, targets map[string]remoteMachine, visible func(string)
 		}
 	}
 	return text
-}
-
-func downInfo(ctx context.Context, caller callerIdentity, machine string, target *remoteMachine, reason string) (hostDownInfo, error) {
-	targets, err := loadRemoteMachines()
-	if err != nil {
-		return hostDownInfo{}, err
-	}
-	visible, err := seenBy(caller, targets)
-	if err != nil {
-		return hostDownInfo{}, err
-	}
-	return hostDownInfo{Machine: machine, Reason: unnamed(reason, targets, visible), Via: hostVia(ctx, target, hiddenNames(targets, visible))}, nil
 }
 
 // holdSync starts the wait for a held job's host. The job's mu is not held.

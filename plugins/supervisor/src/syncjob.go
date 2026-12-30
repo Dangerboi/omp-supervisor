@@ -467,10 +467,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 			if !spec.canAnswer() || !errors.As(err, &unreachable) {
 				return nil, err
 			}
-			info, infoErr := downInfo(ctx, spec.Caller, spec.Machine, remote, hostText(err.Error()))
-			if infoErr != nil {
-				return nil, infoErr
-			}
+			info := hostDownInfo{Machine: spec.Machine, Reason: hostText(err.Error()), Via: hostVia(ctx, remote)}
 			if spec.HostDown == hostDownSkip {
 				if saveErr := store.skips().set(session, spec.Machine, true); saveErr != nil {
 					log.Printf("the skip of %s could not be saved: %v", spec.Machine, saveErr)

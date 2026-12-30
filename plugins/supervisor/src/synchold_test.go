@@ -96,6 +96,12 @@ func TestAJobForADownHostIsHeldAndStartsWhenItAnswers(t *testing.T) {
 		t.Fatalf("steer: %v", out)
 	}
 	// It takes no place, and other work goes on meanwhile.
+	_, table := callTool(t, handleMachines, nil)
+	for _, item := range table["machines"].([]any) {
+		if view := item.(map[string]any); view["id"] == e.host.Alias && view["placement"].(map[string]any)["agents"] != 0.0 {
+			t.Fatalf("a held job takes a place: %v", view)
+		}
+	}
 	e.addHost("other", nil)
 	other, _ := e.started("[write other.txt]", nil)
 	e.final(other)
@@ -256,6 +262,12 @@ func TestAutoWithAHostDownGoesElsewhereAndAsksAboutIt(t *testing.T) {
 		t.Fatalf("via: %s", said)
 	}
 	e.final(e.job(receipt))
+	// A named launch's answer is held to the same.
+	refused, held := e.ask("broke", "ask", "s9", "x", nil)
+	if said, _ := json.Marshal(held); refused || downOf(t, held)["broke"] == nil || strings.Contains(string(said), "jump") {
+		t.Fatalf("held: %s", said)
+	}
+	callTool(t, handleCancel, map[string]any{"job_id": e.job(held).ID})
 
 	e.hosts("skip", "far", "s1")
 	if refused, out := e.hosts("skip", "broke", "s1"); refused {
