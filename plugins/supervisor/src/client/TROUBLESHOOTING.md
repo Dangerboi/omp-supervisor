@@ -116,8 +116,8 @@ To run on a host regardless, name it as `machine`.
 The plugin says nothing when a spawn stays. Compare the call with [when a spawn moves](../../../../README.md#subagents-on-other-hosts), then check:
 
 - **The repo:** `/supervisor repo show` prints whether `sync` is on and the `offload` mode.
-- **A broken `repos.json`:** `omp`'s log has `Supervisor offload failed` with the error. Fix the file it names.
-- **The machines:** `remote` op `machines` shows each machine's count and limits.
+- **A broken or refused config, or a hub that does not answer:** `omp`'s log has `Supervisor offload failed` with the error. Fix the file it names, or start the hub.
+- **The machines:** `remote` op `machines` shows each machine's count and limits. At least one must be an SSH `omp` host.
 - **No host was chosen:** the hub's log says why. A first call after a quiet time can miss a slow host; the next one has its answer.
 - **A slow launch:** a large repo can take longer than `omp`'s handler limit for its snapshot and secret scan. Raise `extensionHandlers.toolCallTimeoutMs`.
 

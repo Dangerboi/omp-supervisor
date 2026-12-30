@@ -347,7 +347,7 @@ A moved subagent is listed like a local one, under the name you gave it and with
 
 These spawns always stay on this machine:
 
-- `isolated` spawns, and spawns with `tools`, `outputSchema`, `schemaMode`, `effort` or `model`, or `steps` instead of `task`;
+- `isolated` spawns, and spawns with `tools`, `outputSchema`, `schemaMode`, `effort` or `model`, or `steps` instead of `task`, and spawns with a parameter this version does not know;
 - agents that declare `blocking` or an output schema, or need MCP servers, preloaded skills or a skill allowlist;
 - calls in plan mode, and calls `omp` would ask you to approve;
 - calls made by a subagent, and by the agent of a Supervisor job;

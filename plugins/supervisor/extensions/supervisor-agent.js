@@ -1658,6 +1658,7 @@ function createTaskOffload(pi, tracker, pluginTracks) {
             const timeoutMs = Math.min(limit, deadline - Date.now());
             if (signal.aborted || timeoutMs <= 0) return undefined;
             const res = await callSupervisorTool(resolveEndpoint(), "place", { ...args, ...more }, { timeoutMs, signal });
+            if (!res.ok && !signal.aborted) pi.logger?.warn?.("Supervisor offload failed; no host was asked for", { error: res.error });
             return res.ok ? parseRecord(res.text) : undefined;
         };
         let answer = await ask({}, PLACE_TIMEOUT_MS);

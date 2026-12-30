@@ -859,8 +859,7 @@ func (s *JobStore) teamList(sender *Job) teamReply {
 func teamFinished(peer teamPeer, what, caller string) teamReply {
 	report, truncated := peer.job.getReport(teamReportChars)
 	peer.job.mu.RLock()
-	// A report of the hub's can quote a host, which the asking job's caller may not be allowed to know.
-	report = viewFor(callerIdentity{Name: caller}).text(peer.job.quotedLocked(report))
+	quoted := peer.job.quotedLocked(report)
 	status, branch := peer.job.Status, ""
 	if st := peer.job.Sync; st != nil {
 		branch = st.ResultBranch
@@ -869,6 +868,8 @@ func teamFinished(peer teamPeer, what, caller string) teamReply {
 		}
 	}
 	peer.job.mu.RUnlock()
+	// A report of the hub's can quote a host, which the asking job's caller may not be allowed to know.
+	report = viewFor(callerIdentity{Name: caller}).text(quoted)
 	var out strings.Builder
 	fmt.Fprintf(&out, "%s %s\nstatus: %s\n", peer.label(), what, status)
 	if branch != "" {

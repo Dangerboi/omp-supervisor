@@ -64,7 +64,7 @@ function hubPlacing(spawns: object[], more: Hub = () => undefined): Hub {
 }
 
 async function harness(hub: Hub, { context = {}, settings = {}, entries = [] as unknown[], api = undefined as undefined | ((path: string, body: any) => object) } = {}) {
-  const started: { spec: any; run: any; id: string }[] = [];
+  const started: { spec: any; run: any; id: string }[] = [], warnings: string[] = [];
   const { calls, sent } = stubHub(async (name, args, signal) => {
     const out: any = await hub(name, args, signal);
     return out?.isError ? toolError(out.isError) : out;
@@ -73,7 +73,7 @@ async function harness(hub: Hub, { context = {}, settings = {}, entries = [] as 
     sessionId: "sess-offload",
     cwd: repo,
     entries,
-    pi: { pi: { VERSION: "19.9.0", Settings: { instance: {} }, settings: { getGlobalSettings: () => settings, getProjectSettings: () => ({}) } } },
+    pi: { logger: { warn: (message: string, meta: object) => warnings.push(`${message} ${JSON.stringify(meta)}`) }, pi: { VERSION: "19.9.0", Settings: { instance: {} }, settings: { getGlobalSettings: () => settings, getProjectSettings: () => ({}) } } },
     context: {
       agent: { kind: "main", id: "Main" },
       models: { current: () => ({ provider: "acme", id: "session" }), resolve: (pattern: string) => ({ provider: pattern.split("/")[0], id: pattern.split("/")[1] }) },
@@ -90,7 +90,7 @@ async function harness(hub: Hub, { context = {}, settings = {}, entries = [] as 
     const answer = await hooks.get("tool_call")({ toolName: "task", toolCallId: id, input }, ctx);
     return { id, answer };
   };
-  return { calls, hooks, commands: omp.commands, started, ctx, entries, task, tool: (name: string) => omp.tools[name], sent };
+  return { warnings, calls, hooks, commands: omp.commands, started, ctx, entries, task, tool: (name: string) => omp.tools[name], sent };
 }
 
 const batch = (...items: object[]) => ({ context: "shared background", tasks: items.length ? items : [
@@ -205,6 +205,12 @@ test("a call whose spawns all moved is answered with their ids, and a repeat sta
     clock.mockRestore();
   }
   expect(h.sent("run")).toHaveLength(6);
+});
+
+test("why the hub placed nothing is in omp's log", async () => {
+  const h = await harness(name => name === "place" ? { isError: "repos.json: unknown key offlod" } : {});
+  await unchanged(h);
+  expect(h.warnings.join()).toContain("unknown key offlod");
 });
 
 test("a launch the hub refuses leaves the spawn in the call", async () => {

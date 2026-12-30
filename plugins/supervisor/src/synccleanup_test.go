@@ -673,6 +673,17 @@ func TestCheckoutsOfAHostTheHubHasNoJobForAreListed(t *testing.T) {
 	}
 }
 
+func TestCheckoutsNamesAHostWhoseOldLauncherMayHoldSome(t *testing.T) {
+	e := newCleanupEnv(t)
+	e.say("hello", fmt.Sprintf(`{"type":"hello","protocol":%d,"platform":"linux","omp":"omp/17.0.0","tools":[]}`, hostProtocol-1))
+
+	rows := e.checkouts(map[string]any{})
+
+	if len(rows) != 1 || rows[0]["host"] != e.host.Alias || !strings.Contains(fmt.Sprint(rows[0]["error"]), "/supervisor target add") {
+		t.Fatalf("rows: %v", rows)
+	}
+}
+
 func TestCheckoutRowOfAContinuedJobNamesItsFolderAndUnmeasuredSize(t *testing.T) {
 	e := newCleanupEnv(t)
 	first := e.finished("[write first.txt]")

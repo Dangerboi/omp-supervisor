@@ -401,6 +401,7 @@ func remoteConnectLimit(target *remoteMachine) time.Duration {
 	return connect + hostHelloTimeout
 }
 
+// probeHost returns the answer of an old launcher too, beside the error; one without sync has none.
 func probeHost(ctx context.Context, alias string, target *remoteMachine, tools ...string) (*hostHello, error) {
 	ctx, cancel := context.WithTimeout(ctx, remoteConnectLimit(target))
 	defer cancel()
@@ -423,7 +424,7 @@ func probeHost(ctx context.Context, alias string, target *remoteMachine, tools .
 		return nil, err
 	}
 	if hello.Protocol < hostProtocol {
-		return nil, oldLauncher(alias, target)
+		return &hello, oldLauncher(alias, target)
 	}
 	return &hello, nil
 }

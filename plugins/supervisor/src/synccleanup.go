@@ -472,14 +472,15 @@ func hostCheckoutRows(ctx context.Context, machine string, jobs map[string][]*Jo
 		return []map[string]any{{"host": machine, "error": hostNote{machine, sanitizeSecretString(err.Error())}}}
 	}
 	if jobs == nil {
-		// An old launcher would take sync_list for a launch, and it holds no checkout.
+		// A launcher without sync would take sync_list for a launch, and it holds no checkout.
 		target, err := resolveRemoteMachine(machine)
+		var hello *hostHello
 		if err == nil {
-			_, err = probeHost(ctx, machine, target)
+			hello, err = probeHost(ctx, machine, target)
 		}
 		if err != nil {
 			var refused *hostError
-			if errors.As(err, &refused) && refused.Code == "old_launcher" {
+			if hello == nil && errors.As(err, &refused) && refused.Code == "old_launcher" {
 				return nil
 			}
 			return failed(err)
