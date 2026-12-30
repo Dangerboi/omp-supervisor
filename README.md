@@ -312,12 +312,12 @@ Set the mode per repo with `/supervisor repo offload <mode>` or `offload` in the
 | `remote_first` | Every spawn that a host can take moves. |
 | `on_request` | `task` is left alone. Ask for a remote subagent with `remote` op `spawn` and `sync`. |
 
-This machine is full by the same rules as a host: its agent limit or its group's limit (`local` in `repos.json`, 32 agents by default), less than 4096 MB of available memory, or CPU above 80% for the last 30 seconds. The count takes in the jobs this hub runs here, the subagents your session runs, and those other registered sessions on this machine report. The plugin asks the hub before the call runs; a hub that does not answer within 3 seconds, or does not exist, leaves the call as it is.
+This machine is full by the same rules as a host: its agent limit or its group's limit (`local` in `repos.json`, 32 agents by default), less than 4096 MB of available memory, or CPU above 80% for the last 30 seconds. The count takes in the jobs this hub runs here, the subagents your session runs, and those other registered sessions on this machine report. The plugin asks the hub before the call runs; a hub that does not answer within 3 seconds, or does not exist, leaves the call as it is. When a spawn may move, the hub gets up to 10 seconds to ask the hosts, and keeps what they said for the next call.
 
-A moved subagent is listed like a local one, under the name you gave it and with its host: `wait`, `history://<id>`, `agent://<id>` after it ends, and cancel work as usual. It gets the agent's system prompt, tools, model and thinking, and the batch `context` before its task. The call returns when the hosts have accepted the jobs, at most 60 seconds later and never past `extensionHandlers.toolCallTimeoutMs` less 3 seconds (30 seconds by default), since `omp` blocks a call whose handler takes longer. A launch that is not accepted in time runs here, and the job is cancelled if the hub starts it after all.
+A moved subagent is listed like a local one, under the name you gave it and with its host: `wait`, `history://<id>`, `agent://<id>` after it ends, and cancel work as usual. It gets the agent's system prompt, tools, model and thinking, and the batch `context` before its task. The call returns when the hosts have accepted the jobs, at most 60 seconds later and never past `extensionHandlers.toolCallTimeoutMs` less 3 seconds (30 seconds by default), since `omp` blocks a call whose handler takes longer. A launch that is not accepted in time, or gets no clear answer, runs here: the plugin gives it up by its idempotency key, so the hub cancels what it starts. The hub also ends a job of a moved subagent that its session has not read for 5 minutes. Stopping the turn with Esc while jobs are being started cancels them.
 
-- **A batch that keeps a spawn** runs as a shorter call, and its result names each moved one with its host. The call in the transcript no longer lists the moved ones.
-- **A call whose spawns all moved** is answered with an error-styled text that begins `Started on other hosts:` and names them. The same call again within 10 minutes is answered the same way and starts nothing.
+- **A batch that keeps a spawn** runs as a shorter call, and its result starts by naming each moved one with its host. The call in the transcript no longer lists the moved ones.
+- **A call whose spawns all moved** is answered with an error-styled text that begins `Started on other hosts:` and names them. The same call again from that session and folder within 10 minutes is answered the same way and starts nothing, until one of its jobs ends other than `done`.
 - **A job that ends before its agent ran** says so in its result. Start the same spawn again, and it runs here.
 
 These spawns always stay on this machine:
@@ -326,7 +326,11 @@ These spawns always stay on this machine:
 - agents that declare `blocking` or an output schema, or need MCP servers, preloaded skills or a skill allowlist;
 - calls in plan mode, and calls `omp` would ask you to approve;
 - calls made by a subagent, and by the agent of a Supervisor job;
-- everything when `land` is `branch`, when no host fits, or when the launch fails.
+- everything when `land` is `branch` in the private or the committed config, when no host fits, or when the launch fails.
+
+An extension that handles `tool_call` after this plugin and blocks a `task` call, or replaces its input, does so after the moved spawns have started.
+
+A message to a moved subagent that is still preparing its checkout or running setup is refused; send it again once it works.
 
 ##### How the work comes back into the folder
 
