@@ -36,6 +36,8 @@ var errGatewayClosed = errors.New("the model gateway is shut down")
 
 // modelGateway runs `omp auth-broker serve` and `omp auth-gateway serve` for jobs
 // on hosts without a model login, and owns the gateway's client list.
+const maxPinnedExits = 3
+
 type modelGateway struct {
 	dir           string
 	locate        func() (string, error)
@@ -57,6 +59,7 @@ type modelGateway struct {
 	broker        *gatewayProc
 	gateway       *gatewayProc
 	brokerPort    int
+	pinnedExits   int
 	gatewayPort   int
 	gatewayBroker string
 	brokerToken   string
@@ -574,13 +577,18 @@ func (m *modelGateway) ensure(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Held leases name the port, so the restarted gateway must take it again.
-	pinned := m.gatewayPort != 0 && m.leased()
+	// Held leases name the port, so the restarted gateway must take it again. A port that stays
+	// taken is given up, or no job would get the gateway while one of them holds its lease.
+	pinned := m.gatewayPort != 0 && m.leased() && m.pinnedExits < maxPinnedExits
 	m.gateway, err = m.startServer(ctx, path, "auth-gateway", &m.gatewayPort, pinned, "/healthz", env,
 		"--clients", m.clientsPath())
 	if err != nil {
+		if pinned && errors.Is(err, errGatewayExited) {
+			m.pinnedExits++
+		}
 		return 0, fmt.Errorf("%w%s", err, m.brokerHint)
 	}
+	m.pinnedExits = 0
 	m.gatewayBroker = brokerURL
 	m.recordServers()
 	return m.gatewayPort, nil

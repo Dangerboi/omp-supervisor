@@ -51,8 +51,12 @@ func runAgentOmp(t *testing.T, env *syncEnv, fake string) func() []agentOmp {
 		machineModelsMu.Unlock()
 	}
 	forget()
-	loadMachineModels = func(context.Context, *remoteMachine, bool) (machineModels, error) {
-		return machineModels{Roles: map[string]string{}, FallbackChains: map[string][]string{}}, nil
+	loadMachineModels = func(_ context.Context, target *remoteMachine, _ bool) (machineModels, error) {
+		models := machineModels{Roles: map[string]string{}, FallbackChains: map[string][]string{}}
+		if target != nil {
+			models.Catalog = []ompModel{{Selector: accessModel}}
+		}
+		return models, nil
 	}
 	t.Cleanup(func() {
 		env.drain()

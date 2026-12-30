@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"regexp"
@@ -45,26 +46,33 @@ func (a *modelAccess) providers() []string {
 // pick a model the gateway does not serve. It leaves base unchanged.
 func (a *modelAccess) overlay(base map[string]any) map[string]any {
 	out := map[string]any{}
-	for key, value := range base {
-		out[key] = value
-	}
+	maps.Copy(out, base)
 	// The token covers no media model, and omp generates paid media on its own where it can.
 	out["media"] = map[string]any{"enabled": false}
 	if len(a.Roles) > 0 {
 		out["modelRoles"] = a.Roles
 	}
-	if len(a.Chains) > 0 {
-		retry := map[string]any{}
-		if had, ok := out["retry"].(map[string]any); ok {
-			for key, value := range had {
-				retry[key] = value
-			}
-		}
-		if _, set := retry["fallbackChains"]; !set {
-			retry["fallbackChains"] = a.Chains
-		}
-		out["retry"] = retry
+	return a.withChains(out)
+}
+
+// withChains adds this machine's fallback chains to the job's config, unless the call set its own.
+// It leaves base unchanged.
+func (a *modelAccess) withChains(base map[string]any) map[string]any {
+	if a == nil || len(a.Chains) == 0 {
+		return base
 	}
+	out := maps.Clone(base)
+	if out == nil {
+		out = map[string]any{}
+	}
+	retry := map[string]any{}
+	if had, ok := out["retry"].(map[string]any); ok {
+		maps.Copy(retry, had)
+	}
+	if _, set := retry["fallbackChains"]; !set {
+		retry["fallbackChains"] = a.Chains
+	}
+	out["retry"] = retry
 	return out
 }
 
@@ -152,16 +160,20 @@ func chooseModelAccess(ctx context.Context, remote *remoteMachine, machine, jobI
 	}
 
 	selector := firstNonEmpty(want.Model, want.Raw)
-	if role, ok := strings.CutPrefix(modelBase(selector), "@"); ok && want.Destination != nil {
-		if found, _, ok := want.Destination.findRole(role); ok && found.Model != "" {
-			selector = found.Model
-		}
-	}
 	model, level := resolve(selector)
 	if want.Thinking != "" {
 		level = want.Thinking
 	}
 	if model == "" {
+		hostCtx, cancel := context.WithTimeout(ctx, hostModelsTimeout)
+		defer cancel()
+		host, err := loadMachineModels(hostCtx, remote, true)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("cannot tell which models %s has a login for: %w", machine, err)
+		}
+		if len(host.Catalog) == 0 {
+			return nil, nil, nil, fmt.Errorf("this machine's omp names no model for %q, and omp on %s lists no model it has a login for, so nothing was copied or started. Pass model as provider/id, or log in on %s with `omp login <provider>`", firstNonEmpty(selector, defaultModelSelector), machine, machine)
+		}
 		return nil, nil, []string{fmt.Sprintf("This machine's omp names no model for %q, so the settings on %s decide which model runs, and it gets no model access from here.", firstNonEmpty(selector, defaultModelSelector), machine)}, nil
 	}
 	admitted := func(candidate string) *modelRule {
@@ -241,6 +253,15 @@ func chooseModelAccess(ctx context.Context, remote *remoteMachine, machine, jobI
 		var warnings []string
 		if lacking := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(available, id) }); len(lacking) > 0 {
 			warnings = []string{fmt.Sprintf("%s has no login for %s, which subagents or fallbacks of this job may ask for.", machine, strings.Join(lacking, ", "))}
+		}
+		for key, chain := range chains {
+			chain = slices.DeleteFunc(chain, func(entry string) bool { return !slices.Contains(available, modelBase(entry)) })
+			if len(chain) > 0 {
+				if access.Chains == nil {
+					access.Chains = map[string][]string{}
+				}
+				access.Chains[key] = chain
+			}
 		}
 		return access, nil, warnings, nil
 	}

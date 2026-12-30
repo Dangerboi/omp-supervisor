@@ -25,6 +25,10 @@ if (argv.includes("--version")) {
   console.log(argv.includes("--parent-session-id") ? "--parent-session-id requires a value" : flag("old-omp") ? "omp/19.4.1" : "omp/19.9.0");
   process.exit(0);
 }
+if (argv[0] === "models") {
+  console.log(JSON.stringify({ models: [{ selector: "anthropic/claude-haiku-5-5" }] }));
+  process.exit(0);
+}
 if (argv[0] === "session" && argv[1] === "lease") {
   console.log(JSON.stringify({ held: flag("held") ? [argv.at(-1)] : [], unknown: [] }));
   process.exit(0);

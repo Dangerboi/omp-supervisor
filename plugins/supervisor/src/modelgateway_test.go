@@ -677,3 +677,44 @@ func TestModelGatewayServersEndWithTheHub(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayLeavesAPortThatStaysTaken(t *testing.T) {
+	m := newGatewayFixture(t).gateway(t)
+	held := acquireGateway(t, m, "job_held")
+	defer held.Release()
+	m.procMu.Lock()
+	m.stop(m.gateway, 5*time.Second)
+	taken, err := net.Listen("tcp", held.Addr)
+	m.procMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	go func() {
+		for {
+			conn, err := taken.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+
+	var lease *gatewayLease
+	for range 5 {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		lease, err = m.Acquire(ctx, "job_new", []string{gatewayFakeServed[0]})
+		cancel()
+		if err == nil {
+			break
+		}
+	}
+
+	if err != nil {
+		t.Fatalf("no new job gets the gateway while another holds its old port: %v", err)
+	}
+	defer lease.Release()
+	if lease.Addr == held.Addr {
+		t.Errorf("the lease names the taken port %s", lease.Addr)
+	}
+}

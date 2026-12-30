@@ -20,6 +20,10 @@ if (argv.includes("--version")) {
   console.log(argv.includes("--parent-session-id") ? "--parent-session-id requires a value" : "omp 0.0.0");
   process.exit(0);
 }
+if (argv[0] === "models") {
+  console.log(JSON.stringify({ models: [{ selector: "anthropic/claude-haiku-5-5" }] }));
+  process.exit(0);
+}
 if (!argv.includes("--mode=rpc")) process.exit(1);
 const send = frame => process.stdout.write(JSON.stringify(frame) + "\n");
 const say = (text, stopReason = "stop", errorMessage) =>

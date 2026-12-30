@@ -1788,6 +1788,8 @@ func startJob(spec jobSpec) (*Job, error) {
 		}
 		if lease != nil {
 			init["config"] = access.overlay(plan.Overlay)
+		} else if access != nil && len(access.Chains) > 0 {
+			init["config"] = access.withChains(plan.Overlay)
 		}
 		launch = init
 	} else {

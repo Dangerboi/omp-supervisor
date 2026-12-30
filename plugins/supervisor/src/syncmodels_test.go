@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -80,7 +81,10 @@ type accessLaunch struct {
 	Providers map[string]map[string]string `json:"providers"`
 	Config    struct {
 		ModelRoles map[string]string `json:"modelRoles"`
-		Media      *struct {
+		Retry      struct {
+			FallbackChains map[string][]string `json:"fallbackChains"`
+		} `json:"retry"`
+		Media *struct {
 			Enabled bool `json:"enabled"`
 		} `json:"media"`
 	} `json:"config"`
@@ -780,4 +784,83 @@ func TestAQuotaResumeStartsWithoutHoldingUpOthers(t *testing.T) {
 	}
 	globalStore.cancelSyncJob(job)
 	e.soon(first, "the resume went on after the cancel")
+}
+
+// catalogs gives the hub and the host of e their own omp models answers.
+func (e accessEnv) catalogs(hub machineModels, host ...string) {
+	machineModelsMu.Lock()
+	machineModelsCache = map[string]machineModelsEntry{}
+	machineModelsMu.Unlock()
+	loadMachineModels = func(_ context.Context, target *remoteMachine, _ bool) (machineModels, error) {
+		if target == nil {
+			return hub, nil
+		}
+		var listed machineModels
+		for _, selector := range host {
+			listed.Catalog = append(listed.Catalog, ompModel{Selector: selector})
+		}
+		return listed, nil
+	}
+}
+
+func TestNoModelAnywhereNeedsAHostThatListsOne(t *testing.T) {
+	for name, listed := range map[string][]string{"a host with models": {accessModel}, "a host with none": nil} {
+		t.Run(name, func(t *testing.T) {
+			e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil, listed...)
+			e.catalogs(machineModels{}, listed...)
+
+			refused, receipt := e.runModel("hello", "")
+
+			if listed == nil {
+				if !refused || !strings.Contains(fmt.Sprint(receipt), "Pass model") {
+					t.Fatalf("a job no model can run was accepted: %v", receipt)
+				}
+				if refs := e.refs("refs/omp-supervisor"); refs != "" {
+					t.Errorf("refs left: %s", refs)
+				}
+				return
+			}
+			if refused {
+				t.Fatalf("refused: %v", receipt)
+			}
+			warnings, _ := json.Marshal(syncOf(t, e.final(e.job(receipt)))["warnings"])
+			if !strings.Contains(string(warnings), "names no model") {
+				t.Errorf("warnings: %s", warnings)
+			}
+		})
+	}
+}
+
+func TestTheHostsRolesDoNotPickTheModelOfASyncedJob(t *testing.T) {
+	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, map[string]string{"task": accessModel}, accessModel, accessTask)
+	target, err := resolveRemoteMachine(e.host.Alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	access, _, _, err := chooseModelAccess(context.Background(), target, e.host.Alias, "job_roles",
+		modelWanted{Raw: "@task", Model: "@task", Destination: &modelPolicy{Roles: []policyRole{{Role: "task", Model: accessTask}}}})
+
+	if err != nil || access == nil || access.Model != accessModel {
+		t.Errorf("access = %+v %v, want this machine's @task %s", access, err, accessModel)
+	}
+}
+
+func TestAHostWithItsOwnLoginGetsThisMachinesFallbackChains(t *testing.T) {
+	roles := map[string]string{"default": accessModel}
+	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, roles, accessModel, accessTask)
+	hub := machineModels{Roles: roles, FallbackChains: map[string][]string{"default": {accessTask, "nologin/model"}}, Catalog: []ompModel{
+		{Selector: accessModel}, {Selector: accessTask}, {Selector: "nologin/model"},
+	}}
+	e.catalogs(hub, accessModel, accessTask)
+
+	result := e.final(e.start("hello", ""))
+
+	if result["status"] != "done" {
+		t.Fatalf("result: %v", result)
+	}
+	launches := e.launches()
+	if len(launches) != 1 || !slices.Equal(launches[0].Config.Retry.FallbackChains["default"], []string{accessTask}) || launches[0].Config.Media != nil {
+		t.Errorf("launches: %+v", launches)
+	}
 }
