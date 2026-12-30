@@ -37,7 +37,7 @@ var gatewayFakeServed = []string{"anthropic/claude-haiku-5-5", "openai/gpt-test"
 func TestModelGatewayFakeOmp(t *testing.T) {
 	dir := os.Getenv("MODELGATEWAY_FAKE_DIR")
 	if dir == "" {
-		return
+		t.Skip("run by another test")
 	}
 	args := flag.Args()
 	exists := func(name string) bool {
@@ -510,16 +510,11 @@ func TestModelGatewayRefusals(t *testing.T) {
 
 // hubGatewayIs makes m the hub's gateway, on a system whose servers outlive the hub or end with it.
 func hubGatewayIs(t *testing.T, m *modelGateway, orphans bool) {
+	keepHubGlobals(t)
 	modelGatewayMu.Lock()
-	old, left := globalModelGateway, gatewayLeavesOrphans
 	globalModelGateway, gatewayLeavesOrphans = m, orphans
 	modelGatewayMu.Unlock()
-	t.Cleanup(func() {
-		modelGatewayMu.Lock()
-		globalModelGateway, gatewayLeavesOrphans = old, left
-		modelGatewayMu.Unlock()
-		hubStopping.Store(false)
-	})
+	t.Cleanup(func() { hubStopping.Store(false) })
 }
 
 // exited runs the hub's stop and is closed once it reaches its exit, which must be with 0.
@@ -558,8 +553,6 @@ func TestModelGatewayStopsWithTheHub(t *testing.T) {
 }
 
 func TestStoppingTheHubDoesNotWaitForASlowGateway(t *testing.T) {
-	limit := hubStopLimit
-	t.Cleanup(func() { hubStopLimit = limit })
 	for _, c := range []struct {
 		name    string
 		orphans bool
@@ -591,8 +584,7 @@ func TestStoppingTheHubDoesNotWaitForASlowGateway(t *testing.T) {
 }
 
 func TestAHubThatIsStoppingLaunchesNothing(t *testing.T) {
-	limit := hubStopLimit
-	t.Cleanup(func() { hubStopLimit = limit })
+	keepHubGlobals(t)
 	hubStopLimit = time.Hour
 	f := newGatewayFixture(t)
 	m := f.gateway(t)
@@ -724,7 +716,7 @@ func TestModelGatewayPruneSparesStrangers(t *testing.T) {
 func TestModelGatewayFakeHub(t *testing.T) {
 	fake := os.Getenv("MODELGATEWAY_HUB_FAKE")
 	if fake == "" {
-		return
+		t.Skip("run by another test")
 	}
 	f := &gatewayFixture{fake: fake, data: os.Getenv("MODELGATEWAY_HUB_DATA"), events: make(chan string, 100)}
 	m := f.gateway(t)

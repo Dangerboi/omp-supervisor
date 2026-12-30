@@ -85,10 +85,7 @@ func TestAPromptOmpAcceptedUnheardIsNotSentAgain(t *testing.T) {
 		first := e.run("[write first.txt]")
 		e.final(first)
 		e.lateAnswerNext()
-		res, out := callTool(t, handleSteer, map[string]any{"job_id": first.ID, "text": task})
-		if res.IsError {
-			t.Fatalf("steer: %v", out)
-		}
+		out := e.steer(first, task)
 		e.sentOnce(e.restartUnheard(e.job(out)), task)
 	})
 	t.Run("quota resume", func(t *testing.T) {
@@ -105,23 +102,14 @@ func TestAPromptOmpAcceptedUnheardIsNotSentAgain(t *testing.T) {
 			return !reset.IsZero()
 		})
 		e.lose("hold")
-		e.until("the quota pause", func() bool {
-			job.mu.RLock()
-			defer job.mu.RUnlock()
-			return job.quotaPausedLocked() && job.monitorDone == nil
-		})
+		e.quotaPaused(job)
 		e.lateAnswerNext()
 		globalStore.resumeAfterQuota(job)
 		e.sentOnce(e.restartUnheard(job), quotaResumePrompt)
 	})
 	t.Run("repair", func(t *testing.T) {
-		e := relayed(t, newRepairEnv(t), repairFakeOmp())
-		writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
-		writeRepoFile(t, e.repo, "data.bin", "one\n")
-		commitAll(t, e.repo, "start")
-		job := e.heldJob("[write data.bin] [write new.txt]")
-		writeRepoFile(t, e.repo, "data.bin", "theirs\n")
-		commitAll(t, e.repo, "theirs")
+		e := relayed(t, newLandEnv(t))
+		job, _ := e.binaryConflict(" [write new.txt]")
 		e.lateAnswerNext()
 		e.release(job)
 		job = e.restartUnheard(job)
@@ -145,10 +133,7 @@ func TestAPromptOmpAcceptedAndNeverStoredIsSentAgain(t *testing.T) {
 			first := e.run("[write first.txt]")
 			e.final(first)
 			e.lateAnswerNext()
-			res, out := callTool(e.t, handleSteer, map[string]any{"job_id": first.ID, "text": task})
-			if res.IsError {
-				e.t.Fatalf("steer: %v", out)
-			}
+			out := e.steer(first, task)
 			return e.job(out)
 		},
 	} {

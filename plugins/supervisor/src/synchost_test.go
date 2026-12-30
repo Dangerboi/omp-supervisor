@@ -51,22 +51,8 @@ func newSyncTestHost(t *testing.T, omp string) *syncTestHost {
 	if err != nil {
 		t.Skip("node is not installed")
 	}
-	launcher, err := filepath.Abs(filepath.Join("client", "omp-rpc-host.mjs"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	host := &syncTestHost{Alias: "sync-host", Home: t.TempDir(), Dir: t.TempDir()}
-	words := []string{"exec", "env", "-i"}
-	for _, pair := range []string{
-		"HOME=" + host.Home, "OMP_BIN=" + omp, "PATH=" + os.Getenv("PATH"),
-		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "OMP_SUPERVISOR_LOAD_MS=100",
-		"GIT_AUTHOR_NAME=host", "GIT_AUTHOR_EMAIL=host@example.invalid",
-		"GIT_COMMITTER_NAME=host", "GIT_COMMITTER_EMAIL=host@example.invalid",
-	} {
-		words = append(words, shellQuote(pair))
-	}
-	words = append(words, shellQuote(node), shellQuote(launcher))
-	installFakeSSH(t, host.Dir, "cd "+shellQuote(host.Home)+" || exit 1\n"+strings.Join(words, " ")+"\n")
+	installFakeSSH(t, host.Dir, hostScript(t, node, host.Home, omp, os.Getenv("PATH")))
 	machines := filepath.Join(host.Dir, "machines.json")
 	config, err := json.Marshal(map[string]remoteMachine{host.Alias: {SSHHost: host.Alias, Command: "omp-rpc-host", Home: host.Home}})
 	if err != nil {

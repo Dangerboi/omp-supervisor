@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,197 +15,6 @@ import (
 	"time"
 )
 
-// reconnectFakeOmp is syncFakeOmp with a session it can be resumed on, a record of every process and
-// of any other one alive on its session, and turns that files in its home steer.
-const reconnectFakeOmp = `#!/usr/bin/env node
-const fs = require("fs"), os = require("os"), path = require("path");
-const argv = process.argv.slice(2);
-const home = os.homedir(), flag = name => fs.existsSync(path.join(home, name));
-if (argv.includes("--version")) {
-  console.log(argv.includes("--parent-session-id") ? "--parent-session-id requires a value" : flag("old-omp") ? "omp/19.4.1" : "omp/19.9.0");
-  process.exit(0);
-}
-if (argv[0] === "models") {
-  console.log(JSON.stringify({ models: [{ selector: "anthropic/claude-haiku-5-5" }] }));
-  process.exit(0);
-}
-if (argv[0] === "session" && argv[1] === "lease") {
-  console.log(JSON.stringify({ held: flag("held") ? [argv.at(-1)] : [], unknown: [] }));
-  process.exit(0);
-}
-if (!argv.includes("--mode=rpc")) process.exit(1);
-const value = name => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : "");
-const sessions = path.join(home, ".omp", "agent", "sessions", "fake");
-const saved = id => fs.existsSync(path.join(sessions, "2000_" + id + ".jsonl"));
-// --session-id opens a saved session like -r does.
-const chosen = value("--session-id"), asked = value("-r") || (chosen && saved(chosen) ? chosen : "");
-if (asked && !saved(asked)) {
-  process.stderr.write("Session not found\n");
-  process.exit(1);
-}
-let session = asked || chosen || "fake-session-1";
-if (asked && flag("fork") || flag("fork-first")) session = "fake-session-forked";
-const log = (name, entry) => fs.appendFileSync(path.join(home, name), JSON.stringify(entry) + "\n");
-const alive = pid => {
-  try { process.kill(pid, 0); } catch { return false; }
-  try { return !fs.readFileSync("/proc/" + pid + "/stat", "utf8").includes(") Z "); } catch { return true; }
-};
-let earlier = [];
-try { earlier = fs.readFileSync(path.join(home, "omps.jsonl"), "utf8").trim().split("\n").map(JSON.parse); } catch {}
-log("omps.jsonl", { pid: process.pid, session, asked, args: argv, token: process.env.RECONNECT_TOKEN || "",
-  overlap: earlier.filter(other => other.session === session && alive(other.pid)).map(other => other.pid) });
-const send = frame => process.stdout.write(JSON.stringify(frame) + "\n");
-const say = (text, stopReason = "stop", errorMessage) =>
-  send({ type: "message_end", message: { role: "assistant", stopReason, errorMessage, content: [{ type: "text", text }] } });
-const end = () => send({ type: "agent_end", messages: [] });
-let streaming = false;
-// What omp sends when its cost limit refuses a request; it keeps running.
-const refuse = id => {
-  streaming = false;
-  send({ type: "prompt_result", id, agentInvoked: true, status: "error", sessionSettled: true,
-    error: { message: "Cost limit reached: $5.00 spent of $5.00", retryable: false, code: "cost_cap" } });
-};
-const moved = () => send({ type: "notice", level: "warning", source: "session-persistence",
-  message: "Session is open for writing in another omp process, so this session now saves elsewhere." });
-function act(text, id) {
-  log("prompts.jsonl", { cwd: process.cwd(), text });
-  if (!flag("unsaved")) {
-    fs.mkdirSync(sessions, { recursive: true });
-    fs.writeFileSync(path.join(sessions, "2000_" + session + ".jsonl"), "");
-  }
-  if (asked && flag("broke")) return refuse(id);
-  send({ type: "message_start", message: { role: "user", content: [{ type: "text", text }] } });
-  send({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
-  send({ type: "agent_start" });
-  streaming = true;
-  for (const match of text.matchAll(/\[write ([\w.-]+)\]/g)) fs.writeFileSync(match[1], match[1] + "\n");
-  if (text.includes("[cost-away]")) {
-    const timer = setInterval(() => {
-      if (!flag("broke")) return;
-      clearInterval(timer);
-      end();
-      refuse(id);
-    }, 20);
-    return;
-  }
-  if (text.includes("[notice]")) return moved();
-  if (text.includes("[notice-away]")) {
-    const timer = setInterval(() => {
-      if (!flag("go")) return;
-      clearInterval(timer);
-      moved();
-      streaming = false;
-      say("finished elsewhere");
-      end();
-    }, 20);
-    return;
-  }
-  if (text.includes("[drift]")) session = "fake-session-other";
-  if (text.includes("[mark]")) say("said before the loss");
-  if (flag("steps")) {
-    send({ type: "tool_execution_start", toolCallId: "1", toolName: "bash" });
-    send({ type: "tool_execution_end", toolCallId: "1", toolName: "bash" });
-  }
-  if (flag("hold-all") || text.includes("[hold]") && !flag("release")) return;
-  if (text.includes("[quota-wait]")) {
-    say("", "error", "429 usage limit");
-    send({ type: "auto_retry_end", success: false, quotaResetAtMs: Date.now() + 3600000 });
-    return;
-  }
-  if (text.includes("[later]")) {
-    const timer = setInterval(() => {
-      if (!flag("go")) return;
-      clearInterval(timer);
-      streaming = false;
-      say("finished later");
-      // The two frames reach the launcher apart, so a broken output shows before the turn ends.
-      setTimeout(end, 500);
-    }, 20);
-    return;
-  }
-  streaming = false;
-  say("finished");
-  end();
-}
-process.on("SIGTERM", () => process.exit(143));
-if (!flag("no-ready")) send({ type: "ready", supportsAgentPromptSourceAndAside: true });
-require("readline").createInterface({ input: process.stdin }).on("line", line => {
-  const command = JSON.parse(line);
-  if (command.type === "get_state" && flag("mute-state")) return;
-  const response = { type: "response", id: command.id, command: command.type, success: true };
-  if (command.type === "get_state") response.data = { sessionId: session, isStreaming: streaming, queuedMessageCount: 0 };
-  send(response);
-  if (["prompt", "steer", "follow_up"].includes(command.type)) act(command.message, command.id);
-}).on("close", () => process.exit(0));
-`
-
-// reconnectSSH relays through a process of its own, so that the hub's end can go while the host's
-// stays. SIGUSR2 ends the hub's end with 255; the freeze file says what the host then sees: "" its
-// input closes, "hold" nothing at all, "break" its output breaks.
-const reconnectSSH = `#!/usr/bin/env node
-const fs = require("fs"), path = require("path"), cp = require("child_process");
-const dir = DIR;
-const read = name => { try { return fs.readFileSync(path.join(dir, name), "utf8"); } catch { return ""; } };
-if (process.argv[2] === "relay") {
-  fs.appendFileSync(path.join(dir, "relays"), process.pid + "\n");
-  const host = cp.spawn(path.join(dir, "ssh.real"), [], { stdio: ["pipe", "pipe", "inherit"] });
-  let lost;
-  host.stdin.on("error", () => {});
-  process.stdout.on("error", () => {});
-  process.stdin.on("data", chunk => host.stdin.write(chunk));
-  process.stdin.on("end", () => {
-    const file = "mode-" + process.pid;
-    lost = fs.existsSync(path.join(dir, file)) ? read(file) : undefined;
-    if (!lost) host.stdin.end();
-    if (lost === "break") host.stdout.destroy();
-  });
-  host.stdout.on("data", chunk => { if (lost === undefined) process.stdout.write(chunk); });
-  host.on("exit", code => process.exit(code ?? 1));
-} else {
-  let buffered = Buffer.alloc(0);
-  process.stdin.on("data", function first(chunk) {
-    buffered = Buffer.concat([buffered, chunk]);
-    const at = buffered.indexOf(10);
-    if (at < 0) return;
-    process.stdin.off("data", first);
-    process.stdin.pause();
-    const op = JSON.parse(buffered.subarray(0, at)).op || "launch";
-    fs.appendFileSync(path.join(dir, "ops"), op + "\n");
-    fs.appendFileSync(path.join(dir, "times-" + op), Date.now() + "\n");
-    const line = buffered.subarray(0, at).toString();
-    fs.appendFileSync(path.join(dir, "req-" + op), line + "\n");
-    if (op === "launch") fs.writeFileSync(path.join(dir, "launch_id"), JSON.parse(line).launch_id || "");
-    let said = "";
-    try { said = fs.readFileSync(path.join(dir, "say-" + op), "utf8"); } catch {}
-    if (said) {
-      let id = "";
-      try { id = fs.readFileSync(path.join(dir, "launch_id"), "utf8"); } catch {}
-      process.stdout.write(said.replace("LAUNCH", id) + "\n");
-      process.exitCode = !said.includes('"type":"error"') ? 0 : op === "launch" ? 75 : 1;
-      return process.stdin.destroy();
-    }
-    const rule = read("cut-" + op);
-    if (rule) {
-      process.stderr.write(rule + "\n");
-      process.exit(255);
-    }
-    const errors = fs.openSync(path.join(dir, "relay.log"), "a");
-    const relay = cp.spawn(process.execPath, [__filename, "relay"], { detached: true, stdio: ["pipe", "pipe", errors] });
-    process.on("SIGUSR2", () => {
-      fs.writeFileSync(path.join(dir, "mode-" + relay.pid), read("freeze"));
-      process.stderr.write("Timeout, server sync-host not responding.\n");
-      process.exit(255);
-    });
-    if (op === "launch") fs.appendFileSync(path.join(dir, "fronts"), process.pid + "\n");
-    relay.stdin.on("error", () => {});
-    relay.stdin.write(buffered);
-    process.stdin.pipe(relay.stdin);
-    relay.stdout.pipe(process.stdout);
-    relay.on("close", code => { process.exitCode = code ?? 1; process.stdin.destroy(); });
-  });
-}
-`
-
 type fakeOmpRun struct {
 	PID     int      `json:"pid"`
 	Session string   `json:"session"`
@@ -214,99 +22,6 @@ type fakeOmpRun struct {
 	Args    []string `json:"args"`
 	Token   string   `json:"token"`
 	Overlap []int    `json:"overlap"`
-}
-
-type reconnectEnv struct{ *syncEnv }
-
-func newReconnectEnv(t *testing.T) reconnectEnv {
-	t.Helper()
-	oldDelay, oldMax, oldLimit := syncReconnectDelay, syncReconnectDelayMax, syncReconnectLimit
-	// Registered first, so it runs after every task that reads these is gone.
-	t.Cleanup(func() { syncReconnectDelay, syncReconnectDelayMax, syncReconnectLimit = oldDelay, oldMax, oldLimit })
-	syncReconnectDelay, syncReconnectDelayMax = 20*time.Millisecond, 100*time.Millisecond
-	t.Setenv("SUPERVISOR_SYNC_RECONNECT_MINUTES", "")
-	return relayed(t, newSyncEnv(t), reconnectFakeOmp)
-}
-
-// lateAnswer makes a fake omp answer a prompt only once the flag file is gone, and then do nothing
-// with it, so that its turn is still open. With the unstored flag omp is as when it is cut off between
-// its answer and storing the prompt.
-const lateAnswer = `const late = path.join(os.homedir(), "late-answer");
-  if (command.type === "prompt" && !command.streamingBehavior && fs.existsSync(late)) {
-    fs.writeFileSync(late + "-waiting", "");
-    const wait = setInterval(() => {
-      if (fs.existsSync(late)) return;
-      clearInterval(wait);
-      const unstored = fs.existsSync(path.join(os.homedir(), "unstored"));
-      if (!unstored) fs.appendFileSync(path.join(os.homedir(), "prompts.jsonl"), JSON.stringify({ cwd: process.cwd(), text: command.message }) + "\n");
-      const id = (argv.includes("-r") ? argv[argv.indexOf("-r") + 1] : argv.includes("--session-id") ? argv[argv.indexOf("--session-id") + 1] : "fake-session-1");
-      const dir = path.join(os.homedir(), ".omp", "agent", "sessions", "fake");
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, "2000_" + id + ".jsonl"), "");
-      send(response);
-      send({ type: "agent_start" });
-      if (!unstored) {
-        const message = { role: "user", content: [{ type: "text", text: command.message }] };
-        send({ type: "message_start", message });
-        send({ type: "message_end", message });
-      }
-    }, 5);
-    return;
-  }
-  send(response);
-  if (["prompt", "steer", "follow_up"].includes(command.type)) act(command.message, command.id);`
-
-// relayed puts the host behind a connection that can go while the host's end of it stays.
-func relayed(t *testing.T, env *syncEnv, fake string) reconnectEnv {
-	t.Helper()
-	e := reconnectEnv{env}
-	const answer = `send(response);
-  if (["prompt", "steer", "follow_up"].includes(command.type)) act(command.message, command.id);`
-	if !strings.Contains(fake, answer) {
-		t.Fatal("the fake omp answers its prompts otherwise")
-	}
-	omp := filepath.Join(t.TempDir(), "omp")
-	writeFake(t, omp, strings.Replace(fake, answer, lateAnswer, 1))
-	host := filepath.Join(e.host.Dir, "ssh.real")
-	script, err := os.ReadFile(host)
-	if err != nil {
-		t.Fatal(err)
-	}
-	script = regexp.MustCompile(`'OMP_BIN=[^']*'`).ReplaceAllLiteral(script, []byte(shellQuote("OMP_BIN="+omp)))
-	if err := os.WriteFile(host, script, 0700); err != nil {
-		t.Fatal(err)
-	}
-	dir, _ := json.Marshal(e.host.Dir)
-	writeFake(t, filepath.Join(e.host.Dir, "ssh"), strings.Replace(reconnectSSH, "DIR", string(dir), 1))
-	t.Cleanup(func() {
-		for _, op := range []string{"launch", "job_state", "job_stop"} {
-			e.uncut(op)
-		}
-		e.drain()
-		e.awaitTasks()
-		// Only processes these fakes recorded: each leads a group of its own.
-		pids := e.pids("relays")
-		for _, run := range e.omps() {
-			pids = append(pids, run.PID)
-		}
-		for _, pid := range pids {
-			if isProcessAlive(pid) {
-				killProcessGroup(pid)
-			}
-		}
-	})
-	return e
-}
-
-func (e reconnectEnv) pids(name string) []int {
-	data, _ := os.ReadFile(filepath.Join(e.host.Dir, name))
-	var out []int
-	for _, field := range strings.Fields(string(data)) {
-		if pid, err := strconv.Atoi(field); err == nil {
-			out = append(out, pid)
-		}
-	}
-	return out
 }
 
 func (e reconnectEnv) omps() []fakeOmpRun {
@@ -911,11 +626,7 @@ func TestQuotaPauseWinsOverReconnecting(t *testing.T) {
 		return !reset.IsZero()
 	})
 	e.lose("hold")
-	e.until("the quota pause", func() bool {
-		job.mu.RLock()
-		defer job.mu.RUnlock()
-		return job.quotaPausedLocked() && job.monitorDone == nil
-	})
+	e.quotaPaused(job)
 	if _, phase := syncState(job); phase != syncWorking || e.ops("job_state") != 0 {
 		t.Fatalf("phase=%s ops=%v", phase, e.opOrder())
 	}
@@ -928,8 +639,6 @@ func TestQuotaPauseWinsOverReconnecting(t *testing.T) {
 
 // The extension arrives after the reconnect saw the deadline passed and before it ends the job.
 func TestAnExtensionWhileAReconnectEndsTheJobKeepsItTried(t *testing.T) {
-	step := landStep
-	t.Cleanup(func() { landStep = step })
 	e := newReconnectEnv(t)
 	job := e.run("[write kept.txt] [hold]")
 	e.ready(job, 1)
@@ -937,15 +646,13 @@ func TestAnExtensionWhileAReconnectEndsTheJobKeepsItTried(t *testing.T) {
 	e.lose("hold")
 	e.reconnecting(job)
 	var once sync.Once
-	landStep = func(at string) {
-		if at == "past deadline" {
-			once.Do(func() {
-				job.mu.Lock()
-				job.Deadline = time.Now().Add(time.Hour)
-				job.mu.Unlock()
-			})
-		}
-	}
+	onStep(t, "past deadline", func() {
+		once.Do(func() {
+			job.mu.Lock()
+			job.Deadline = time.Now().Add(time.Hour)
+			job.mu.Unlock()
+		})
+	})
 	job.mu.Lock()
 	job.Deadline = time.Now()
 	job.mu.Unlock()

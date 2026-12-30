@@ -6,21 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
-
-// proposeHook makes the stand-in omp run ~/propose.sh in its checkout when it is asked to work out
-// commands. Exit code 9 keeps the turn open.
-const proposeHook = `streaming = true;
-  if (text.includes("omp-supervisor-proposal.json")) {
-    fs.appendFileSync(path.join(os.homedir(), "proposals-asked"), "asked\n");
-    const run = require("child_process").spawnSync("sh", [path.join(os.homedir(), "propose.sh")], { stdio: "ignore" });
-    if (run.status === 9) return;
-    if (run.status === 7) { streaming = false; say("", "error", "the model broke"); return end(); }
-  }`
 
 const (
 	proposedSetup = `: > built`
@@ -31,26 +20,8 @@ const (
 func newProposeEnv(t *testing.T) *syncEnv {
 	t.Helper()
 	e := newLandEnv(t)
-	omp := filepath.Join(t.TempDir(), "omp")
-	writeFake(t, omp, strings.Replace(syncFakeOmp, "streaming = true;", proposeHook, 1))
-	host := filepath.Join(e.host.Dir, "ssh.real")
-	script, err := os.ReadFile(host)
-	if err != nil {
-		t.Fatal(err)
-	}
-	script = regexp.MustCompile(`'OMP_BIN=[^']*'`).ReplaceAllLiteral(script, []byte(shellQuote("OMP_BIN="+omp)))
-	if err := os.WriteFile(host, script, 0700); err != nil {
-		t.Fatal(err)
-	}
-	e.silent(map[string]any{})
+	e.configure(map[string]any{"check": nil})
 	return e
-}
-
-// silent turns the repository on with these keys and says nothing about a check unless they do.
-func (e *syncEnv) silent(keys map[string]any) {
-	e.t.Helper()
-	keys["enabled"], keys["secret_scan"] = true, false
-	writePrivateRepos(e.t, map[string]any{e.repo: keys})
 }
 
 func (e *syncEnv) proposes(setup, check string, then ...string) {
@@ -157,11 +128,9 @@ func record(entry map[string]any) map[string]any {
 // parentSession registers the session that launches, and returns what it was sent.
 func (e *syncEnv) parentSession() (sent func() string) {
 	e.t.Helper()
-	old := globalAgents
 	e.t.Setenv("SUPERVISOR_REGISTRY_TOKEN", testEnrollToken)
 	registry, srv := newTestRegistry(e.t, testEnrollToken)
 	globalAgents = registry
-	e.t.Cleanup(func() { globalAgents = old })
 	id, _ := registerTestAgent(e.t, srv, map[string]any{"machine": "hub-test", "session_id": "sess-parent"})
 	return func() string {
 		registry.mu.Lock()
@@ -188,7 +157,7 @@ func (e *syncEnv) runFor(prompt string) *Job {
 func TestProposedCommandsAreSavedOnceTheyPassAndTheUserIsTold(t *testing.T) {
 	e := newProposeEnv(t)
 	sent := e.parentSession()
-	e.silent(map[string]any{"max_new_mb": 7})
+	e.configure(map[string]any{"max_new_mb": 7, "check": nil})
 	if err := os.Chmod(reposFile(), 0640); err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +262,7 @@ func TestFailedProposalIsRememberedUntilSomethingChanges(t *testing.T) {
 		t.Fatalf("after a restart, %d proposals", len(proposalJobs()))
 	}
 
-	e.silent(map[string]any{"needs": []string{"node"}})
+	e.configure(map[string]any{"needs": []string{"node"}, "check": nil})
 	e.unverified("[write four.txt]")
 	changed := e.proposed(2)
 	e.decided(changed, proposalFailed)
@@ -385,15 +354,15 @@ func TestProposedCheckThatCannotFailIsToldApart(t *testing.T) {
 
 func TestNoProposalWhereTheRepositorySaysHowToCheckOrNeverLands(t *testing.T) {
 	for name, set := range map[string]func(e *syncEnv){
-		"check set to none": func(e *syncEnv) { e.silent(map[string]any{"check": ""}) },
+		"check set to none": func(e *syncEnv) { e.configure(map[string]any{"check": ""}) },
 		"check for another platform": func(e *syncEnv) {
-			e.silent(map[string]any{"check": map[string]any{"win32": "make"}})
+			e.configure(map[string]any{"check": map[string]any{"win32": "make"}})
 		},
 		"committed check": func(e *syncEnv) {
 			writeRepoFile(e.t, e.repo, committedConfigName, `{"check": ""}`)
 			commitAll(e.t, e.repo, "config")
 		},
-		"land is branch": func(e *syncEnv) { e.silent(map[string]any{"land": "branch"}) },
+		"land is branch": func(e *syncEnv) { e.configure(map[string]any{"land": "branch", "check": nil}) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newProposeEnv(t)
@@ -411,7 +380,7 @@ func TestNoProposalWhereTheRepositorySaysHowToCheckOrNeverLands(t *testing.T) {
 func TestProposalUsesAndKeepsTheUsersSetup(t *testing.T) {
 	e := newProposeEnv(t)
 	mine := `echo mine >> "$HOME/setups" && : > built`
-	e.silent(map[string]any{"setup": mine})
+	e.configure(map[string]any{"setup": mine, "check": nil})
 	e.proposes("exit 3", proposedCheck)
 	e.unverified("[write one.txt]")
 	e.decided(e.proposed(1), proposalSaved)
@@ -424,7 +393,7 @@ func TestProposalUsesAndKeepsTheUsersSetup(t *testing.T) {
 func TestUsersEditWhileAProposalRunsWins(t *testing.T) {
 	for name, keys := range map[string]map[string]any{
 		"a check":   {"check": "make mine"},
-		"a setup":   {"setup": "make deps"},
+		"a setup":   {"setup": "make deps", "check": nil},
 		"turned no": {"check": ""},
 	} {
 		t.Run("while the agent works, "+name, func(t *testing.T) {
@@ -433,7 +402,7 @@ func TestUsersEditWhileAProposalRunsWins(t *testing.T) {
 			e.unverified("[write one.txt]")
 			proposal := e.proposed(1)
 			e.until("the agent's turn", func() bool { return e.lines("proposals-asked") == 1 })
-			e.silent(keys)
+			e.configure(keys)
 			file := privateFile(t)
 			e.release(proposal)
 			e.decided(proposal, proposalDropped)
@@ -448,7 +417,7 @@ func TestUsersEditWhileAProposalRunsWins(t *testing.T) {
 		e.unverified("[write one.txt]")
 		proposal := e.proposed(1)
 		e.waitFile("checking")
-		e.silent(map[string]any{"check": "make mine"})
+		e.configure(map[string]any{"check": "make mine"})
 		file := privateFile(t)
 		e.hostFile("go", "")
 		e.decided(proposal, proposalDropped)
@@ -523,7 +492,7 @@ func TestCleanerRemovesAProposalsCheckoutWithoutBringingItsWorkBack(t *testing.T
 // breaks commits a broken file to the branch while the job works, then lets the job end.
 func (e *syncEnv) breaks(job *Job) {
 	e.t.Helper()
-	e.held(job, 1)
+	e.holding(job, 1)
 	writeRepoFile(e.t, e.repo, "broken", "x\n")
 	commitAll(e.t, e.repo, "broken")
 	e.release(job)
@@ -546,7 +515,7 @@ func TestSavedProposalThatFailsOnUnchangedCodeIsNotTrusted(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newProposeEnv(t)
 			sent := e.parentSession()
-			e.silent(proposedEntry(c.setup, c.check, map[string]any{"setup": c.setup, "check": c.check}))
+			e.configure(proposedEntry(c.setup, c.check, map[string]any{"setup": c.setup, "check": c.check}))
 			job := e.runFor("[write one.txt] [hold]")
 			e.breaks(job)
 			result := e.lands(job)
@@ -583,7 +552,7 @@ func TestCommandTheUserWroteIsNeverMarkedAsAProposalIs(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newProposeEnv(t)
-			e.silent(keys)
+			e.configure(keys)
 			file := privateFile(t)
 			job := e.heldJob("[write one.txt]")
 			e.breaks(job)
@@ -597,7 +566,7 @@ func TestCommandTheUserWroteIsNeverMarkedAsAProposalIs(t *testing.T) {
 
 func TestMarkOfAnEditedProposalIsIgnored(t *testing.T) {
 	e := newProposeEnv(t)
-	e.silent(proposedEntry("", `echo run >> "$HOME/checks"; test -e one.txt`, map[string]any{"check": "test -e old", "trusted": false}))
+	e.configure(proposedEntry("", `echo run >> "$HOME/checks"; test -e one.txt`, map[string]any{"check": "test -e old", "trusted": false}))
 	if view := landView(t, e.lands(e.run("[write one.txt]"))); view["verified"] != true || e.lines("checks") != 1 {
 		t.Fatalf("landing: %v, %d checks", view, e.lines("checks"))
 	}
@@ -703,14 +672,14 @@ func TestProposalThatCouldNotBeTriedIsNotRemembered(t *testing.T) {
 		}, "could not run"},
 		"the user's own setup failed": {
 			// Fails once, in the hub's own run.
-			map[string]any{"setup": `echo >> "$HOME/setups"; test $(wc -l < "$HOME/setups") -ne 3`}, "", nil,
+			map[string]any{"setup": `echo >> "$HOME/setups"; test $(wc -l < "$HOME/setups") -ne 3`, "check": nil}, "", nil,
 			"setup of the check failed",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newProposeEnv(t)
 			if c.keys != nil {
-				e.silent(c.keys)
+				e.configure(c.keys)
 			}
 			e.proposes("", "test ! -e broken", c.script)
 			file := privateFile(t)
@@ -866,11 +835,11 @@ func TestTheUsersCheckRunsWithoutAProposedSetupThatIsDistrusted(t *testing.T) {
 	for name, marked := range map[string]bool{"it fails on the branch": false, "it was marked while the job worked": true} {
 		t.Run(name, func(t *testing.T) {
 			e := newProposeEnv(t)
-			e.silent(proposedEntry(setup, check, map[string]any{"setup": setup}))
+			e.configure(proposedEntry(setup, check, map[string]any{"setup": setup}))
 			job := e.runFor("[write one.txt] [hold]")
-			e.held(job, 1)
+			e.holding(job, 1)
 			if marked {
-				e.silent(proposedEntry(setup, check, map[string]any{"setup": setup, "trusted": false}))
+				e.configure(proposedEntry(setup, check, map[string]any{"setup": setup, "trusted": false}))
 			}
 			writeRepoFile(t, e.repo, "broken", "x\n")
 			commitAll(t, e.repo, "broken")

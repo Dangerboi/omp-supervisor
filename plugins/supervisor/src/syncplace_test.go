@@ -48,14 +48,7 @@ func newPlaceEnv(t *testing.T) *placeEnv {
 	// What ssh made of a destination is remembered across the tests otherwise.
 	sshResolutions.Clear()
 
-	oldLoad, oldProbe, oldEvery, oldFor := loadMachineModels, placementProbeLimit, placementSampleEvery, placementSampleFor
-	oldSyncLimit := syncCollectLimit
-	clearModels := func() {
-		machineModelsMu.Lock()
-		machineModelsCache = map[string]machineModelsEntry{}
-		machineModelsMu.Unlock()
-	}
-	clearModels()
+	forgetModels()
 	loadMachineModels = func(context.Context, *remoteMachine, bool) (machineModels, error) {
 		return machineModels{Catalog: []ompModel{{Provider: "anthropic", ID: "claude-haiku-5-5", Selector: "anthropic/claude-haiku-5-5"}}}, nil
 	}
@@ -66,9 +59,6 @@ func newPlaceEnv(t *testing.T) *placeEnv {
 		}
 		e.drain()
 		e.awaitTasks()
-		loadMachineModels, placementProbeLimit, placementSampleEvery, placementSampleFor = oldLoad, oldProbe, oldEvery, oldFor
-		syncCollectLimit = oldSyncLimit
-		clearModels()
 	})
 
 	var entries map[string]any
@@ -90,7 +80,7 @@ exec %[4]s/"$2"
 	installFakeSSH(t, t.TempDir(), dispatch)
 
 	e.script(filepath.Join(e.host.Dir, "ssh.real"), e.host.Home, "anthropic/claude-haiku-5-5", placeModel)
-	e.configure(e.host.Alias, e.host.Home, nil)
+	e.setMachine(e.host.Alias, e.host.Home, nil)
 	return e
 }
 
@@ -101,31 +91,11 @@ func (e *placeEnv) script(path, home string, models ...string) {
 	if err != nil {
 		e.t.Skip("node is not installed")
 	}
-	launcher, err := filepath.Abs(filepath.Join("client", "omp-rpc-host.mjs"))
-	if err != nil {
+	listed, _ := json.Marshal(models)
+	if err := os.WriteFile(filepath.Join(home, "host-models"), listed, 0600); err != nil {
 		e.t.Fatal(err)
 	}
-	listed := make([]map[string]string, len(models))
-	for i, model := range models {
-		listed[i] = map[string]string{"selector": model}
-	}
-	catalog, _ := json.Marshal(map[string]any{"models": listed})
-	omp := filepath.Join(e.t.TempDir(), "omp")
-	body := strings.Replace(syncFakeOmp, `JSON.stringify({ models: [{ selector: "anthropic/claude-haiku-5-5" }] })`, "JSON.stringify("+string(catalog)+")", 1)
-	// A resumed session stays at work where the host's home says so.
-	body = strings.Replace(body, `if (text.includes("[hold]")) return;`, `if (text.includes("[hold]") || argv.includes("-r") && fs.existsSync(path.join(os.homedir(), "stay"))) return;`, 1)
-	writeFake(e.t, omp, body)
-	words := []string{"exec", "env", "-i"}
-	for _, pair := range []string{
-		"HOME=" + home, "OMP_BIN=" + omp, "PATH=" + filepath.Join(home, "bin") + ":" + os.Getenv("PATH"),
-		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "OMP_SUPERVISOR_LOAD_MS=100",
-		"GIT_AUTHOR_NAME=host", "GIT_AUTHOR_EMAIL=host@example.invalid",
-		"GIT_COMMITTER_NAME=host", "GIT_COMMITTER_EMAIL=host@example.invalid",
-	} {
-		words = append(words, shellQuote(pair))
-	}
-	words = append(words, shellQuote(node), shellQuote(launcher))
-	e.write(path, "cd "+shellQuote(home)+" || exit 1\n"+strings.Join(words, " ")+"\n")
+	e.write(path, hostScript(e.t, node, home, e.omp, filepath.Join(home, "bin")+":"+os.Getenv("PATH")))
 }
 
 func (e *placeEnv) write(path, script string) {
@@ -135,8 +105,8 @@ func (e *placeEnv) write(path, script string) {
 	}
 }
 
-// configure writes a machine's entry. Its load never makes it full unless extra says so.
-func (e *placeEnv) configure(alias, home string, extra map[string]any) {
+// setMachine writes a machine's entry. Its load never makes it full unless extra says so.
+func (e *placeEnv) setMachine(alias, home string, extra map[string]any) {
 	e.t.Helper()
 	entry := map[string]any{"sshHost": alias, "command": "omp-rpc-host", "home": home,
 		"limits": map[string]any{"min_free_mb": 0, "max_cpu_percent": 100}}
@@ -175,12 +145,12 @@ func (e *placeEnv) addHost(alias string, extra map[string]any, models ...string)
 	}
 	home := e.t.TempDir()
 	e.script(filepath.Join(e.bin, alias), home, models...)
-	e.configure(alias, home, extra)
+	e.setMachine(alias, home, extra)
 	return home
 }
 
 func (e *placeEnv) limit(agents int) {
-	e.configure(e.host.Alias, e.host.Home, map[string]any{"limits": map[string]any{"agents": agents}})
+	e.setMachine(e.host.Alias, e.host.Home, map[string]any{"limits": map[string]any{"agents": agents}})
 }
 
 func (e *placeEnv) auto(prompt string, extra map[string]any) (bool, map[string]any) {
@@ -194,7 +164,7 @@ func (e *placeEnv) auto(prompt string, extra map[string]any) (bool, map[string]a
 	return res.IsError, out
 }
 
-func (e *placeEnv) started(prompt string, extra map[string]any) (*Job, map[string]any) {
+func (e *placeEnv) launched(prompt string, extra map[string]any) (*Job, map[string]any) {
 	e.t.Helper()
 	refused, receipt := e.auto(prompt, extra)
 	if refused {
@@ -237,7 +207,7 @@ func leftOutOf(t *testing.T, receipt map[string]any) (string, map[string]string)
 
 func TestAutoPlacementSaysWhyEachHostWasLeftOut(t *testing.T) {
 	e := newPlaceEnv(t)
-	e.configure(e.host.Alias, e.host.Home, map[string]any{"tags": []string{"gpu"}})
+	e.setMachine(e.host.Alias, e.host.Home, map[string]any{"tags": []string{"gpu"}})
 	gpu := map[string]any{"tags": []string{"gpu"}}
 	e.addHost("broke", gpu)
 	e.write(filepath.Join(e.bin, "broke"), "echo 'ssh: connect to host broke port 22: Connection refused' >&2\nexit 255\n")
@@ -254,7 +224,7 @@ echo '{"type":"hello","protocol":2,"features":["sync","agent","launch_id"],"plat
 	e.machines["hub-test"] = map[string]any{"sshHost": "hub-test", "command": "x", "home": "/x"}
 	e.save()
 
-	job, receipt := e.started("[write placed.txt]", map[string]any{"model": placeModel, "sync": map[string]any{"needs": []any{"gpu"}}})
+	job, receipt := e.launched("[write placed.txt]", map[string]any{"model": placeModel, "sync": map[string]any{"needs": []any{"gpu"}}})
 	chosen, out := leftOutOf(t, receipt)
 	if chosen != e.host.Alias {
 		t.Fatalf("chose %s: %v", chosen, out)
@@ -301,7 +271,7 @@ func TestAHostTheCallersPolicyHidesIsNamedNowhere(t *testing.T) {
 	e := newPlaceEnv(t)
 	e.addHost("secret-host", map[string]any{"policy": hidden()})
 	// Its settings are wrong as well, which must not show.
-	e.configure("secret-host", t.TempDir(), map[string]any{"policy": hidden(), "tags": "not-a-list"})
+	e.setMachine("secret-host", t.TempDir(), map[string]any{"policy": hidden(), "tags": "not-a-list"})
 	e.addHost("later-hidden", nil)
 	e.write(filepath.Join(e.bin, "later-hidden"), "exit 255\n")
 	silent := func(what string, value any, names ...string) {
@@ -314,7 +284,7 @@ func TestAHostTheCallersPolicyHidesIsNamedNowhere(t *testing.T) {
 		}
 	}
 	key := map[string]any{"idempotency_key": "one"}
-	job, receipt := e.started("[write a.txt]", key)
+	job, receipt := e.launched("[write a.txt]", key)
 	silent("the receipt", receipt)
 	if _, out := leftOutOf(t, receipt); len(out) != 1 {
 		t.Fatalf("left out: %v", out)
@@ -325,15 +295,15 @@ func TestAHostTheCallersPolicyHidesIsNamedNowhere(t *testing.T) {
 	silent("the machines list", table)
 
 	// The policy changes between the launch and what is read of it later.
-	e.configure("later-hidden", t.TempDir(), map[string]any{"policy": hidden()})
-	_, again := e.started("[write a.txt]", key)
+	e.setMachine("later-hidden", t.TempDir(), map[string]any{"policy": hidden()})
+	_, again := e.launched("[write a.txt]", key)
 	silent("the repeat", again, "later-hidden")
 	_, status := callTool(t, handleStatus, map[string]any{"job_id": job.ID})
 	silent("status", status, "later-hidden")
 	_, result := callTool(t, handleResult, map[string]any{"job_id": job.ID})
 	silent("result", result, "later-hidden")
 
-	e.configure(e.host.Alias, e.host.Home, map[string]any{"policy": hidden()})
+	e.setMachine(e.host.Alias, e.host.Home, map[string]any{"policy": hidden()})
 	refused, repeat := e.auto("[write a.txt]", key)
 	if !refused {
 		t.Fatalf("repeated on a hidden host: %v", repeat)
@@ -355,7 +325,7 @@ func TestAutoPlacementLooksUpTheReposNeedsOnEachHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.addHost("abare", nil)
-	_, receipt := e.started("[hold]", nil)
+	_, receipt := e.launched("[hold]", nil)
 	chosen, out := leftOutOf(t, receipt)
 	if chosen != e.host.Alias || out["bare"] != "lacks the needs: my-tool" || out["abare"] != "lacks the needs: my-tool" {
 		t.Fatalf("chose %s: %v", chosen, out)
@@ -424,8 +394,8 @@ func subagentFrame(job *Job, id, status string) {
 func TestSubagentsOfAJobTakePlacesUntilTheyEnd(t *testing.T) {
 	e := newPlaceEnv(t)
 	e.limit(3)
-	job, _ := e.started("[write a.txt] [hold]", nil)
-	e.held(job, 1)
+	job, _ := e.launched("[write a.txt] [hold]", nil)
+	e.holding(job, 1)
 	subagentFrame(job, "one", "started")
 	subagentFrame(job, "two", "started")
 	e.refused(nil, "agent limit reached (3 of 3 in use)")
@@ -455,23 +425,23 @@ func TestSubagentsOfAJobTakePlacesUntilTheyEnd(t *testing.T) {
 		t.Fatalf("moved to %s", machine)
 	}
 	e.limit(2)
-	e.started("[hold]", nil)
+	e.launched("[hold]", nil)
 }
 
 func TestAChosenHostIsKept(t *testing.T) {
 	e := newPlaceEnv(t)
 	extra := map[string]any{"idempotency_key": "one"}
-	job, first := e.started("[write first.txt]", extra)
+	job, first := e.launched("[write first.txt]", extra)
 	if first["machine"] != e.host.Alias {
 		t.Fatalf("chose %v", first["machine"])
 	}
 	e.final(job)
 	// From here on a new choice could only take the other host.
 	e.addHost("other", nil)
-	e.configure(e.host.Alias, e.host.Home, map[string]any{"limits": map[string]any{"min_free_mb": 1 << 30}})
+	e.setMachine(e.host.Alias, e.host.Home, map[string]any{"limits": map[string]any{"min_free_mb": 1 << 30}})
 	probes := e.ops("host_load")
 
-	_, again := e.started("[write first.txt]", extra)
+	_, again := e.launched("[write first.txt]", extra)
 	if again["job_id"] != first["job_id"] || again["idempotent_replay"] != true || again["machine"] != e.host.Alias {
 		t.Fatalf("replay: %v", again)
 	}
@@ -479,8 +449,8 @@ func TestAChosenHostIsKept(t *testing.T) {
 		t.Fatalf("replayed placement: %v", again)
 	}
 
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[write second.txt]"})
-	if res.IsError || out["continued"] != true {
+	out := e.steer(job, "[write second.txt]")
+	if out["continued"] != true {
 		t.Fatalf("steer: %v", out)
 	}
 	next := e.job(out)
@@ -495,7 +465,7 @@ func TestAChosenHostIsKept(t *testing.T) {
 
 func TestANamedMachineIsUsedAlsoWhenFull(t *testing.T) {
 	e := newPlaceEnv(t)
-	e.configure(e.host.Alias, e.host.Home, map[string]any{"limits": map[string]any{"agents": 1, "min_free_mb": 1 << 30}})
+	e.setMachine(e.host.Alias, e.host.Home, map[string]any{"limits": map[string]any{"agents": 1, "min_free_mb": 1 << 30}})
 	e.run("[hold]")
 	second := e.run("[write named.txt]")
 	result := e.final(second)
@@ -507,8 +477,8 @@ func TestANamedMachineIsUsedAlsoWhenFull(t *testing.T) {
 func TestPlacesFollowFromTheSavedJobsAfterARestart(t *testing.T) {
 	e := newPlaceEnv(t)
 	e.limit(1)
-	job, _ := e.started("[write a.txt] [hold]", nil)
-	e.held(job, 1)
+	job, _ := e.launched("[write a.txt] [hold]", nil)
+	e.holding(job, 1)
 	if e.restart(job) == nil {
 		t.Fatal("the job was not loaded")
 	}
@@ -529,7 +499,7 @@ func TestARefusedLaunchFreesItsPlace(t *testing.T) {
 	if err := os.Remove(big); err != nil {
 		t.Fatal(err)
 	}
-	e.started("[hold]", nil)
+	e.launched("[hold]", nil)
 	e.refused(nil, "agent limit reached (1 of 1 in use)")
 }
 
@@ -541,7 +511,7 @@ func TestHostsThatDoNotAnswerDoNotSlowEachOther(t *testing.T) {
 	}
 	placementProbeLimit = 4 * time.Second
 	start := time.Now()
-	_, receipt := e.started("[hold]", nil)
+	_, receipt := e.launched("[hold]", nil)
 	elapsed := time.Since(start)
 	chosen, out := leftOutOf(t, receipt)
 	if chosen != e.host.Alias || len(out) != 3 || !strings.HasPrefix(out["hang-a"], "unreachable: ") {
@@ -556,7 +526,7 @@ func TestAGroupSharedWithThisMachine(t *testing.T) {
 	e := newPlaceEnv(t)
 	e.private["groups"] = map[string]any{"rack": map[string]any{"agents": 2}}
 	e.private["local"] = map[string]any{"group": "rack"}
-	e.configure(e.host.Alias, e.host.Home, map[string]any{"group": "rack"})
+	e.setMachine(e.host.Alias, e.host.Home, map[string]any{"group": "rack"})
 	globalStore.add(&Job{ID: "sub_here", Machine: "hub-test", Status: "running", PID: os.Getpid(), Subagents: []subagentRecord{{ID: "s", Status: "running"}}})
 	e.refused(nil, `agent limit of group "rack" reached (2 of 2 in use)`)
 	// The settings are no repository entries to a launch.
@@ -565,7 +535,7 @@ func TestAGroupSharedWithThisMachine(t *testing.T) {
 	local.mu.Lock()
 	local.Status = "done"
 	local.mu.Unlock()
-	e.started("[hold]", nil)
+	e.launched("[hold]", nil)
 }
 
 func TestPlacementRefusals(t *testing.T) {
@@ -596,7 +566,7 @@ func TestPlacementRefusals(t *testing.T) {
 	e.save()
 	refuse(with("yolo", false), `"agents"`)
 	delete(e.private, "groups")
-	e.configure(e.host.Alias, e.host.Home, map[string]any{"group": "rack"})
+	e.setMachine(e.host.Alias, e.host.Home, map[string]any{"group": "rack"})
 	refuse(with("yolo", false), `does not define`)
 	e.final(e.run("[write named.txt]"))
 
@@ -627,11 +597,11 @@ func TestMachinesShowsTheHostsPlaces(t *testing.T) {
 	if state := row(e.host.Alias); state != nil {
 		t.Fatalf("a host table where nothing is set about placing: %v", state)
 	}
-	e.configure(e.host.Alias, e.host.Home, map[string]any{"limits": map[string]any{"agents": 1}, "tags": []string{"gpu"}})
+	e.setMachine(e.host.Alias, e.host.Home, map[string]any{"limits": map[string]any{"agents": 1}, "tags": []string{"gpu"}})
 	if state := row(e.host.Alias); state["agents"] != 0.0 || state["agent_limit"] != 1.0 || state["full"] != nil || state["mem_available_mb"] != nil {
 		t.Fatalf("idle: %v", state)
 	}
-	e.started("[hold]", nil)
+	e.launched("[hold]", nil)
 	state := row(e.host.Alias)
 	if state["agents"] != 1.0 || state["full"] != "agent limit reached (1 of 1 in use)" || state["mem_available_mb"] == nil || !slices.Equal(state["tags"].([]any), []any{"gpu"}) {
 		t.Fatalf("after a launch: %v", state)
@@ -644,7 +614,7 @@ func TestMachinesShowsTheHostsPlaces(t *testing.T) {
 func TestPlacingKeepsMeasuringForAWhile(t *testing.T) {
 	e := newPlaceEnv(t)
 	placementSampleEvery, placementSampleFor = 200*time.Millisecond, time.Hour
-	e.started("[hold]", nil)
+	e.launched("[hold]", nil)
 	// The launch measured once; a busy CPU shows only in readings over time.
 	e.until("more measurements", func() bool { return e.ops("host_load") >= 3 })
 	e.until("this machine's", func() bool { return len(globalStore.placing().loads.of("hub-test")) > 0 })

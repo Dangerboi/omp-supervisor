@@ -141,8 +141,9 @@ func TestEveryTextFromAHostIsCleanedOnItsWayOut(t *testing.T) {
 	said("agent notice", completionAgentText(job, "event"))
 
 	e.write(filepath.Join(e.bin, "broke"), "echo 'ssh: connect to host jumpbox port 22: refused' >&2\nexit 255\n")
-	e.configure("broke", t.TempDir(), nil)
+	e.setMachine("broke", t.TempDir(), nil)
 	// The models of a host are asked over ssh here, not made up.
+	keepHubGlobals(t)
 	loadMachineModels = fetchMachineModels
 	for what, call := range map[string]struct {
 		tool string
@@ -168,9 +169,8 @@ func TestACronAndAScheduleKeepHiddenHostsToThemselves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := globalCrons
+	keepHubGlobals(t)
 	globalCrons = crons
-	t.Cleanup(func() { globalCrons = old })
 	crons.mu.Lock()
 	cronJob := &Cron{ID: "crn_1", Name: "nightly", History: []CronRun{run}}
 	crons.items[cronJob.ID] = cronJob
@@ -235,11 +235,9 @@ esac; }
 
 func TestALateFailureOfAHeldJobIsNotBlamedOnTheLaunchLimit(t *testing.T) {
 	e := newHoldEnv(t)
-	old := syncLaunchLimit
-	t.Cleanup(func() { syncLaunchLimit = old })
 	e.intercept(filepath.Join(e.host.Dir, "ssh.real"), "sync_receive", `sleep 3; echo '{"type":"error","op":"sync_receive","code":"host_error","message":"disk full"}'; exit 1`)
 	e.down()
-	job, _ := e.held(e.host.Alias, nil)
+	job, _ := e.launchHeld(e.host.Alias, nil)
 	syncLaunchLimit = 2 * time.Second
 	e.up()
 	report, _ := e.final(job)["report"].(string)
@@ -250,12 +248,12 @@ func TestALateFailureOfAHeldJobIsNotBlamedOnTheLaunchLimit(t *testing.T) {
 
 func TestAHeldJobWaitsOutAGatewayThatCannotStart(t *testing.T) {
 	e := newHoldEnv(t)
-	newAccessEnv(t, e.syncEnv, syncFakeOmp, map[string]string{}, accessModel)
+	newAccessEnv(t, e.syncEnv, map[string]string{}, accessModel)
 	globalModelGateway.locate = func() (string, error) { return "", errors.New("no omp on the hub") }
 	e.down()
-	job, _ := e.held(e.host.Alias, map[string]any{"model": accessTask})
+	job, _ := e.launchHeld(e.host.Alias, map[string]any{"model": accessTask})
 	e.up()
-	e.waits(job, "gateway down")
+	e.stillWaiting(job, "gateway down")
 }
 
 func TestAHeldJobWaitsOutAGitLock(t *testing.T) {

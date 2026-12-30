@@ -136,10 +136,7 @@ func TestPrivateLandBranchIsReadWhenALandingStarts(t *testing.T) {
 	e.lands(first)
 	tip := e.git("rev-parse", "main")
 	e.configure(map[string]any{"land": "branch"})
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": first.ID, "text": "[write second.txt]"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	out := e.steer(first, "[write second.txt]")
 	next := e.job(out)
 	e.waits(next, `"branch"`)
 	if e.git("rev-parse", "main") != tip {

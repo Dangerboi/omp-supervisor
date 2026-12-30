@@ -534,8 +534,7 @@ func TestLandingHookThatHangsIsEndedWithWhatItStarted(t *testing.T) {
 		}
 	}()
 	repoHook(t, repo, "pre-commit", "exec 3>'"+fifo+"'\nsleep 60 >/dev/null 2>&1 &\necho waiting\nsleep 60\n")
-	hookLimit := landHookLimit
-	t.Cleanup(func() { landHookLimit = hookLimit })
+	keepHubGlobals(t)
 	landHookLimit = 2 * time.Second
 	start := time.Now()
 	var failed *landStepError
@@ -592,14 +591,13 @@ func TestLandingCommitIsSigned(t *testing.T) {
 		t.Errorf("commit is not signed:\n%s", got)
 	}
 
-	signLimit := landSignLimit
-	t.Cleanup(func() { landSignLimit = signLimit })
 	for _, sign := range []struct {
 		script   string
 		timedOut time.Duration
 	}{{"echo no secret key >&2\nexit 1\n", 0}, {"sleep 60\n", time.Second}} {
 		writeScript(t, gpg, sign.script)
 		if sign.timedOut > 0 {
+			keepHubGlobals(t)
 			landSignLimit = sign.timedOut
 		}
 		var failed *landStepError

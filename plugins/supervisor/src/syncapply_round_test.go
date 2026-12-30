@@ -8,8 +8,8 @@ import (
 	"testing"
 )
 
-// started is a job that applies, whose agent holds still with its checkout ready to be written to.
-func (e *syncEnv) started(files map[string]string) *Job {
+// applyingWith is a job that applies, whose agent holds still with its checkout ready to be written to.
+func (e *syncEnv) applyingWith(files map[string]string) *Job {
 	e.t.Helper()
 	job := e.atWork("")
 	for name, content := range files {
@@ -54,7 +54,7 @@ func TestNoGitCommandOfTheUsersRunsInsideAnApply(t *testing.T) {
 		for _, step := range []string{"apply", "write", "applied"} {
 			t.Run(name+" at "+step, func(t *testing.T) {
 				e := applyRepo(t)
-				job := e.started(map[string]string{"both.txt": lines(map[int]string{2: "the job's", 10: "mine"})})
+				job := e.applyingWith(map[string]string{"both.txt": lines(map[int]string{2: "the job's", 10: "mine"})})
 				var ran bool
 				var said string
 				onStep(t, step, func() {
@@ -82,7 +82,7 @@ func TestAGitCommandOfTheUsersBeforeAnApplyIsRespected(t *testing.T) {
 	for name, command := range userCommands {
 		t.Run(name, func(t *testing.T) {
 			e := applyRepo(t)
-			job := e.started(map[string]string{"both.txt": lines(map[int]string{2: "the job's", 10: "mine"})})
+			job := e.applyingWith(map[string]string{"both.txt": lines(map[int]string{2: "the job's", 10: "mine"})})
 			first := true
 			onStep(t, "saved", func() {
 				if first {
@@ -112,7 +112,7 @@ func TestAGitCommandOfTheUsersBeforeAnApplyIsRespected(t *testing.T) {
 
 func TestACancelDuringAnApplyThatStartsOverIsHeard(t *testing.T) {
 	e := applyRepo(t)
-	job := e.started(map[string]string{"both.txt": lines(map[int]string{2: "the job's", 10: "mine"})})
+	job := e.applyingWith(map[string]string{"both.txt": lines(map[int]string{2: "the job's", 10: "mine"})})
 	first := true
 	onStep(t, "apply", func() {
 		if first {
@@ -135,7 +135,7 @@ func TestASessionThatEndsBeforeTheWriteGetsNothing(t *testing.T) {
 	args["sync"] = map[string]any{"land": "apply", "attached": true}
 	args["root_session_id"], args["parent_session_id"] = "parent", "parent"
 	job := e.applying(args)
-	e.held(job, 1)
+	e.holding(job, 1)
 	read := func(gone bool) {
 		callTool(t, handleEvents, map[string]any{"job_id": job.ID, "watcher_session_id": "parent", "watcher_gone": gone})
 	}
@@ -180,7 +180,7 @@ func TestWhatGitWouldOnlyNoteInTheIndexIsNotReportedAsApplied(t *testing.T) {
 			writeRepoFile(t, e.repo, "out/f", "one\n")
 			writeRepoFile(t, e.repo, "a.txt", "one\n")
 			commitAll(t, e.repo, "start")
-			job := e.started(map[string]string{"a.txt": "two\n"})
+			job := e.applyingWith(map[string]string{"a.txt": "two\n"})
 			c.change(t, e.hostCheckout(job.ID))
 			if c.prepare != nil {
 				c.prepare(e)
@@ -205,7 +205,7 @@ func TestApplyWritesConvertedFilesAndRenames(t *testing.T) {
 	e.git("config", "core.autocrlf", "true")
 	e.git("config", "filter.up.smudge", "tr a-z A-Z")
 	e.git("config", "filter.up.clean", "tr A-Z a-z")
-	job := e.started(map[string]string{"dos.txt": "two\r\n", "v.up": "two\n"})
+	job := e.applyingWith(map[string]string{"dos.txt": "two\r\n", "v.up": "two\n"})
 	syncRepoGit(t, e.hostCheckout(job.ID), "mv", "Name.txt", "name.txt")
 	e.release(job)
 	e.lands(job)
@@ -218,9 +218,9 @@ func TestAnApplyBesideALanding(t *testing.T) {
 	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, "a.txt", "one\n")
 	commitAll(t, e.repo, "start")
-	applied := e.started(map[string]string{"applied.txt": "yes\n"})
+	applied := e.applyingWith(map[string]string{"applied.txt": "yes\n"})
 	landed := e.run("[write landed.txt] [hold]")
-	e.held(landed, 2)
+	e.holding(landed, 2)
 	e.release(applied)
 	e.release(landed)
 	e.lands(applied)
@@ -264,15 +264,12 @@ func TestAHubThatDiesDuringAnApplyFinishesIt(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := applyRepo(t)
-			job := e.started(map[string]string{"both.txt": lines(map[int]string{2: "the job's", 10: "mine"}), "new.txt": "new\n"})
+			job := e.applyingWith(map[string]string{"both.txt": lines(map[int]string{2: "the job's", 10: "mine"}), "new.txt": "new\n"})
 			index := filepath.Join(applyDir(job.ID), "index")
 			if c.then != nil {
-				reached, release := make(chan struct{}), make(chan struct{})
-				onStep(t, c.step, func() { close(reached); <-release })
-				t.Cleanup(func() { close(release) })
+				reached, _ := holdAt(t, c.step)
 				e.release(job)
 				await(t, c.step, reached)
-				landStep = func(string) {}
 				c.then(e)
 				dropLandLines()
 				job = e.restart(job)
@@ -305,7 +302,7 @@ func TestARestartWaitsForTheGitThatStillWrites(t *testing.T) {
 	started := filepath.Join(t.TempDir(), "started")
 	e.git("config", "filter.slow.smudge", ": > "+shellQuote(started)+"; sleep 3; cat")
 	e.git("config", "filter.slow.clean", "cat")
-	job := e.started(map[string]string{"a.txt": "two\n", "z.slow": "two\n"})
+	job := e.applyingWith(map[string]string{"a.txt": "two\n", "z.slow": "two\n"})
 	e.release(job)
 	e.until("git to write", func() bool { _, err := os.Stat(started); return err == nil })
 	dropLandLines()
@@ -319,7 +316,7 @@ func TestARestartWaitsForTheGitThatStillWrites(t *testing.T) {
 // An edit that arrives between the last look and the write makes git refuse; the apply starts over.
 func TestARefusalOfGitStartsTheApplyOver(t *testing.T) {
 	e := applyRepo(t)
-	job := e.started(map[string]string{"both.txt": lines(map[int]string{2: "the job's", 10: "mine"})})
+	job := e.applyingWith(map[string]string{"both.txt": lines(map[int]string{2: "the job's", 10: "mine"})})
 	first := true
 	onStep(t, "write", func() {
 		if first {
@@ -343,7 +340,7 @@ func TestAKilledWriteIsReportedWithCommandsThatStayUntilTheCheckoutGoes(t *testi
 	e.git("config", "filter.slow.smudge", "false")
 	e.git("config", "filter.slow.required", "true")
 	e.git("config", "filter.slow.clean", "cat")
-	job := e.started(map[string]string{"a.txt": "two\n", "z.slow": "two\n"})
+	job := e.applyingWith(map[string]string{"a.txt": "two\n", "z.slow": "two\n"})
 	e.release(job)
 	result := e.waits(job, "holds part")
 	partial, _ := landView(t, result)["partial"].(string)

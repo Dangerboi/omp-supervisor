@@ -348,8 +348,7 @@ func TestFailedUndoSaysWhatIsLeft(t *testing.T) {
 
 func TestUndoOfAMoveHasALimit(t *testing.T) {
 	repo, at, commit := slowMove(t)
-	old := landMoveLimit
-	t.Cleanup(func() { landMoveLimit = old })
+	keepHubGlobals(t)
 	landMoveLimit = time.Second
 	onStep(t, "files", func() {
 		syncRepoGit(t, repo, "config", "filter.slow.smudge", "sleep 40; cat")
@@ -368,18 +367,9 @@ func TestUndoOfAMoveHasALimit(t *testing.T) {
 
 func TestHubStartDoesNotWaitForACutMove(t *testing.T) {
 	e := newLandEnv(t)
-	reached, release := make(chan struct{}), make(chan struct{})
-	old := landStep
-	t.Cleanup(func() { landStep = old })
-	landStep = func(step string) {
-		if step == "files" {
-			close(reached)
-			<-release
-		}
-	}
+	reached, release := holdAt(t, "files")
 	job := e.run("[write new.txt]")
 	await(t, "the files to be written", reached)
-	landStep = func(string) {}
 	// Another git holds the index, as the one a killed hub left running does.
 	lock := filepath.Join(e.repo, ".git", "index.lock")
 	_ = os.Remove(lock)
@@ -394,7 +384,7 @@ func TestHubStartDoesNotWaitForACutMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.lands(reloaded)
-	close(release)
+	release()
 }
 
 // dropLandLines forgets the queues of landings, which die with a hub.

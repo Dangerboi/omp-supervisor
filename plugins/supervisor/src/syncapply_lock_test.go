@@ -35,15 +35,14 @@ func TestAFailedWriteOfTheApplysLockLeavesNone(t *testing.T) {
 }
 
 func TestASlowReaderGetsAnotherChanceRightBeforeTheWrite(t *testing.T) {
-	old, fresh := applyWatchWait, applyWatchFresh
-	t.Cleanup(func() { applyWatchWait, applyWatchFresh = old, fresh })
+	keepHubGlobals(t)
 	applyWatchWait, applyWatchFresh = 10*time.Second, 500*time.Millisecond
 	e := newLandEnv(t)
 	args := e.applyArgs("[write new.txt] [hold]")
 	args["sync"] = map[string]any{"land": "apply", "attached": true}
 	args["root_session_id"], args["parent_session_id"] = "parent", "parent"
 	job := e.applying(args)
-	e.held(job, 1)
+	e.holding(job, 1)
 	read := func() {
 		callTool(t, handleEvents, map[string]any{"job_id": job.ID, "watcher_session_id": "parent"})
 	}

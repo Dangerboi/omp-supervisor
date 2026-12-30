@@ -249,7 +249,7 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 		// Its timer may not have fired yet, as after a sleep, and an extension would then leave
 		// the job reconnecting with nobody trying.
 		j.mu.Unlock()
-		landStep("past deadline")
+		syncStep("past deadline")
 		s.expireDeadline(j)
 		j.mu.RLock()
 		defer j.mu.RUnlock()

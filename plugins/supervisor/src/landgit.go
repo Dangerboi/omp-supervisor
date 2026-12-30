@@ -719,8 +719,8 @@ func gitOutputUser(ctx context.Context, dir string, args ...string) (string, err
 	return strings.TrimSuffix(out.String(), "\n"), err
 }
 
-// landStep is where a test stands, or dies, between the steps of a move.
-var landStep = func(string) {}
+// syncStep is where a test stands, or dies, between the steps of a sync.
+var syncStep = func(string) {}
 
 type landTakenError struct{ commit string }
 
@@ -774,11 +774,11 @@ func moveBranch(ctx context.Context, t *target, commit string) error {
 	if now.Worktree != "" {
 		return moveCheckedOut(ctx, t, commit)
 	}
-	landStep("nowhere")
+	syncStep("nowhere")
 	if err := t.setRef(ctx, t.Root, commit); err != nil {
 		return err
 	}
-	landStep("ref")
+	syncStep("ref")
 	// A worktree that switched to the branch in between holds the old files. Where git refuses, the
 	// landing's warning names them.
 	if after, err := landTarget(ctx, t.Root, t.Branch); err == nil && after.Worktree != "" {
@@ -831,7 +831,7 @@ func moveCheckedOut(ctx context.Context, t *target, commit string) error {
 	if len(overlap) > 0 {
 		return &landOverwriteError{overlap}
 	}
-	landStep("head")
+	syncStep("head")
 	if err := bringOver(ctx, wt, t.Tip, commit); err != nil {
 		fresh, cancel := context.WithTimeout(context.WithoutCancel(ctx), landCleanupLimit)
 		defer cancel()
@@ -841,14 +841,14 @@ func moveCheckedOut(ctx context.Context, t *target, commit string) error {
 		}
 		return partialMove(fresh, t, commit, written, cause)
 	}
-	landStep("files")
+	syncStep("files")
 	on, err := onBranch(ctx, wt, t.Branch)
 	if err == nil && !on {
 		err = errLandHeadMoved
 	}
 	if err == nil {
 		err = t.setRef(ctx, wt, commit)
-		landStep("ref")
+		syncStep("ref")
 	}
 	if err == nil {
 		return nil
