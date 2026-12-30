@@ -118,7 +118,7 @@ func TestCommandsForAHalfDoneMoveWork(t *testing.T) {
 }
 
 func TestAnUndecidedFileSurvivesARepairThatNeverStarted(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	repo := shellQuote(e.repo)
 	cut := shellQuote(filepath.Join(e.host.Dir, "cut-sync_set"))
 	// The first repair leaves the binary file; the second never reaches the checkout.
@@ -126,7 +126,8 @@ func TestAnUndecidedFileSurvivesARepairThatNeverStarted(t *testing.T) {
 printf 'again\n' > ` + repo + `/shared.txt; git -C ` + repo + ` commit -qam again; echo x >> notes.txt
 echo 'connection reset' > ` + cut + `
 else echo y >> notes.txt; fi`)
-	job, _ := e.binaryAndText()
+	job, _ := e.binaryConflict(" [write shared.txt]", "shared.txt")
+	e.release(job)
 	e.until("the second repair to be set", func() bool { return e.ops("sync_set") >= 2 })
 	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
 	e.final(job)
@@ -135,10 +136,7 @@ else echo y >> notes.txt; fi`)
 	// The second conflict goes away.
 	writeRepoFile(t, e.repo, "shared.txt", "one\n")
 	theirs := commitAll(t, e.repo, "back")
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[write other.txt]"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	out := e.steer(job, "[write other.txt]")
 	e.handed(e.job(out), 2, "data.bin")
 	if e.git("rev-parse", "main") != theirs {
 		t.Fatalf("main moved: %s", e.git("log", "-p", "-1", "main"))

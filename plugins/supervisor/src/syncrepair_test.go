@@ -3,50 +3,11 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
-
-// repairHook makes the stand-in omp run ~/repair.sh in its checkout when it is asked to repair, or
-// resumed. The script's exit code says how the turn ends: 9 never, 8 by the cost limit, 7 by an error.
-const repairHook = `streaming = true;
-  if (text.includes("[keep]")) { streaming = false; say("KEEP AS GIVEN: data.bin"); return end(); }
-  if (text.includes("could not be landed") || text.includes("could not be applied") || text.includes("you have been resumed")) {
-    const run = require("child_process").spawnSync("sh", [path.join(os.homedir(), "repair.sh")], { stdio: "ignore" });
-    const report = path.join(os.homedir(), "report.txt");
-    const said = fs.existsSync(report) ? fs.readFileSync(report, "utf8") : "";
-    if (run.status === 9) return;
-    if (run.status === 6) { streaming = false; return end(); }
-    if (run.status === 8) { streaming = false; end(); return refuse(id); }
-    if (run.status === 7) { streaming = false; say("", "error", said || "the model broke"); return end(); }
-    if (said) { streaming = false; say(said); return end(); }
-  }`
-
-func repairFakeOmp() string { return strings.Replace(syncFakeOmp, "streaming = true;", repairHook, 1) }
-
-func newRepairEnv(t *testing.T) *syncEnv {
-	t.Helper()
-	old := syncReconnectDelay
-	// Registered first, so it runs after every task that reads it is gone.
-	t.Cleanup(func() { syncReconnectDelay = old })
-	syncReconnectDelay = 10 * time.Millisecond
-	e := newLandEnv(t)
-	omp := filepath.Join(t.TempDir(), "omp")
-	writeFake(t, omp, repairFakeOmp())
-	host := filepath.Join(e.host.Dir, "ssh.real")
-	script, err := os.ReadFile(host)
-	if err != nil {
-		t.Fatal(err)
-	}
-	script = regexp.MustCompile(`'OMP_BIN=[^']*'`).ReplaceAllLiteral(script, []byte(shellQuote("OMP_BIN="+omp)))
-	if err := os.WriteFile(host, script, 0700); err != nil {
-		t.Fatal(err)
-	}
-	return e
-}
 
 func (e *syncEnv) onRepair(script string) { e.hostFile("repair.sh", script) }
 
@@ -93,7 +54,7 @@ func (e *syncEnv) conflicted() (job *Job, theirs string) {
 }
 
 func TestRepairThatSolvesAConflictLands(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, ".gitignore", "*.ign\n")
 	writeRepoFile(t, e.repo, "shared.txt", "one\n")
 	writeRepoFile(t, e.repo, "mine.txt", "one\n")
@@ -141,7 +102,7 @@ printf 'theirs\nshared.txt\n' > shared.txt`)
 }
 
 func TestRepairThatSolvesAFailingCheckLands(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	e.configure(map[string]any{"check": `if [ -e new.txt ] && [ ! -e extra.txt ]; then echo needs-extra; exit 3; fi`})
 	e.onRepair(`echo more > extra.txt`)
 	job := e.run("[write new.txt]")
@@ -173,7 +134,7 @@ func TestRepairTriesEndWithTheParent(t *testing.T) {
 		"none":           {map[string]any{"repair_tries": 0}, 0, "exit code 3"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			e := newRepairEnv(t)
+			e := newLandEnv(t)
 			keys := map[string]any{"check": `test ! -e new.txt || exit 3`}
 			for key, value := range c.keys {
 				keys[key] = value
@@ -199,7 +160,7 @@ func TestRepairThatLeavesTheConflictNeverLands(t *testing.T) {
 		"markers left": {`echo x >> notes.txt`, "conflict markers"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			e := newRepairEnv(t)
+			e := newLandEnv(t)
 			writeRepoFile(t, e.repo, "shared.txt", "one\n")
 			commitAll(t, e.repo, "start")
 			e.onRepair(c.script)
@@ -214,7 +175,7 @@ func TestRepairThatLeavesTheConflictNeverLands(t *testing.T) {
 }
 
 func TestCheckFailingWithoutTheJobsChangeUsesNoTry(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	e.configure(map[string]any{"check": landChecks + `echo broken-build; exit 4`})
 	first := e.run("[write new.txt]")
 	result := e.waits(first, "without the job's change", "exit code 4", "broken-build")
@@ -278,7 +239,7 @@ func TestRepairThatDoesNotFinishKeepsTheLastResult(t *testing.T) {
 		"error":      {`exit 7`, "the model broke"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			e := newRepairEnv(t)
+			e := newLandEnv(t)
 			job := e.repairHeld(c.script)
 			if name == "deadline" {
 				job.mu.Lock()
@@ -296,7 +257,7 @@ func TestRepairThatDoesNotFinishKeepsTheLastResult(t *testing.T) {
 }
 
 func TestCancelDuringARepairKeepsTheLastResult(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	job := e.repairHeld(`exit 9`)
 	_, status := callTool(t, handleStatus, map[string]any{"job_id": job.ID})
 	if status["status"] != "running" || syncOf(t, status)["phase"] != "repairing" {
@@ -335,7 +296,7 @@ func TestRepairThatCannotStartGoesToTheParent(t *testing.T) {
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			e := newRepairEnv(t)
+			e := newLandEnv(t)
 			e.configure(map[string]any{"check": blocked})
 			job := e.run("[write new.txt]")
 			e.waitFile("checking")
@@ -350,10 +311,7 @@ func TestRepairThatCannotStartGoesToTheParent(t *testing.T) {
 }
 
 func TestRepairOfAHostThatStaysAwayGoesToTheParent(t *testing.T) {
-	old := syncReconnectLimit
-	// Registered first, so it runs after every task that reads it is gone.
-	t.Cleanup(func() { syncReconnectLimit = old })
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	t.Setenv("SUPERVISOR_SYNC_RECONNECT_MINUTES", "")
 	syncReconnectLimit = 2 * time.Second
 	e.configure(map[string]any{"check": `test ! -e new.txt || exit 3`})
@@ -367,7 +325,7 @@ func TestRepairOfAHostThatStaysAwayGoesToTheParent(t *testing.T) {
 }
 
 func TestHubRestartDuringARepairDoesNotCountItTwice(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	e.configure(map[string]any{"check": `test ! -e new.txt || test -e extra.txt || exit 3`})
 	e.onRepair(`echo more > extra.txt`)
 	// The hub dies after the checkout was set and before the author was resumed.
@@ -387,7 +345,7 @@ func TestHubRestartDuringARepairDoesNotCountItTwice(t *testing.T) {
 }
 
 func TestRepairTriesAreTheUsersToSet(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, ".omp-supervisor.json", `{"repair_tries": 5}`)
 	commitAll(t, e.repo, "config")
 	for _, want := range []string{"committed file", "from 0 to 10"} {
@@ -404,10 +362,10 @@ func TestRepairTriesAreTheUsersToSet(t *testing.T) {
 
 func TestRepairWhoseFilesMayNotBeSentGoesToTheParent(t *testing.T) {
 	fakeGitleaks(t, leakingGitleaks)
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, "shared.txt", "one\n")
 	commitAll(t, e.repo, "start")
-	writePrivateRepos(t, map[string]any{e.repo: map[string]any{"enabled": true, "secret_scan": true, "check": ""}})
+	e.configure(map[string]any{"secret_scan": true})
 	job := e.heldJob("[write shared.txt]")
 	writeRepoFile(t, e.repo, "key", secretLine())
 	writeRepoFile(t, e.repo, "shared.txt", "theirs\n")
@@ -422,24 +380,12 @@ func TestRepairWhoseFilesMayNotBeSentGoesToTheParent(t *testing.T) {
 	}
 }
 
-// binaryConflict starts a job whose change to a binary file conflicts, which leaves no markers.
-func (e *syncEnv) binaryConflict() (job *Job, theirs string) {
-	e.t.Helper()
-	writeRepoFile(e.t, e.repo, ".gitattributes", "*.bin binary\n")
-	writeRepoFile(e.t, e.repo, "data.bin", "one\n")
-	commitAll(e.t, e.repo, "start")
-	job = e.heldJob("[write data.bin]")
-	writeRepoFile(e.t, e.repo, "data.bin", "theirs\n")
-	theirs = commitAll(e.t, e.repo, "theirs")
-	e.release(job)
-	return job, theirs
-}
-
 func TestConflictWithoutMarkersLandsOnlyWhenTheFileWasDecided(t *testing.T) {
 	t.Run("decided", func(t *testing.T) {
-		e := newRepairEnv(t)
+		e := newLandEnv(t)
 		e.onRepair(`echo both > data.bin`)
-		job, _ := e.binaryConflict()
+		job, _ := e.binaryConflict("")
+		e.release(job)
 		e.lands(job)
 		if got := e.git("show", "main:data.bin"); got != "both" {
 			t.Fatalf("data.bin %q", got)
@@ -449,18 +395,16 @@ func TestConflictWithoutMarkersLandsOnlyWhenTheFileWasDecided(t *testing.T) {
 		}
 	})
 	t.Run("left as given", func(t *testing.T) {
-		e := newRepairEnv(t)
+		e := newLandEnv(t)
 		e.onRepair(`echo x >> notes.txt`)
-		job, theirs := e.binaryConflict()
+		job, theirs := e.binaryConflict("")
+		e.release(job)
 		e.handed(job, 2, "no markers", "data.bin")
 		if e.git("rev-parse", "main") != theirs {
 			t.Fatalf("main moved: %s", e.git("log", "-p", "-1", "main"))
 		}
 		// Going on with the job does not decide it either.
-		res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[write other.txt]"})
-		if res.IsError {
-			t.Fatalf("steer: %v", out)
-		}
+		out := e.steer(job, "[write other.txt]")
 		e.handed(e.job(out), 2, "data.bin")
 		if e.git("rev-parse", "main") != theirs {
 			t.Fatalf("main moved: %s", e.git("log", "-p", "-1", "main"))
@@ -469,7 +413,7 @@ func TestConflictWithoutMarkersLandsOnlyWhenTheFileWasDecided(t *testing.T) {
 }
 
 func TestNoRepairOnceLandingIsTurnedOff(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	e.configure(map[string]any{"check": `if [ -e new.txt ]; then : > "$HOME/checking"; while [ ! -e "$HOME/go" ]; do sleep 0.02; done; exit 3; fi`})
 	job := e.run("[write new.txt]")
 	e.waitFile("checking")
@@ -506,7 +450,7 @@ func (e *syncEnv) cleaned(job *Job) {
 }
 
 func TestRestartBeforeARepairIsSavedKeepsTheBranch(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, "shared.txt", "one\n")
 	commitAll(t, e.repo, "start")
 	job, _ := e.loseSet(func() (*Job, string) {
@@ -526,7 +470,7 @@ func TestRestartBeforeARepairIsSavedKeepsTheBranch(t *testing.T) {
 }
 
 func TestFinishedRepairCollectedLateReachesTheBranch(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	syncCollectLimit = 2 * time.Second
 	e.configure(map[string]any{"check": `test ! -e new.txt || test -e extra.txt || exit 3`})
 	cut := shellQuote(filepath.Join(e.host.Dir, "cut-sync_collect"))
@@ -544,28 +488,15 @@ func TestFinishedRepairCollectedLateReachesTheBranch(t *testing.T) {
 	}
 }
 
-// binaryAndText starts a job that changes a binary file, which conflicts at once, and a text file.
-func (e *syncEnv) binaryAndText() (job *Job, theirs string) {
-	e.t.Helper()
-	writeRepoFile(e.t, e.repo, ".gitattributes", "*.bin binary\n")
-	writeRepoFile(e.t, e.repo, "data.bin", "one\n")
-	writeRepoFile(e.t, e.repo, "shared.txt", "one\n")
-	commitAll(e.t, e.repo, "start")
-	job = e.heldJob("[write data.bin] [write shared.txt]")
-	writeRepoFile(e.t, e.repo, "data.bin", "theirs\n")
-	theirs = commitAll(e.t, e.repo, "theirs")
-	e.release(job)
-	return job, theirs
-}
-
 func TestASecondConflictKeepsTheUndecidedFile(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	repo := shellQuote(e.repo)
 	// The first repair leaves the binary file, and the branch moves into a second conflict.
 	e.onRepair(`if [ ! -e "$HOME/moved" ]; then : > "$HOME/moved"
 printf 'again\n' > ` + repo + `/shared.txt; git -C ` + repo + ` commit -qam again; echo x >> notes.txt
 else printf 'both\n' > shared.txt; fi`)
-	job, _ := e.binaryAndText()
+	job, _ := e.binaryConflict(" [write shared.txt]", "shared.txt")
+	e.release(job)
 	e.handed(job, 2, "data.bin")
 	if got := e.git("show", "main:shared.txt"); got != "again" {
 		t.Fatalf("landed: shared.txt is %q", got)
@@ -573,17 +504,18 @@ else printf 'both\n' > shared.txt; fi`)
 }
 
 func TestACancelledRepairKeepsTheUndecidedFile(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	e.onRepair(`echo x >> notes.txt`)
-	job, theirs := e.loseSet(e.binaryAndText)
+	job, theirs := e.loseSet(func() (*Job, string) {
+		job, theirs := e.binaryConflict(" [write shared.txt]", "shared.txt")
+		e.release(job)
+		return job, theirs
+	})
 	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
 	e.final(job)
 	e.awaitTasks()
 	e.uncut("sync_set")
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[write other.txt]"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	out := e.steer(job, "[write other.txt]")
 	e.handed(e.job(out), 2, "data.bin")
 	if e.git("rev-parse", "main") != theirs {
 		t.Fatalf("main moved: %s", e.git("log", "-p", "-1", "main"))
@@ -591,7 +523,7 @@ func TestACancelledRepairKeepsTheUndecidedFile(t *testing.T) {
 }
 
 func TestAConflictedPathThatIsGoneIsNotUndecided(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, "a.txt", "one\ntwo\nthree\n")
 	commitAll(t, e.repo, "start")
 	job := e.heldJob("[write new.txt]")
@@ -616,14 +548,9 @@ func TestAFileConfirmedAsGivenLands(t *testing.T) {
 		"mentioned in passing": {"I would KEEP AS GIVEN: data.bin if asked.\n", false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			e := newRepairEnv(t)
-			writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
-			writeRepoFile(t, e.repo, "data.bin", "one\n")
-			commitAll(t, e.repo, "start")
+			e := newLandEnv(t)
 			e.hostFile("report.txt", c.report)
-			job := e.heldJob("[write data.bin] [write new.txt]")
-			writeRepoFile(t, e.repo, "data.bin", "theirs\n")
-			theirs := commitAll(t, e.repo, "theirs")
+			job, theirs := e.binaryConflict(" [write new.txt]")
 			e.release(job)
 			if c.lands {
 				e.lands(job)
@@ -648,20 +575,15 @@ func TestAFileConfirmedAsGivenLands(t *testing.T) {
 func TestALineSaidBeforeARepairConfirmsNothing(t *testing.T) {
 	for name, finishes := range map[string]bool{"repair done": true, "repair failed": false} {
 		t.Run(name, func(t *testing.T) {
-			e := newRepairEnv(t)
-			writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
-			writeRepoFile(t, e.repo, "data.bin", "one\n")
-			commitAll(t, e.repo, "start")
+			e := newLandEnv(t)
 			e.hostFile("report.txt", "Checked it.\n")
 			if !finishes {
 				e.onRepair(`exit 7`)
 			}
-			job := e.heldJob("[write data.bin] [write new.txt]")
+			job, theirs := e.binaryConflict(" [write new.txt]")
 			job.mu.Lock()
 			job.Added = "KEEP AS GIVEN: data.bin"
 			job.mu.Unlock()
-			writeRepoFile(t, e.repo, "data.bin", "theirs\n")
-			theirs := commitAll(t, e.repo, "theirs")
 			e.release(job)
 			if finishes {
 				e.handed(job, 2, "data.bin")
@@ -682,17 +604,10 @@ func TestALineSaidBeforeARepairConfirmsNothing(t *testing.T) {
 
 // A repair that says nothing confirms nothing, and what was said before it stays for the user.
 func TestASilentRepairConfirmsNothingAndLosesNothing(t *testing.T) {
-	e := newRepairEnv(t)
-	writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
-	writeRepoFile(t, e.repo, "data.bin", "one\n")
-	commitAll(t, e.repo, "start")
+	e := newLandEnv(t)
 	e.onRepair(`exit 6`)
-	job := e.heldJob("[write data.bin] [write new.txt]")
-	writeRepoFile(t, e.repo, "data.bin", "theirs\n")
-	theirs := commitAll(t, e.repo, "theirs")
-	if res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "finish [keep]"}); res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	job, theirs := e.binaryConflict(" [write new.txt]")
+	e.steer(job, "finish [keep]")
 	e.handed(job, 2, "data.bin")
 	if e.git("rev-parse", "main") != theirs {
 		t.Fatal("main moved")
@@ -703,17 +618,12 @@ func TestASilentRepairConfirmsNothingAndLosesNothing(t *testing.T) {
 }
 
 func TestARepairKeepsWhatWasAddedBeforeIt(t *testing.T) {
-	e := newRepairEnv(t)
-	writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
-	writeRepoFile(t, e.repo, "data.bin", "one\n")
-	commitAll(t, e.repo, "start")
+	e := newLandEnv(t)
 	e.hostFile("report.txt", "KEEP AS GIVEN: data.bin")
-	job := e.heldJob("[write data.bin] [write new.txt]")
+	job, _ := e.binaryConflict(" [write new.txt]")
 	job.mu.Lock()
 	job.Added = "the earlier addition"
 	job.mu.Unlock()
-	writeRepoFile(t, e.repo, "data.bin", "theirs\n")
-	commitAll(t, e.repo, "theirs")
 	e.release(job)
 	e.lands(job)
 	job.mu.RLock()
@@ -724,7 +634,7 @@ func TestARepairKeepsWhatWasAddedBeforeIt(t *testing.T) {
 }
 
 func TestAnUnfinishedRepairKeepsTheEndOfTheCheckOutput(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	e.configure(map[string]any{"check": `test ! -e new.txt && exit 0; i=0; while [ $i -lt 100 ]; do echo "line $i of the output"; i=$((i+1)); done; echo last words; exit 3`})
 	e.hostFile("report.txt", strings.Repeat("the model broke ", 100))
 	e.onRepair(`exit 7`)
@@ -732,7 +642,7 @@ func TestAnUnfinishedRepairKeepsTheEndOfTheCheckOutput(t *testing.T) {
 }
 
 func TestRepairTriesAreReadAgainBeforeARepair(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	check := `if [ -e new.txt ]; then : > "$HOME/checking"; while [ ! -e "$HOME/go" ]; do sleep 0.02; done; exit 3; fi`
 	e.configure(map[string]any{"check": check})
 	job := e.run("[write new.txt]")
@@ -746,7 +656,7 @@ func TestRepairTriesAreReadAgainBeforeARepair(t *testing.T) {
 }
 
 func TestAContinuationAfterARepairRepairsItsOwnConflict(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, "mine.txt", "one\n")
 	commitAll(t, e.repo, "start")
 	writeRepoFile(t, e.repo, "mine.txt", "uncommitted\n")
@@ -754,12 +664,9 @@ func TestAContinuationAfterARepairRepairsItsOwnConflict(t *testing.T) {
 	e.onRepair(`if grep -q '^<<<<<<<' mine.txt; then echo resolved > mine.txt; else echo more > extra.txt; fi`)
 	first := e.run("[write new.txt]")
 	e.lands(first)
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": first.ID, "text": "[write mine.txt] [hold]"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	out := e.steer(first, "[write mine.txt] [hold]")
 	next := e.job(out)
-	e.held(next, 3)
+	e.holding(next, 3)
 	writeRepoFile(t, e.repo, "mine.txt", "theirs\n")
 	e.git("commit", "-qm", "theirs", "mine.txt")
 	e.release(next)

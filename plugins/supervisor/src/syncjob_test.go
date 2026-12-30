@@ -12,192 +12,6 @@ import (
 	"time"
 )
 
-// syncFakeOmp is the omp on the host. Words in brackets in a prompt say what that turn does.
-const syncFakeOmp = `#!/usr/bin/env node
-const fs = require("fs"), os = require("os"), path = require("path");
-const argv = process.argv.slice(2);
-if (argv.includes("--version")) {
-  console.log(argv.includes("--parent-session-id") ? "--parent-session-id requires a value" : "omp/0.0.0");
-  process.exit(0);
-}
-if (argv[0] === "models") {
-  console.log(JSON.stringify({ models: [{ selector: "anthropic/claude-haiku-5-5" }] }));
-  process.exit(0);
-}
-if (!argv.includes("--mode=rpc")) process.exit(1);
-const send = frame => process.stdout.write(JSON.stringify(frame) + "\n");
-const say = (text, stopReason = "stop", errorMessage) =>
-  send({ type: "message_end", message: { role: "assistant", stopReason, errorMessage, content: [{ type: "text", text }] } });
-const end = () => send({ type: "agent_end", messages: [] });
-let streaming = false;
-// What omp sends when its cost limit refuses a request; it keeps running.
-const refuse = id => send({ type: "prompt_result", id, agentInvoked: true, status: "error", sessionSettled: true,
-  error: { message: "Cost limit reached: $5.00 spent of $5.00", retryable: false, code: "cost_cap" } });
-function act(text, id) {
-  fs.appendFileSync(path.join(os.homedir(), "prompts.jsonl"), JSON.stringify({ cwd: process.cwd(), text }) + "\n");
-  send({ type: "message_start", message: { role: "user", content: [{ type: "text", text }] } });
-  send({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
-  send({ type: "agent_start" });
-  streaming = true;
-  for (const match of text.matchAll(/\[write ([\w.-]+)\]/g)) fs.writeFileSync(match[1], match[1] + "\n");
-  if (text.includes("[reset]")) require("child_process").execSync("git reset -q --hard HEAD~1");
-  for (const match of text.matchAll(/\[nested ([^\]]+)\]/g)) require("child_process").execFileSync("sh", ["-c", 'git init -q "$1" && git -C "$1" commit -q --allow-empty -m nested', "sh", match[1]]);
-  if (text.includes("[side]")) require("child_process").execSync("git checkout -q -b side && git commit -q --allow-empty -m side-work && git checkout -q -");
-  if (text.includes("[env]")) {
-    // Not NAME=value, which the hub would mask by a rule of its own.
-    const env = Object.entries(process.env).map(([key, value]) => key + " is " + value).join("\n");
-    send({ type: "tool_execution_start", toolCallId: "1", toolName: "bash" });
-    send({ type: "tool_execution_end", toolCallId: "1", toolName: "bash", result: { content: [{ type: "text", text: env }] } });
-    process.stderr.write(env + "\n");
-    streaming = false;
-    say(env);
-    return end();
-  }
-  if (text.includes("[hold]")) return;
-  if (text.includes("[vanish]")) process.exit(0);
-  if (text.includes("[cost]")) {
-    streaming = false;
-    end();
-    return refuse(id);
-  }
-  if (text.includes("[exit7]")) process.exit(7);
-  streaming = false;
-  if (text.includes("[fail]")) say("broke", "error", "the model broke");
-  else if (text.includes("[quota]")) {
-    say("", "error", "429 usage limit");
-    send({ type: "auto_retry_end", success: false, quotaResetAtMs: Date.now() + 3600000 });
-  } else say("finished");
-  end();
-}
-send({ type: "ready", supportsAgentPromptSourceAndAside: true });
-require("readline").createInterface({ input: process.stdin }).on("line", line => {
-  const command = JSON.parse(line);
-  const response = { type: "response", id: command.id, command: command.type, success: true };
-  // A job without sync starts in the home folder and is another session than a synced one.
-  const resumed = argv.indexOf("-r") < 0 ? "" : argv[argv.indexOf("-r") + 1];
-  const session = resumed || (process.cwd() === os.homedir() ? "fake-session-plain" : "fake-session-1");
-  if (command.type === "get_state") response.data = { sessionId: session, isStreaming: streaming, queuedMessageCount: 0 };
-  send(response);
-  if (["prompt", "steer", "follow_up"].includes(command.type)) act(command.message, command.id);
-}).on("close", () => process.exit(0));
-`
-
-// syncCutSSH records each op and can drop or freeze the connection for one of them.
-const syncCutSSH = `#!/usr/bin/env node
-const fs = require("fs"), path = require("path"), cp = require("child_process");
-const dir = DIR;
-let buffered = Buffer.alloc(0);
-process.stdin.on("data", function first(chunk) {
-  buffered = Buffer.concat([buffered, chunk]);
-  const at = buffered.indexOf(10);
-  if (at < 0) return;
-  process.stdin.off("data", first);
-  process.stdin.pause();
-  const op = JSON.parse(buffered.subarray(0, at)).op || "launch";
-  fs.appendFileSync(path.join(dir, "ops"), op + "\n");
-  const line = buffered.subarray(0, at).toString();
-  fs.appendFileSync(path.join(dir, "req-" + op), line + "\n");
-  if (op === "launch") fs.writeFileSync(path.join(dir, "launch_id"), JSON.parse(line).launch_id || "");
-  let said = "";
-  try { said = fs.readFileSync(path.join(dir, "say-" + op), "utf8"); } catch {}
-  if (said) {
-    let id = "";
-    try { id = fs.readFileSync(path.join(dir, "launch_id"), "utf8"); } catch {}
-    process.stdout.write(said.replace("LAUNCH", id) + "\n");
-    process.exitCode = !said.includes('"type":"error"') ? 0 : op === "launch" ? 75 : 1;
-    return process.stdin.destroy();
-  }
-  let rule = "";
-  try { rule = fs.readFileSync(path.join(dir, "cut-" + op), "utf8"); } catch {}
-  if (rule === "hang") {
-    fs.writeFileSync(path.join(dir, "hung-" + op), String(process.pid));
-    return setInterval(() => {}, 1000);
-  }
-  // The host does the op and the hub never hears its answer.
-  if (rule === "lose") {
-    const child = cp.spawn(path.join(dir, "ssh.real"), [], { stdio: ["pipe", "ignore", "inherit"] });
-    child.stdin.on("error", () => {});
-    child.stdin.write(buffered);
-    process.stdin.pipe(child.stdin);
-    return child.on("exit", () => {
-      fs.writeFileSync(path.join(dir, "hung-" + op), String(process.pid));
-      setInterval(() => {}, 1000);
-    });
-  }
-  // A rule that is a JSON line is the host's refusal.
-  if (rule.startsWith("{")) {
-    process.stdout.write(rule + "\n");
-    process.exit(1);
-  }
-  if (rule) {
-    process.stderr.write(rule + "\n");
-    process.exit(255);
-  }
-  const child = cp.spawn(path.join(dir, "ssh.real"), [], { stdio: ["pipe", "inherit", "inherit"] });
-  child.stdin.on("error", () => {});
-  child.stdin.write(buffered);
-  process.stdin.pipe(child.stdin);
-  child.on("exit", code => process.exit(code ?? 1));
-});
-`
-
-type syncEnv struct {
-	t      *testing.T
-	host   *syncTestHost
-	repo   string
-	stores []*JobStore
-}
-
-func newSyncEnv(t *testing.T) *syncEnv {
-	t.Helper()
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SUPERVISOR_DATA_DIR", "")
-	t.Setenv("SUPERVISOR_POLICY_FILE", "")
-	t.Setenv("SUPERVISOR_MACHINE", "hub-test")
-	repo := newTestRepo(t)
-	omp := filepath.Join(t.TempDir(), "omp")
-	writeFake(t, omp, syncFakeOmp)
-	host := newSyncTestHost(t, omp)
-	repos := filepath.Join(host.Dir, "repos.json")
-	// Work waits on its branch here, so a test of the way there sees the repository as it was.
-	enabled, _ := json.Marshal(map[string]any{repo: map[string]any{"enabled": true, "secret_scan": false, "land": "branch"}})
-	if err := os.WriteFile(repos, enabled, 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SUPERVISOR_REPOS_FILE", repos)
-	if err := os.Rename(filepath.Join(host.Dir, "ssh"), filepath.Join(host.Dir, "ssh.real")); err != nil {
-		t.Fatal(err)
-	}
-	dir, _ := json.Marshal(host.Dir)
-	writeFake(t, filepath.Join(host.Dir, "ssh"), strings.Replace(syncCutSSH, "DIR", string(dir), 1))
-
-	base := t.TempDir()
-	store, err := newJobStore(base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	schedules, err := newScheduleStore(base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idempotency, err := newIdempotencyStore(base, supervisorIdempotencyLookup)
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldStore, oldSchedules, oldIdempotency := globalStore, globalSchedules, globalIdempotency
-	oldRetry, oldLimit, oldReconnect := syncRetryDelay, syncCollectLimit, syncReconnectDelay
-	globalStore, globalSchedules, globalIdempotency = store, schedules, idempotency
-	syncRetryDelay, syncReconnectDelay = 20*time.Millisecond, 20*time.Millisecond
-	e := &syncEnv{t: t, host: host, repo: repo, stores: []*JobStore{store}}
-	t.Cleanup(func() {
-		e.drain()
-		e.awaitTasks()
-		globalStore, globalSchedules, globalIdempotency = oldStore, oldSchedules, oldIdempotency
-		syncRetryDelay, syncCollectLimit, syncReconnectDelay = oldRetry, oldLimit, oldReconnect
-	})
-	return e
-}
-
 // hung returns the pid of the fake ssh that froze on op, or 0.
 func (e *syncEnv) hung(op string) int {
 	data, _ := os.ReadFile(filepath.Join(e.host.Dir, "hung-"+op))
@@ -338,8 +152,8 @@ func syncState(job *Job) (status, phase string) {
 	return job.Status, job.phaseLocked()
 }
 
-// held waits until the agent of a [hold] job has done its writes and waits for a message.
-func (e *syncEnv) held(job *Job, turns int) {
+// holding waits until the agent of a [hold] job has done its writes and waits for a message.
+func (e *syncEnv) holding(job *Job, turns int) {
 	e.t.Helper()
 	e.until("the agent to take its turn", func() bool {
 		job.mu.RLock()
@@ -386,8 +200,6 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 	var target atomic.Value
 	var branchless atomic.Bool
 	target.Store("")
-	oldHook := persistJobHook
-	t.Cleanup(func() { persistJobHook = oldHook })
 	persistJobHook = func(j *Job) error {
 		id := target.Load().(string)
 		if id == "" {
@@ -412,7 +224,7 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 		t.Fatalf("receipt: %v", receipt)
 	}
 	job := e.job(receipt)
-	e.held(job, 1)
+	e.holding(job, 1)
 	first := e.prompts()[0]
 	if !strings.HasPrefix(first["cwd"], filepath.Join(e.host.Home, ".omp", "supervisor-host", "checkouts", job.ID)) {
 		t.Fatalf("omp ran in %s", first["cwd"])
@@ -426,9 +238,7 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 	target.Store(job.ID)
 
 	e.cut("sync_collect", "connection reset")
-	if res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "go on", "mode": "follow_up"}); res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	e.steer(job, "go on", map[string]any{"mode": "follow_up"})
 	e.until("a second attempt to collect", func() bool { return e.ops("sync_collect") >= 2 })
 
 	status, phase := syncState(job)
@@ -493,7 +303,7 @@ func TestSyncedJobBringsPartialWorkBackHoweverItEnds(t *testing.T) {
 			e := newSyncEnv(t)
 			job := e.run("[write partial.txt] " + c.prompt)
 			if c.stop != nil {
-				e.held(job, 1)
+				e.holding(job, 1)
 				c.stop(e, job)
 			}
 			result := e.final(job)
@@ -547,7 +357,7 @@ func TestDeadlinePassingWhileCollectingChangesNothing(t *testing.T) {
 	e := newSyncEnv(t)
 	// A canceled turn leaves no report, so a deadline that got through would write its own.
 	job := e.run("[write kept.txt] [hold]")
-	e.held(job, 1)
+	e.holding(job, 1)
 	e.cut("sync_collect", "connection reset")
 	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
 	e.until("an attempt to collect", func() bool { return e.ops("sync_collect") >= 1 })
@@ -602,7 +412,7 @@ func TestAWarningOfTheHostCarriesNoSecret(t *testing.T) {
 func TestSecondCancelGivesUpTheCollection(t *testing.T) {
 	e := newSyncEnv(t)
 	job := e.run("[write kept.txt] [hold]")
-	e.held(job, 1)
+	e.holding(job, 1)
 	e.cut("sync_collect", "hang")
 	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
 	e.until("the collection to hang", func() bool { return e.hung("sync_collect") > 0 })
@@ -678,55 +488,6 @@ func TestSyncedJobThatCannotBePreparedRanNothing(t *testing.T) {
 	}
 }
 
-// restart loads a new store from the job's record as it is now, as a hub does after it was killed.
-// The old job is cut off first so that only the new store acts on it.
-func (e *syncEnv) restart(job *Job) *Job {
-	e.t.Helper()
-	old := globalStore
-	next := e.t.TempDir()
-	if err := os.MkdirAll(filepath.Join(next, "jobs"), 0755); err != nil {
-		e.t.Fatal(err)
-	}
-	for _, name := range []string{"hub-id", filepath.Join("jobs", job.ID+".json")} {
-		data, err := os.ReadFile(filepath.Join(filepath.Dir(old.dataDir), name))
-		if err != nil {
-			e.t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(next, name), data, 0600); err != nil {
-			e.t.Fatal(err)
-		}
-	}
-	// An apply's index is under the data folder, where the git of a killed hub may still write it.
-	applies := filepath.Join(filepath.Dir(old.dataDir), "apply")
-	if _, err := os.Stat(applies); err == nil {
-		if err := os.Symlink(applies, filepath.Join(next, "apply")); err != nil {
-			e.t.Fatal(err)
-		}
-	}
-	job.mu.Lock()
-	job.Status = "canceled"
-	cancel, pid, monitor := job.Sync.cancel, job.PID, job.monitorDone
-	job.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if monitor != nil {
-		// A reaped worker leaves pid 0, which would signal the test's own group.
-		if pid > 0 {
-			killProcessGroup(pid)
-		}
-		<-monitor
-	}
-	store, err := newJobStore(next)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	e.stores = append(e.stores, store)
-	globalStore = store
-	store.resumeSyncJobs()
-	return store.get(job.ID)
-}
-
 func TestHubRestartDuringASyncedJob(t *testing.T) {
 	t.Run("preparing", func(t *testing.T) {
 		e := newSyncEnv(t)
@@ -769,8 +530,8 @@ func TestContinuingASyncedJobReusesItsCheckout(t *testing.T) {
 		t.Fatalf("continuation with its own sync: %v", out)
 	}
 
-	res, out = callTool(t, handleSteer, map[string]any{"job_id": first.ID, "text": "[write second.txt]"})
-	if res.IsError || out["continued"] != true {
+	out = e.steer(first, "[write second.txt]")
+	if out["continued"] != true {
 		t.Fatalf("steer: %v", out)
 	}
 	next := e.job(out)
@@ -793,11 +554,7 @@ func TestContinuingASyncedJobReusesItsCheckout(t *testing.T) {
 func TestQuotaPauseKeepsTheSyncedCheckout(t *testing.T) {
 	e := newSyncEnv(t)
 	job := e.run("[write kept.txt] [quota]")
-	e.until("the quota pause", func() bool {
-		job.mu.RLock()
-		defer job.mu.RUnlock()
-		return job.quotaPausedLocked() && job.monitorDone == nil
-	})
+	e.quotaPaused(job)
 	if status, phase := syncState(job); status != "running" || phase != "working" || e.ops("sync_collect") != 0 {
 		t.Fatalf("paused job: status=%s phase=%s collections=%d", status, phase, e.ops("sync_collect"))
 	}
@@ -884,11 +641,7 @@ func TestSyncIsRefusedBeforeAnythingIsTouched(t *testing.T) {
 	}
 	e.uncut("hello")
 
-	policy := filepath.Join(t.TempDir(), "policy.json")
-	if err := os.WriteFile(policy, []byte(`{"anonymous":{"machines":["`+e.host.Alias+`"]}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SUPERVISOR_POLICY_FILE", policy)
+	writePolicy(t, `{"anonymous":{"machines":["`+e.host.Alias+`"]}}`)
 	res, out = callTool(t, handleRun, e.args("x"))
 	if message, _ := out["__error_text"].(string); !res.IsError || !strings.Contains(message, "Supervisor host") {
 		t.Errorf("caller without the hub's machine: %v", out)
@@ -912,9 +665,8 @@ func TestScheduleAndCronRefuseSync(t *testing.T) {
 }
 
 func TestHubIDIsCreatedOnce(t *testing.T) {
-	old := globalStore
+	keepHubGlobals(t)
 	globalStore = nil
-	t.Cleanup(func() { globalStore = old })
 	base := t.TempDir()
 	// A file that can be read half written is only caught when a reader lands in that window,
 	// so the race runs in many fresh folders.

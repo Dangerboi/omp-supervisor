@@ -10,10 +10,9 @@ import (
 // then changes data.bin into a conflict, for which second is what the next repair does, saying nothing.
 func confirmThenConflictAgain(t *testing.T, second func(e *syncEnv) string) (*syncEnv, *Job) {
 	t.Helper()
-	old := syncCollectLimit
-	t.Cleanup(func() { syncCollectLimit = old })
+	keepHubGlobals(t)
 	syncCollectLimit = 6 * time.Second
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
 	writeRepoFile(t, e.repo, "data.bin", "one\n")
 	writeRepoFile(t, e.repo, "shared.txt", "one\n")
@@ -44,10 +43,7 @@ func (e *syncEnv) collectLate(job *Job) *Job {
 	if view := e.view(job); view["error"] != nil {
 		e.t.Fatalf("not collected: %v", view)
 	}
-	res, out := callTool(e.t, handleSteer, map[string]any{"job_id": job.ID, "text": "[write other.txt]"})
-	if res.IsError {
-		e.t.Fatalf("steer: %v", out)
-	}
+	out := e.steer(job, "[write other.txt]")
 	return e.job(out)
 }
 
@@ -90,10 +86,9 @@ func TestASilentRepairGivenUpByASecondCancelConfirmsNothing(t *testing.T) {
 
 // What a repair's author said counts however late its work is collected.
 func TestAConfirmationCountsWhenItsRepairIsCollectedLate(t *testing.T) {
-	old := syncCollectLimit
-	t.Cleanup(func() { syncCollectLimit = old })
+	keepHubGlobals(t)
 	syncCollectLimit = 6 * time.Second
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
 	writeRepoFile(t, e.repo, "data.bin", "one\n")
 	commitAll(t, e.repo, "start")
@@ -129,14 +124,12 @@ func TestAFollowUpOfARepairConfirms(t *testing.T) {
 		}, "could not be prepared for a repair", 1},
 	} {
 		t.Run(name, func(t *testing.T) {
-			e := newRepairEnv(t)
+			e := newLandEnv(t)
 			e.onRepair(c.script(e))
-			job, _ := e.binaryAndText()
+			job, _ := e.binaryConflict(" [write shared.txt]", "shared.txt")
+			e.release(job)
 			e.handed(job, c.tries, c.why)
-			res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[keep]"})
-			if res.IsError {
-				t.Fatalf("steer: %v", out)
-			}
+			out := e.steer(job, "[keep]")
 			e.lands(e.job(out))
 			if got := len(e.repairPrompts()); got != c.tries {
 				t.Fatalf("%d repairs were asked for", got)

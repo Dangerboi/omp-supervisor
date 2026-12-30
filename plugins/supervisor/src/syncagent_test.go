@@ -9,48 +9,19 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
 )
 
-// agentFakeHead makes a host's fake omp answer `models --json`, record the flags an agent reaches it
-// through, and refuse a tool it does not know as omp does.
-const agentFakeHead = `#!/usr/bin/env node
-if (process.argv[2] === "models") {
-  process.stdout.write(JSON.stringify({ models: ["anthropic/claude-haiku-5-5", "openai/gpt-test"].map(selector => ({ selector })) }));
-  process.exit(0);
-}
-if (process.argv.includes("--mode=rpc")) {
-  const fs = require("fs"), flags = process.argv.slice(2);
-  const value = name => flags.find(flag => flag.startsWith(name))?.slice(name.length) ?? "";
-  const read = name => value(name) && fs.readFileSync(value(name), "utf8");
-  if (value("--tools=").split(",").includes("nosuch")) {
-    process.stderr.write("Error: Unknown tool in --tools: nosuch.\n");
-    process.exit(2);
-  }
-  globalThis.appended = read("--append-system-prompt=");
-  fs.appendFileSync(RECORD, JSON.stringify({ tools: value("--tools="), model: value("--model="), thinking: value("--thinking="),
-    prompt: globalThis.appended, config: read("--config="), file: value("--append-system-prompt=") }) + "\n");
-}
-`
-
 type agentOmp struct {
 	Tools, Model, Thinking, Prompt, Config, File string
 }
 
-// runAgentOmp puts fake, behind agentFakeHead, on env's host and gives this machine a login for the two
-// models.
-func runAgentOmp(t *testing.T, env *syncEnv, fake string) func() []agentOmp {
+// runAgentOmp gives this machine and env's host a login for two models and returns what each agent's omp
+// was given.
+func runAgentOmp(t *testing.T, env *syncEnv) func() []agentOmp {
 	t.Helper()
-	oldLoad := loadMachineModels
-	forget := func() {
-		machineModelsMu.Lock()
-		machineModelsCache = map[string]machineModelsEntry{}
-		machineModelsMu.Unlock()
-	}
-	forget()
 	loadMachineModels = func(_ context.Context, target *remoteMachine, _ bool) (machineModels, error) {
 		models := machineModels{Roles: map[string]string{}, FallbackChains: map[string][]string{}}
 		if target != nil {
@@ -58,32 +29,9 @@ func runAgentOmp(t *testing.T, env *syncEnv, fake string) func() []agentOmp {
 		}
 		return models, nil
 	}
-	t.Cleanup(func() {
-		env.drain()
-		env.awaitTasks()
-		loadMachineModels = oldLoad
-		forget()
-	})
-	recorded := filepath.Join(env.host.Dir, "agent-omps.jsonl")
-	record, _ := json.Marshal(recorded)
-	// get_state of the real omp answers with its system prompt.
-	fake = strings.Replace(fake, "queuedMessageCount: 0 };", "queuedMessageCount: 0, systemPrompt: [\"base\", globalThis.appended] };", 1)
-	omp := filepath.Join(t.TempDir(), "omp")
-	writeFake(t, omp, strings.Replace(agentFakeHead, "RECORD", string(record), 1)+strings.TrimPrefix(fake, "#!/usr/bin/env node\n"))
-	onHost(t, env, `'OMP_BIN=[^']*'`, shellQuote("OMP_BIN="+omp))
-	return func() []agentOmp { return jsonLines[agentOmp](t, recorded) }
-}
-
-// onHost rewrites the command the fake ssh runs on the host.
-func onHost(t *testing.T, env *syncEnv, pattern, replacement string) {
-	t.Helper()
-	path := filepath.Join(env.host.Dir, "ssh.real")
-	script, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, regexp.MustCompile(pattern).ReplaceAllLiteral(script, []byte(replacement)), 0700); err != nil {
-		t.Fatal(err)
+	env.hostFile("host-models", `["anthropic/claude-haiku-5-5", "openai/gpt-test"]`)
+	return func() []agentOmp {
+		return jsonLines[agentOmp](t, filepath.Join(filepath.Dir(env.omp), "agent-omps.jsonl"))
 	}
 }
 
@@ -127,7 +75,7 @@ const noSpawnConfig = `"task":{"maxRecursionDepth":0}`
 
 func TestAgentReachesTheHostsOmp(t *testing.T) {
 	e := newSyncEnv(t)
-	omps := runAgentOmp(t, e, syncFakeOmp)
+	omps := runAgentOmp(t, e)
 	// Larger than the launch line may be.
 	prompt := "You are the helper. " + strings.Repeat("AGENTMARK ", 20000)
 	args := agentLaunch(e, "hello", map[string]any{
@@ -183,7 +131,7 @@ func TestAgentReachesTheHostsOmp(t *testing.T) {
 
 func TestAgentStaysThroughReconnectContinuationAndQuotaResume(t *testing.T) {
 	e := newReconnectEnv(t)
-	omps := runAgentOmp(t, e.syncEnv, reconnectFakeOmp)
+	omps := runAgentOmp(t, e.syncEnv)
 	args := agentLaunch(e.syncEnv, "[hold]", map[string]any{
 		"name": "helper", "system_prompt": "the same every time", "model": accessTask, "thinking": "low",
 		"tools": []any{"read", "bash"},
@@ -196,18 +144,11 @@ func TestAgentStaysThroughReconnectContinuationAndQuotaResume(t *testing.T) {
 		t.Fatalf("after the reconnect: %v", result)
 	}
 
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[quota-wait]"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	out := e.steer(job, "[quota-wait]")
 	next := e.job(out)
 	e.ready(next, 3)
 	e.lose("")
-	e.until("the quota pause", func() bool {
-		next.mu.RLock()
-		defer next.mu.RUnlock()
-		return next.quotaPausedLocked() && next.monitorDone == nil
-	})
+	e.quotaPaused(next)
 	globalStore.resumeAfterQuota(next)
 	result := e.final(next)
 	if result["status"] != "done" || syncOf(t, result)["agent"] != "helper" {
@@ -227,7 +168,7 @@ func TestAgentStaysThroughReconnectContinuationAndQuotaResume(t *testing.T) {
 
 func TestCallModelAndThinkingWinOverTheAgents(t *testing.T) {
 	e := newSyncEnv(t)
-	omps := runAgentOmp(t, e, syncFakeOmp)
+	omps := runAgentOmp(t, e)
 	for i, tc := range []struct {
 		name, model, thinking, agentThinking, wantModel, wantThinking string
 	}{
@@ -257,7 +198,7 @@ func TestCallModelAndThinkingWinOverTheAgents(t *testing.T) {
 
 func TestAgentLaunchIsRefusedBeforeTheSnapshot(t *testing.T) {
 	e := newSyncEnv(t)
-	runAgentOmp(t, e, syncFakeOmp)
+	runAgentOmp(t, e)
 	for _, tc := range []struct {
 		name  string
 		agent map[string]any
@@ -293,7 +234,7 @@ func TestAgentLaunchIsRefusedBeforeTheSnapshot(t *testing.T) {
 
 func TestAgentToolsStayWithinTheMachinesCap(t *testing.T) {
 	e := newSyncEnv(t)
-	omps := runAgentOmp(t, e, syncFakeOmp)
+	omps := runAgentOmp(t, e)
 	config, _ := json.Marshal(map[string]any{e.host.Alias: map[string]any{
 		"sshHost": e.host.Alias, "command": "omp-rpc-host", "home": e.host.Home, "policy": map[string]any{"tools": []string{"read", "grep", "task"}},
 	}})
@@ -310,7 +251,7 @@ func TestAgentToolsStayWithinTheMachinesCap(t *testing.T) {
 
 func TestAgentSearchToolsAreTurnedOnWhenListed(t *testing.T) {
 	e := newSyncEnv(t)
-	omps := runAgentOmp(t, e, syncFakeOmp)
+	omps := runAgentOmp(t, e)
 	e.final(startAgentJob(t, e, agentLaunch(e, "hello", map[string]any{"name": "scout", "tools": []any{"read", "find", "ast_grep"}})))
 	e.final(startAgentJob(t, e, agentLaunch(e, "hello", map[string]any{"name": "plain", "tools": []any{"read"}})))
 	got := omps()
@@ -326,7 +267,7 @@ func TestAgentSearchToolsAreTurnedOnWhenListed(t *testing.T) {
 
 func TestAgentSpawnListIsAskedForInThePrompt(t *testing.T) {
 	e := newSyncEnv(t)
-	omps := runAgentOmp(t, e, syncFakeOmp)
+	omps := runAgentOmp(t, e)
 	job := startAgentJob(t, e, agentLaunch(e, "hello", map[string]any{
 		"name": "lead", "system_prompt": "lead", "tools": []any{"read", "task"}, "spawns": []any{"scout", "sonic"}, "omp_version": "0.0.0",
 	}))
@@ -345,7 +286,7 @@ func TestAgentSpawnListIsAskedForInThePrompt(t *testing.T) {
 
 func TestAToolTheHostsOmpLacksEndsTheJobWithItsName(t *testing.T) {
 	e := newSyncEnv(t)
-	runAgentOmp(t, e, syncFakeOmp)
+	runAgentOmp(t, e)
 	job := startAgentJob(t, e, agentLaunch(e, "hello", map[string]any{"name": "helper", "tools": []any{"read", "nosuch"}}))
 	result := e.final(job)
 	report, _ := result["report"].(string)
@@ -359,7 +300,7 @@ func TestAToolTheHostsOmpLacksEndsTheJobWithItsName(t *testing.T) {
 
 func TestAgentPromptGoesWithTheCheckout(t *testing.T) {
 	e := newSyncEnv(t)
-	runAgentOmp(t, e, syncFakeOmp)
+	runAgentOmp(t, e)
 	job := startAgentJob(t, e, agentLaunch(e, "[write a.txt]", map[string]any{"name": "helper", "system_prompt": "go with it"}))
 	e.final(job)
 	e.awaitTasks()
@@ -382,7 +323,7 @@ func TestAgentPromptGoesWithTheCheckout(t *testing.T) {
 
 func TestAgentNeedsALauncherThatStoresItsPrompt(t *testing.T) {
 	e := newSyncEnv(t)
-	runAgentOmp(t, e, syncFakeOmp)
+	runAgentOmp(t, e)
 	launcher, err := os.ReadFile(filepath.Join("client", "omp-rpc-host.mjs"))
 	if err != nil {
 		t.Fatal(err)

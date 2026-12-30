@@ -26,7 +26,7 @@ func TestTeamMessageAnswerNeverReplacesTheReport(t *testing.T) {
 					t.Fatal(text)
 				}
 			} else {
-				e.steer(two, "one more thing")
+				e.steerAsRoot(two, "one more thing")
 			}
 			report, _ := e.final(two)["report"].(string)
 			switch {
@@ -70,7 +70,6 @@ func TestTeamMailThatCouldNotBeSavedIsNotKept(t *testing.T) {
 		}
 		return nil
 	}
-	t.Cleanup(func() { persistJobHook = nil })
 	text, failed := e.call("one", map[string]any{"op": "send", "to": "parent", "message": "once"})
 	persistJobHook = nil
 	if !failed || !strings.Contains(text, "disk full") {
@@ -151,9 +150,7 @@ func TestTeamQuestionIsSettledAfterItsAskerStoppedWaiting(t *testing.T) {
 	e := newTeamEnv(t)
 	e.start("one", nil)
 	two := e.start("two", nil)
-	old := teamSecond
 	teamSecond = 5 * time.Millisecond
-	t.Cleanup(func() { teamSecond = old })
 	asked := e.begin("one", map[string]any{"op": "ask", "to": "two", "message": "?", "wait_seconds": 200})
 	e.questionSentTo("two")
 	e.cut("sync_collect", "gone")
@@ -171,9 +168,8 @@ func TestTeamQuestionIsSettledAfterItsAskerStoppedWaiting(t *testing.T) {
 }
 
 func TestTeamSlowAcknowledgementDoesNotSendAgain(t *testing.T) {
-	old := teamAckTimeout
+	keepHubGlobals(t)
 	teamAckTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { teamAckTimeout = old })
 	e := newTeamEnv(t)
 	e.start("one", nil)
 	e.start("two", nil)
@@ -202,11 +198,7 @@ func TestTeamRepairKeepsLimitsAndWarnings(t *testing.T) {
 	e.startWith("one", "[write shared.txt]", nil)
 	// The check fails once, on the job's work only, so the job is repaired.
 	seen, fail := filepath.Join(e.host.Home, "check-seen"), filepath.Join(e.host.Home, "check-fail")
-	entry, _ := json.Marshal(map[string]any{e.repo: map[string]any{"enabled": true, "secret_scan": false,
-		"check": "if [ -e land.txt ] && [ ! -e " + seen + " ]; then while [ ! -e " + fail + " ]; do sleep 0.02; done; touch " + seen + "; exit 1; fi"}})
-	if err := os.WriteFile(os.Getenv("SUPERVISOR_REPOS_FILE"), entry, 0600); err != nil {
-		t.Fatal(err)
-	}
+	e.configure(map[string]any{"check": "if [ -e land.txt ] && [ ! -e " + seen + " ]; then while [ ! -e " + fail + " ]; do sleep 0.02; done; touch " + seen + "; exit 1; fi"})
 	two := e.startWith("two", "[write shared.txt] [write land.txt]", nil)
 	e.until("the notice", func() bool { return len(e.notices("two", "shared.txt")) == 1 })
 	if text, failed := e.call("two", map[string]any{"op": "send", "to": "one", "message": "m"}); failed {
@@ -218,7 +210,7 @@ func TestTeamRepairKeepsLimitsAndWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.flag("check-fail")
-	e.until("the repair", func() bool { return e.started("two") == 2 && two.teamReachable() })
+	e.until("the repair", func() bool { return e.starts("two") == 2 && two.teamReachable() })
 	text, failed := e.call("two", map[string]any{"op": "send", "to": "one", "message": "m"})
 	if !failed || !strings.Contains(text, "free again at ") {
 		t.Errorf("the limit was forgotten: %q %v", text, failed)
@@ -231,9 +223,8 @@ func TestTeamRepairKeepsLimitsAndWarnings(t *testing.T) {
 
 func TestTeamNoticeThatDidNotFitIsNotCountedAsGiven(t *testing.T) {
 	t.Setenv("SUPERVISOR_TEAM_LIMIT", "100/10")
-	old := teamOverlapEvery
+	keepHubGlobals(t)
 	teamOverlapEvery = time.Hour
-	t.Cleanup(func() { teamOverlapEvery = old })
 	e := newTeamEnv(t)
 	e.startWith("one", "[write shared.txt]", nil)
 	two := e.startWith("two", "[write shared.txt]", nil)
@@ -259,9 +250,8 @@ func TestTeamNoticeThatDidNotFitIsNotCountedAsGiven(t *testing.T) {
 }
 
 func TestTeamSavesNothingWhenThereIsNoNews(t *testing.T) {
-	old := teamOverlapEvery
+	keepHubGlobals(t)
 	teamOverlapEvery = time.Hour
-	t.Cleanup(func() { teamOverlapEvery = old })
 	e := newTeamEnv(t)
 	e.startWith("one", "[write shared.txt]", nil)
 	e.startWith("two", "[write shared.txt]", nil)
@@ -352,8 +342,8 @@ func TestTeamAnswerStaysBelowAReportReadFromTheHostsRecord(t *testing.T) {
 	e.drop(two)
 	e.flag("end-two")
 	report, _ := e.final(two)["report"].(string)
-	if !strings.HasPrefix(report, "task report of two\n\n"+teamAddedLine) || e.started("two") != 1 {
-		t.Fatalf("report = %q after %d starts", report, e.started("two"))
+	if !strings.HasPrefix(report, "task report of two\n\n"+teamAddedLine) || e.starts("two") != 1 {
+		t.Fatalf("report = %q after %d starts", report, e.starts("two"))
 	}
 }
 
@@ -382,7 +372,7 @@ func TestTeamAResumedAnswerStaysBelowTheReport(t *testing.T) {
 			} else {
 				e.drop(two)
 			}
-			e.until("the resume", func() bool { return e.started("two") == 2 && two.teamReachable() })
+			e.until("the resume", func() bool { return e.starts("two") == 2 && two.teamReachable() })
 			if how == "read from the record" {
 				// The turn ends where the hub cannot hear it.
 				if err := os.WriteFile(filepath.Join(e.host.Dir, "freeze"), []byte("hold"), 0600); err != nil {
@@ -405,7 +395,7 @@ func TestTeamAParentsKeptMessageReadFromTheRecordIsTheTasks(t *testing.T) {
 	e.start("one", nil)
 	two, release := e.gatedSetup("two")
 	e.flag("mute-two")
-	e.steer(two, "while in setup")
+	e.steerAsRoot(two, "while in setup")
 	release()
 	e.until("the task's report and the kept message", func() bool {
 		report, _ := two.getReport(100000)
@@ -426,7 +416,7 @@ func TestTeamAReplyToAParentAndASiblingTogetherIsTheReport(t *testing.T) {
 	e.start("one", nil)
 	two := e.start("two", nil)
 	e.flag("batch-two")
-	e.steer(two, "one more thing")
+	e.steerAsRoot(two, "one more thing")
 	if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "fyi"}); failed {
 		t.Fatal(text)
 	}
@@ -436,9 +426,8 @@ func TestTeamAReplyToAParentAndASiblingTogetherIsTheReport(t *testing.T) {
 }
 
 func TestTeamASlowToolRegistrationKeepsTheTool(t *testing.T) {
-	old := teamAckTimeout
+	keepHubGlobals(t)
 	teamAckTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { teamAckTimeout = old })
 	e := newTeamEnv(t)
 	e.flag("slow-tools")
 	one := e.start("one", nil)
@@ -456,9 +445,7 @@ func TestTeamAParentsAnswerInTheLastMomentIsReturned(t *testing.T) {
 	e := newTeamEnv(t)
 	parent := e.parent("peer_reply_v1")
 	e.start("one", nil)
-	old := teamSecond
 	teamSecond = 10 * time.Millisecond
-	t.Cleanup(func() { teamSecond = old })
 	// 6 seconds, answered after 3, so a slow machine still has 3 to spare.
 	asked := e.begin("one", map[string]any{"op": "ask", "to": "parent", "message": "?", "wait_seconds": 600})
 	var queued []*Delivery
@@ -488,9 +475,7 @@ func TestTeamWorkAfterALateAnswerStaysBelowTheReport(t *testing.T) {
 	e := newTeamEnv(t)
 	one := e.start("one", nil)
 	e.start("two", nil)
-	old := teamSecond
 	teamSecond = time.Millisecond
-	t.Cleanup(func() { teamSecond = old })
 	if text, failed := e.call("one", map[string]any{"op": "ask", "to": "two", "message": "?", "wait_seconds": 200}); !failed {
 		t.Fatal(text)
 	}
@@ -505,9 +490,8 @@ func TestTeamWorkAfterALateAnswerStaysBelowTheReport(t *testing.T) {
 }
 
 func TestTeamAHungFolderDoesNotHoldTheLandingsPlace(t *testing.T) {
-	oldEvery, oldLimit := teamOverlapEvery, teamFolderLimit
+	keepHubGlobals(t)
 	teamOverlapEvery, teamFolderLimit = time.Hour, 300*time.Millisecond
-	t.Cleanup(func() { teamOverlapEvery, teamFolderLimit = oldEvery, oldLimit })
 	e := newTeamEnv(t)
 	one := e.startWith("one", "[write shared.txt]", nil)
 	e.startWith("two", "[write shared.txt]", nil)
@@ -674,7 +658,7 @@ func TestTeamAReportSaidUnheardBeforeACutOffAnswerSurvives(t *testing.T) {
 			return strings.Contains(string(data), `"added_turn":true`)
 		})
 	})
-	e.until("the resume", func() bool { return e.started("two") == 2 })
+	e.until("the resume", func() bool { return e.starts("two") == 2 })
 	e.flag("end-two")
 	report, _ := e.final(two)["report"].(string)
 	if report != "task report of two\n\n"+teamAddedLine+"\nfinished two" {

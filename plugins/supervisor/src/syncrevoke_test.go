@@ -47,7 +47,7 @@ func TestALaunchGivenUpByItsKeyStartsNothing(t *testing.T) {
 			t.Fatalf("run: %v", receipt)
 		}
 		job := e.job(receipt)
-		e.held(job, 1)
+		e.holding(job, 1)
 		e.giveUp("late")
 		if result := e.final(job); result["status"] != "canceled" {
 			t.Fatalf("result: %v", result)
@@ -56,17 +56,13 @@ func TestALaunchGivenUpByItsKeyStartsNothing(t *testing.T) {
 	})
 	t.Run("while it launches", func(t *testing.T) {
 		e := newSyncEnv(t)
-		old := loadMachineModels
 		reached, release := make(chan struct{}, 8), make(chan struct{})
 		loadMachineModels = func(context.Context, *remoteMachine, bool) (machineModels, error) {
 			reached <- struct{}{}
 			<-release
 			return machineModels{Catalog: []ompModel{{Provider: "anthropic", ID: "claude-haiku-5-5", Selector: "anthropic/claude-haiku-5-5"}}}, nil
 		}
-		t.Cleanup(func() { loadMachineModels = old })
-		machineModelsMu.Lock()
-		machineModelsCache = map[string]machineModelsEntry{}
-		machineModelsMu.Unlock()
+		forgetModels()
 		type answer struct{ receipt map[string]any }
 		done := make(chan answer)
 		go func() {
@@ -84,8 +80,7 @@ func TestALaunchGivenUpByItsKeyStartsNothing(t *testing.T) {
 }
 
 func TestAnAttachedJobNobodyReadsIsEnded(t *testing.T) {
-	old, look := attachedUnread, attachedLook
-	t.Cleanup(func() { attachedUnread, attachedLook = old, look })
+	keepHubGlobals(t)
 	attachedUnread, attachedLook = 1500*time.Millisecond, 20*time.Millisecond
 	start := func(t *testing.T, attached bool) (*syncEnv, *Job) {
 		e := newLandEnv(t)
@@ -118,9 +113,10 @@ func TestAnAttachedJobNobodyReadsIsEnded(t *testing.T) {
 		unread(t, e, job)
 	})
 	t.Run("after a restart", func(t *testing.T) {
+		keepHubGlobals(t)
 		attachedUnread = time.Hour
 		e, job := start(t, true)
-		e.held(job, 1)
+		e.holding(job, 1)
 		attachedUnread = 1500 * time.Millisecond
 		// The host does not answer, so the job would reconnect until its limit.
 		e.cut("job_state", "connection reset")
@@ -141,12 +137,9 @@ func TestAnAttachedJobNobodyReadsIsEnded(t *testing.T) {
 			status, _ := syncState(job)
 			return status != "running"
 		})
-		res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[hold]", "mode": "follow_up"})
-		if res.IsError {
-			t.Fatalf("steer: %v", out)
-		}
+		out := e.steer(job, "[hold]", map[string]any{"mode": "follow_up"})
 		next := e.job(out)
-		e.held(next, 1)
+		e.holding(next, 1)
 		// Whoever sent the message need not be able to read the job it started.
 		time.Sleep(2 * attachedUnread)
 		if status, _ := syncState(next); status != "running" {
@@ -156,8 +149,7 @@ func TestAnAttachedJobNobodyReadsIsEnded(t *testing.T) {
 		unread(t, e, next)
 	})
 	t.Run("a follow-up nobody reads is not applied", func(t *testing.T) {
-		wait := applyWatchWait
-		t.Cleanup(func() { applyWatchWait = wait })
+		keepHubGlobals(t)
 		applyWatchWait = time.Second
 		e := newLandEnv(t)
 		args := e.args("[write first.txt]")
@@ -169,10 +161,7 @@ func TestAnAttachedJobNobodyReadsIsEnded(t *testing.T) {
 			status, _ := syncState(job)
 			return status != "running"
 		})
-		res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[write second.txt]", "mode": "follow_up"})
-		if res.IsError {
-			t.Fatalf("steer: %v", out)
-		}
+		out := e.steer(job, "[write second.txt]", map[string]any{"mode": "follow_up"})
 		next := e.job(out)
 		result := e.final(next)
 		if e.read("second.txt") != "missing" {
@@ -184,7 +173,7 @@ func TestAnAttachedJobNobodyReadsIsEnded(t *testing.T) {
 	})
 	t.Run("asleep", func(t *testing.T) {
 		e, job := start(t, true)
-		e.held(job, 1)
+		e.holding(job, 1)
 		callTool(t, handleEvents, map[string]any{"job_id": job.ID, "watcher_session_id": "parent"})
 		// Held, the job cannot be looked at, as while the machine sleeps.
 		job.mu.Lock()
@@ -198,7 +187,7 @@ func TestAnAttachedJobNobodyReadsIsEnded(t *testing.T) {
 	})
 	t.Run("not attached", func(t *testing.T) {
 		e, job := start(t, false)
-		e.held(job, 1)
+		e.holding(job, 1)
 		time.Sleep(2 * attachedUnread)
 		if status, _ := syncState(job); status != "running" {
 			t.Fatalf("ended: %s", status)
@@ -252,8 +241,7 @@ func TestAMessageSentBeforeOmpIsReadyFollowsTheJobsPrompt(t *testing.T) {
 }
 
 func TestAFollowUpOfAnAttachedJobIsAppliedForTheSameSession(t *testing.T) {
-	old := applyWatchWait
-	t.Cleanup(func() { applyWatchWait = old })
+	keepHubGlobals(t)
 	applyWatchWait = 2 * time.Second
 	e := newLandEnv(t)
 	args := e.args("[write first.txt]")
@@ -268,10 +256,7 @@ func TestAFollowUpOfAnAttachedJobIsAppliedForTheSameSession(t *testing.T) {
 		})
 	}
 	read(job)
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[write second.txt]", "mode": "follow_up"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	out := e.steer(job, "[write second.txt]", map[string]any{"mode": "follow_up"})
 	// It has no agent and uses the host's login, so it was started before the answer.
 	if out["sync"] == nil {
 		t.Fatalf("receipt of a synced continuation: %v", out)

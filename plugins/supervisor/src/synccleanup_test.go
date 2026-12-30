@@ -13,44 +13,10 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
-// gateSSH holds an op for as long as its gate file is there, before anything reaches the host.
-const gateSSH = `#!/usr/bin/env node
-const fs = require("fs"), path = require("path"), cp = require("child_process");
-const dir = DIR;
-let buffered = Buffer.alloc(0);
-process.stdin.on("data", function first(chunk) {
-  buffered = Buffer.concat([buffered, chunk]);
-  const at = buffered.indexOf(10);
-  if (at < 0) return;
-  process.stdin.off("data", first);
-  process.stdin.pause();
-  const op = JSON.parse(buffered.subarray(0, at)).op || "launch";
-  fs.appendFileSync(path.join(dir, "requests"), buffered.subarray(0, at + 1));
-  const gate = path.join(dir, "gate-" + op);
-  const pass = () => {
-    if (fs.existsSync(gate)) return setTimeout(pass, 10);
-    const child = cp.spawn(path.join(dir, "ssh.cut"), [], { stdio: ["pipe", "inherit", "inherit"] });
-    child.stdin.on("error", () => {});
-    child.stdin.write(buffered);
-    process.stdin.pipe(child.stdin);
-    child.on("exit", code => process.exit(code ?? 1));
-  };
-  if (fs.existsSync(gate)) fs.writeFileSync(path.join(dir, "held-" + op), "");
-  pass();
-});
-`
-
 func newCleanupEnv(t *testing.T) *syncEnv {
 	t.Helper()
 	t.Setenv("SUPERVISOR_CHECKOUT_DAYS", "")
-	e := newSyncEnv(t)
-	ssh := filepath.Join(e.host.Dir, "ssh")
-	if err := os.Rename(ssh, filepath.Join(e.host.Dir, "ssh.cut")); err != nil {
-		t.Fatal(err)
-	}
-	dir, _ := json.Marshal(e.host.Dir)
-	writeFake(t, ssh, strings.Replace(gateSSH, "DIR", string(dir), 1))
-	return e
+	return newSyncEnv(t)
 }
 
 // gate holds op until the returned func is called.
@@ -158,7 +124,7 @@ func TestCleanerRemovesOnlyOldAndLandedFinishedCheckouts(t *testing.T) {
 	fresh := e.finished("[write fresh.txt]")
 	landed := e.finished("[write landed.txt]")
 	running := e.run("[hold]")
-	e.held(running, 4)
+	e.holding(running, 4)
 	ageJob(old, 8)
 	ageJob(fresh, 6)
 	ageJob(running, 30)
@@ -318,8 +284,6 @@ func TestCheckoutOnAnAbsentHostIsListedAndTriedAgain(t *testing.T) {
 
 func TestCheckoutCleanerRunsByItself(t *testing.T) {
 	e := newCleanupEnv(t)
-	oldDelay, oldInterval := hourlyDelay, hourlyInterval
-	t.Cleanup(func() { hourlyDelay, hourlyInterval = oldDelay, oldInterval })
 	hourlyDelay, hourlyInterval = 10*time.Millisecond, 10*time.Millisecond
 	job := e.finished("[write kept.txt]")
 	e.cut("sync_list", "no route to host")
@@ -403,10 +367,7 @@ func TestJobContinuedBetweenListingAndDeleteKeepsItsCheckout(t *testing.T) {
 	done := cleanInBackground()
 	e.heldAt("sync_list")
 
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": first.ID, "text": "[write second.txt]"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	out := e.steer(first, "[write second.txt]")
 	e.final(e.job(out))
 	release()
 	<-done
@@ -491,7 +452,7 @@ func TestCheckoutsToolListsAndRemovesByTheRules(t *testing.T) {
 	mine := e.job(receipt)
 	e.final(mine)
 	running := e.run("[hold]")
-	e.held(running, 2)
+	e.holding(running, 2)
 
 	row := e.row(mine)
 	removes, err := time.Parse(time.RFC3339, row["removes_at"].(string))
@@ -519,9 +480,7 @@ func TestCheckoutsToolListsAndRemovesByTheRules(t *testing.T) {
 		t.Fatal("a refused removal removed something")
 	}
 
-	policy := filepath.Join(t.TempDir(), "policy.json")
-	writeRepoFile(t, filepath.Dir(policy), "policy.json", `{"callers":{"narrow":{"token_sha256":["`+tokenDigest("tok-narrow")+`"],"ops":["checkouts"],"machines":["other-*"]}}}`)
-	t.Setenv("SUPERVISOR_POLICY_FILE", policy)
+	writePolicy(t, `{"callers":{"narrow":{"token_sha256":["`+tokenDigest("tok-narrow")+`"],"ops":["checkouts"],"machines":["other-*"]}}}`)
 	ts := policyServer(t)
 	listed := callAs(t, ts, "tok-narrow", "checkouts", map[string]any{})
 	if listed["count"] != float64(0) {

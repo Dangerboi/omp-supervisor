@@ -37,10 +37,7 @@ func TestSteerAfterARemovalTheHostRefusedGoesOn(t *testing.T) {
 	if res, out := callTool(t, handleCheckouts, map[string]any{"remove": job.ID}); !res.IsError {
 		t.Fatalf("remove: %v", out)
 	}
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "go on"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	out := e.steer(job, "go on")
 	e.final(e.job(out))
 }
 
@@ -65,9 +62,8 @@ func TestWorkCollectedLateWaitsAndTellsTheParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := globalAgents
+	keepHubGlobals(t)
 	globalAgents = registry
-	t.Cleanup(func() { globalAgents = old })
 	parent, _, err := registry.register(registration{Name: "parent", Harness: "omp", SessionID: "parent-session"}, "")
 	if err != nil {
 		t.Fatal(err)
@@ -118,11 +114,7 @@ func TestRemovingACheckCheckoutKeepsTheRepoOfAnArrivingJob(t *testing.T) {
 func TestQuotaResumeRefusedByPolicyEndsAtOnce(t *testing.T) {
 	e := newSyncEnv(t)
 	job := e.run("[quota]")
-	e.until("the quota pause", func() bool {
-		job.mu.RLock()
-		defer job.mu.RUnlock()
-		return job.quotaPausedLocked() && job.monitorDone == nil
-	})
+	e.quotaPaused(job)
 	writePolicy(t, `{"anonymous":{"machines":["other-*"]}}`)
 
 	globalStore.resumeAfterQuota(job)
@@ -170,15 +162,13 @@ func TestReconnectRefusedByPolicyEndsAtOnce(t *testing.T) {
 }
 
 func TestRunGivesUpBeforeThePluginDoes(t *testing.T) {
-	old := syncLaunchLimit
-	t.Cleanup(func() { syncLaunchLimit = old })
 	e := newSyncEnv(t)
 	scanner := filepath.Join(t.TempDir(), "gitleaks")
 	if err := os.WriteFile(scanner, []byte("#!/bin/sh\nexec sleep 8\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("SUPERVISOR_GITLEAKS", scanner)
-	writePrivateRepos(t, map[string]any{e.repo: map[string]any{"enabled": true, "land": "branch"}})
+	e.configure(map[string]any{"land": "branch", "secret_scan": nil, "check": nil})
 	syncLaunchLimit = 2 * time.Second
 	start := time.Now()
 
@@ -193,7 +183,7 @@ func TestRunGivesUpBeforeThePluginDoes(t *testing.T) {
 }
 
 func TestAGatewayPortGivenUpSendsTheJobThroughOneReconnect(t *testing.T) {
-	e := newAccessEnv(t, newReconnectEnv(t).syncEnv, reconnectFakeOmp, nil)
+	e := newAccessEnv(t, newReconnectEnv(t).syncEnv, nil)
 	job := e.start("[hold]", accessModel)
 	e.until("the first omp to take its prompt", func() bool {
 		job.mu.RLock()

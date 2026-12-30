@@ -79,16 +79,13 @@ func (e *syncEnv) checkCheckoutGone(job *Job) {
 // release lets a [hold] turn end.
 func (e *syncEnv) release(job *Job) {
 	e.t.Helper()
-	res, out := callTool(e.t, handleSteer, map[string]any{"job_id": job.ID, "text": "finish"})
-	if res.IsError {
-		e.t.Fatalf("steer: %v", out)
-	}
+	e.steer(job, "finish")
 }
 
 func (e *syncEnv) heldJob(prompt string) *Job {
 	e.t.Helper()
 	job := e.run(prompt + " [hold]")
-	e.held(job, 1)
+	e.holding(job, 1)
 	return job
 }
 
@@ -391,19 +388,13 @@ func TestContinuationAfterALandingLandsOnlyWhatIsNew(t *testing.T) {
 	// The landed file is changed on the branch since: landing it again would conflict.
 	writeRepoFile(t, e.repo, "new.txt", "edited after the landing\n")
 	edited := commitAll(t, e.repo, "edit")
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": first.ID, "text": "[write second.txt]"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	out := e.steer(first, "[write second.txt]")
 	next := e.job(out)
 	e.lands(next)
 	if e.git("rev-parse", "main^") != edited || e.git("diff-tree", "-r", "--name-only", "--no-commit-id", "main") != "second.txt" {
 		t.Fatalf("committed %q", e.git("diff-tree", "-r", "--name-only", "--no-commit-id", "main"))
 	}
-	res, out = callTool(t, handleSteer, map[string]any{"job_id": next.ID, "text": "nothing more"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	out = e.steer(next, "nothing more")
 	e.waits(e.job(out), "already")
 }
 
@@ -477,19 +468,6 @@ func TestCancelDuringALandingStopsTheCheck(t *testing.T) {
 	}
 }
 
-// holdAfterTheMove stops a landing right after it moved the branch.
-func holdAfterTheMove(t *testing.T) (reached, release chan struct{}) {
-	t.Helper()
-	reached, release = make(chan struct{}), make(chan struct{})
-	old := landMoved
-	landMoved = func() {
-		close(reached)
-		<-release
-	}
-	t.Cleanup(func() { landMoved = old })
-	return reached, release
-}
-
 func await(t *testing.T, what string, signal <-chan struct{}) {
 	t.Helper()
 	select {
@@ -501,7 +479,7 @@ func await(t *testing.T, what string, signal <-chan struct{}) {
 
 func TestCancelAfterTheBranchMovedIsTooLate(t *testing.T) {
 	e := newLandEnv(t)
-	reached, release := holdAfterTheMove(t)
+	reached, release := holdAt(t, "moved")
 	job := e.run("[write new.txt]")
 	await(t, "the branch to move", reached)
 	for range 2 {
@@ -511,7 +489,7 @@ func TestCancelAfterTheBranchMovedIsTooLate(t *testing.T) {
 			t.Errorf("cancel: %v", out)
 		}
 	}
-	close(release)
+	release()
 	e.lands(job)
 }
 
@@ -541,13 +519,12 @@ func TestHubRestartDuringALanding(t *testing.T) {
 	t.Run("after the branch moved", func(t *testing.T) {
 		e := newLandEnv(t)
 		e.configure(map[string]any{"check": landChecks})
-		reached, release := holdAfterTheMove(t)
+		reached, release := holdAt(t, "moved")
 		job := e.run("[write new.txt]")
 		await(t, "the branch to move", reached)
 		tip := e.git("rev-parse", "main")
-		landMoved = func() {}
 		reloaded := e.restart(job)
-		close(release)
+		release()
 		result := e.lands(reloaded)
 		if landView(t, result)["commit"] != tip || landView(t, result)["verified"] != true || e.git("rev-parse", "main") != tip || e.lines("checks") != 1 {
 			t.Fatalf("result: %v, %d checks", result, e.lines("checks"))

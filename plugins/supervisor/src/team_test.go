@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -192,7 +191,7 @@ func (e teamEnv) startWith(name, prompt string, args map[string]any) *Job {
 	}
 	_, receipt := callTool(e.t, handleRun, spec)
 	job := e.job(receipt)
-	e.until(name+" to work", func() bool { return e.started(name) > 0 && job.teamReachable() })
+	e.until(name+" to work", func() bool { return e.starts(name) > 0 && job.teamReachable() })
 	if job.Sync == nil {
 		e.t.Cleanup(func() { callTool(e.t, handleCancel, map[string]any{"job_id": job.ID}); <-job.monitorDone })
 	}
@@ -210,49 +209,6 @@ func (e teamEnv) drop(job *Job) {
 	}
 }
 
-// restart ends this hub and starts another on a copy of everything it saved.
-func (e teamEnv) restart() {
-	e.t.Helper()
-	old := globalStore
-	next := e.t.TempDir()
-	if err := os.CopyFS(filepath.Join(next, "jobs"), os.DirFS(old.dataDir)); err != nil {
-		e.t.Fatal(err)
-	}
-	id, err := os.ReadFile(filepath.Join(filepath.Dir(old.dataDir), "hub-id"))
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(next, "hub-id"), id, 0600); err != nil {
-		e.t.Fatal(err)
-	}
-	old.mu.RLock()
-	jobs := slices.Collect(maps.Values(old.jobs))
-	old.mu.RUnlock()
-	for _, job := range jobs {
-		job.mu.Lock()
-		job.Status = "canceled"
-		cancel, pid, monitor := job.Sync.cancel, job.PID, job.monitorDone
-		job.mu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
-		if monitor != nil {
-			if pid > 0 {
-				killProcessGroup(pid)
-			}
-			<-monitor
-		}
-		old.teamEnded(job)
-	}
-	store, err := newJobStore(next)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	e.stores = append(e.stores, store)
-	globalStore = store
-	store.resumeSyncJobs()
-}
-
 func (e teamEnv) records(file string) []map[string]any {
 	data, _ := os.ReadFile(filepath.Join(e.host.Home, file))
 	var out []map[string]any
@@ -265,7 +221,7 @@ func (e teamEnv) records(file string) []map[string]any {
 	return out
 }
 
-func (e teamEnv) started(name string) int {
+func (e teamEnv) starts(name string) int {
 	n := 0
 	for _, entry := range e.records("started.jsonl") {
 		if entry["name"] == name {
@@ -334,13 +290,11 @@ func (e teamEnv) answer(id string) (string, bool) {
 // parent registers the session the jobs were launched from.
 func (e teamEnv) parent(capabilities ...string) *Agent {
 	e.t.Helper()
-	old := globalAgents
 	reg, err := newAgentRegistry(e.t.TempDir())
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	globalAgents = reg
-	e.t.Cleanup(func() { globalAgents = old })
 	registered, token, err := reg.register(registration{Name: "parent", SessionID: teamRoot, Capabilities: capabilities, Machine: "hub-test"}, "127.0.0.1")
 	if err != nil {
 		e.t.Fatal(err)
@@ -505,7 +459,7 @@ func TestTeamMessageAcknowledgedButNeverTakenUpIsSentAgain(t *testing.T) {
 	e.until("the send", func() bool { return len(e.received("two")) == 1 })
 	_ = os.Remove(filepath.Join(e.host.Home, "swallow-two"))
 	e.drop(two)
-	e.until("the resume", func() bool { return e.started("two") == 2 && two.teamReachable() })
+	e.until("the resume", func() bool { return e.starts("two") == 2 && two.teamReachable() })
 	e.until("the message again", func() bool { return len(e.received("two")) == 2 })
 }
 
@@ -525,7 +479,7 @@ func TestTeamMessageTakenUpIsNotSentAgain(t *testing.T) {
 		return h.waitingLocked(two.ID) == 0
 	})
 	e.drop(two)
-	e.until("the resume", func() bool { return e.started("two") == 2 && two.teamReachable() })
+	e.until("the resume", func() bool { return e.starts("two") == 2 && two.teamReachable() })
 	time.Sleep(200 * time.Millisecond)
 	if got := e.received("two"); len(got) != 1 {
 		t.Fatalf("delivered = %q", got)
@@ -542,7 +496,7 @@ func TestTeamMessageStoredButNotHeardOfIsNotSentAgain(t *testing.T) {
 	}
 	e.until("the send", func() bool { return len(e.received("two")) == 1 })
 	e.drop(two)
-	e.until("the resume", func() bool { return e.started("two") == 2 && two.teamReachable() })
+	e.until("the resume", func() bool { return e.starts("two") == 2 && two.teamReachable() })
 	time.Sleep(200 * time.Millisecond)
 	if got := e.received("two"); len(got) != 1 {
 		t.Fatalf("delivered = %q", got)
@@ -553,12 +507,7 @@ func TestTeamMessageForAJobStillInSetupIsKept(t *testing.T) {
 	e := newTeamEnv(t)
 	e.start("one", nil)
 	gate := filepath.Join(e.host.Home, "setup-done")
-	repos := os.Getenv("SUPERVISOR_REPOS_FILE")
-	entry, _ := json.Marshal(map[string]any{e.repo: map[string]any{"enabled": true, "secret_scan": false, "land": "branch",
-		"setup": "while [ ! -e " + gate + " ]; do sleep 0.02; done"}})
-	if err := os.WriteFile(repos, entry, 0600); err != nil {
-		t.Fatal(err)
-	}
+	e.configure(map[string]any{"land": "branch", "setup": "while [ ! -e " + gate + " ]; do sleep 0.02; done", "check": nil})
 	spec := e.args("[as two] work")
 	spec["title"], spec["root_session_id"], spec["parent_session_id"] = "two", teamRoot, teamRoot
 	_, receipt := callTool(t, handleRun, spec)
@@ -615,25 +564,17 @@ func TestTeamToolIsRefusedToAJobThatWasNotGivenIt(t *testing.T) {
 	}
 }
 
-// steer is the session that started the job writing to it.
-func (e teamEnv) steer(job *Job, text string) map[string]any {
+// steerAsRoot is the session that started the job writing to it.
+func (e teamEnv) steerAsRoot(job *Job, text string) map[string]any {
 	e.t.Helper()
-	res, out := callTool(e.t, handleSteer, map[string]any{"job_id": job.ID, "text": text, "mode": "steer", "caller_root_session_id": teamRoot})
-	if res.IsError {
-		e.t.Fatalf("steer %q: %v", text, out)
-	}
-	return out
+	return e.steer(job, text, map[string]any{"mode": "steer", "caller_root_session_id": teamRoot})
 }
 
 // gatedSetup starts the named job with a setup command that waits for release.
 func (e teamEnv) gatedSetup(name string) (job *Job, release func()) {
 	e.t.Helper()
 	gate := filepath.Join(e.host.Home, "setup-done")
-	entry, _ := json.Marshal(map[string]any{e.repo: map[string]any{"enabled": true, "secret_scan": false, "land": "branch",
-		"setup": "while [ ! -e " + gate + " ]; do sleep 0.02; done"}})
-	if err := os.WriteFile(os.Getenv("SUPERVISOR_REPOS_FILE"), entry, 0600); err != nil {
-		e.t.Fatal(err)
-	}
+	e.configure(map[string]any{"land": "branch", "setup": "while [ ! -e " + gate + " ]; do sleep 0.02; done", "check": nil})
 	spec := e.args("[as " + name + "] work")
 	spec["title"], spec["root_session_id"], spec["parent_session_id"] = name, teamRoot, teamRoot
 	_, receipt := callTool(e.t, handleRun, spec)
@@ -650,7 +591,7 @@ func TestTeamParentMessageForAJobThatIsNotThereYetIsKept(t *testing.T) {
 		t.Fatal(text)
 	}
 	for _, text := range []string{"while in setup", "and another"} {
-		out := e.steer(two, text)
+		out := e.steerAsRoot(two, text)
 		if out["kept"] != true || out["delivered"] != false || !strings.Contains(out["note"].(string), syncSetup) {
 			t.Fatalf("%s: %v", text, out)
 		}
@@ -687,7 +628,7 @@ func TestTeamParentMessageForAReconnectingJobIsKeptAcrossARestart(t *testing.T) 
 	e.cut("launch", "gone")
 	e.drop(one)
 	e.until("the reconnect", func() bool { _, phase := syncState(one); return phase == syncReconnecting })
-	if out := e.steer(one, "come back"); out["kept"] != true {
+	if out := e.steerAsRoot(one, "come back"); out["kept"] != true {
 		t.Fatal(out)
 	}
 	e.restart()
@@ -702,11 +643,11 @@ func TestTeamParentMessageForAReconnectingJobIsKeptAcrossARestart(t *testing.T) 
 func TestTeamParentMessageDoesNotOvertakeAKeptOne(t *testing.T) {
 	e := newTeamEnv(t)
 	two, release := e.gatedSetup("two")
-	e.steer(two, "first")
+	e.steerAsRoot(two, "first")
 	e.flag("slow-two")
 	release()
 	e.until("the first to be on its way", func() bool { return len(e.received("two")) == 1 && two.teamReachable() })
-	if out := e.steer(two, "second"); out["kept"] != true {
+	if out := e.steerAsRoot(two, "second"); out["kept"] != true {
 		t.Fatal(out)
 	}
 	if err := os.Remove(filepath.Join(e.host.Home, "slow-two")); err != nil {
@@ -721,7 +662,7 @@ func TestTeamParentMessageDoesNotOvertakeAKeptOne(t *testing.T) {
 func TestTeamSaysWhatItNeverDeliveredToACanceledJob(t *testing.T) {
 	e := newTeamEnv(t)
 	two, _ := e.gatedSetup("two")
-	e.steer(two, "you will never see this")
+	e.steerAsRoot(two, "you will never see this")
 	callTool(t, handleCancel, map[string]any{"job_id": two.ID})
 	e.final(two)
 	e.until("the warning", func() bool {
@@ -744,11 +685,7 @@ func TestTeamToolFollowsTheAccessPolicysToolCap(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			e := newTeamEnv(t)
 			if c.policy != "" {
-				file := filepath.Join(t.TempDir(), "policy.json")
-				if err := os.WriteFile(file, []byte(c.policy), 0600); err != nil {
-					t.Fatal(err)
-				}
-				t.Setenv("SUPERVISOR_POLICY_FILE", file)
+				writePolicy(t, c.policy)
 			}
 			args := map[string]any{}
 			if c.agent != nil {
@@ -790,7 +727,7 @@ func TestTeamFinishedSiblingGivesItsResultAndIsNotWoken(t *testing.T) {
 			t.Fatalf("%s = %q %v", op, text, failed)
 		}
 	}
-	if status, _ := syncState(two); status != "done" || e.started("two") != 1 || len(e.records("frames.jsonl")) != frames {
+	if status, _ := syncState(two); status != "done" || e.starts("two") != 1 || len(e.records("frames.jsonl")) != frames {
 		t.Fatalf("the sibling was woken: %s", status)
 	}
 }
@@ -953,9 +890,7 @@ func TestTeamLateAnswerArrivesAsAMessage(t *testing.T) {
 	e := newTeamEnv(t)
 	e.start("one", nil)
 	e.start("two", nil)
-	old := teamSecond
 	teamSecond = time.Millisecond
-	t.Cleanup(func() { teamSecond = old })
 	text, failed := e.call("one", map[string]any{"op": "ask", "to": "two", "message": "which?", "wait_seconds": 200})
 	if !failed || !strings.Contains(text, "No answer within") {
 		t.Fatalf("%q %v", text, failed)
@@ -1061,7 +996,7 @@ func TestTeamQuestionSurvivesTheAskersReconnectAndAHubRestart(t *testing.T) {
 			} else {
 				e.drop(one)
 			}
-			e.until("both to work again", func() bool { return e.started("one") == 2 && one.teamReachable() && two.teamReachable() })
+			e.until("both to work again", func() bool { return e.starts("one") == 2 && one.teamReachable() && two.teamReachable() })
 			if text, failed := e.call("two", map[string]any{"op": "answer", "question": question, "message": "still"}); failed {
 				t.Fatal(text)
 			}
@@ -1105,7 +1040,7 @@ func TestTeamParentsReplyAfterAHubRestartArrivesAsAMessage(t *testing.T) {
 	e.until("the delivery", func() bool { queued = globalAgents.claimQueue(parent); return len(queued) == 1 })
 	e.restart()
 	one = globalStore.get(one.ID)
-	e.until("the job to work again", func() bool { return e.started("one") == 2 && one.teamReachable() })
+	e.until("the job to work again", func() bool { return e.starts("one") == 2 && one.teamReachable() })
 	if err := globalAgents.ack(parent, queued[0].ID, "ok", "go on", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -1126,7 +1061,7 @@ func TestTeamContinuationKeepsTheFamily(t *testing.T) {
 	e.flag("end-two")
 	e.final(two)
 	_ = os.Remove(filepath.Join(e.host.Home, "end-two"))
-	_, steered := callTool(t, handleSteer, map[string]any{"job_id": two.ID, "text": "[as two] more", "mode": "follow_up", "caller_root_session_id": teamRoot})
+	steered := e.steer(two, "[as two] more", map[string]any{"mode": "follow_up", "caller_root_session_id": teamRoot})
 	next := e.job(steered)
 	e.until("the continuation", func() bool { return next.ID != two.ID && next.teamReachable() })
 	if text, failed := e.call("one", map[string]any{"op": "send", "to": two.ID, "message": "to the new one"}); failed {

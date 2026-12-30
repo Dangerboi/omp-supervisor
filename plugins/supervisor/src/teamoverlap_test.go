@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,10 +10,8 @@ import (
 )
 
 func fastOverlaps(t *testing.T) {
-	old := teamOverlapEvery
+	keepHubGlobals(t)
 	teamOverlapEvery = 30 * time.Millisecond
-	// Registered first, so it runs after the watch is gone.
-	t.Cleanup(func() { teamOverlapEvery = old })
 }
 
 // notices are the hub's messages to the named job that hold the text.
@@ -162,20 +159,15 @@ func TestTeamComparesNothingForOneJobOrJobsThatDoNotShare(t *testing.T) {
 }
 
 func TestTeamLeavesTheFolderAloneWhileAJobLands(t *testing.T) {
-	old := teamOverlapEvery
+	keepHubGlobals(t)
 	teamOverlapEvery = time.Hour
-	t.Cleanup(func() { teamOverlapEvery = old })
 	e := newTeamEnv(t)
 	parent := e.parent("aside")
 	one := e.startWith("one", "[write mine.txt]", nil)
 	e.startWith("two", "[write other.txt]", nil)
 	// A third job is really landing: its check is held.
 	gate := filepath.Join(e.host.Home, "check-done")
-	entry, _ := json.Marshal(map[string]any{e.repo: map[string]any{"enabled": true, "secret_scan": false,
-		"check": "while [ ! -e " + gate + " ]; do sleep 0.02; done"}})
-	if err := os.WriteFile(os.Getenv("SUPERVISOR_REPOS_FILE"), entry, 0600); err != nil {
-		t.Fatal(err)
-	}
+	e.configure(map[string]any{"check": "while [ ! -e " + gate + " ]; do sleep 0.02; done"})
 	third := e.startWith("third", "[write land.txt]", nil)
 	e.flag("end-third")
 	e.until("the landing", func() bool { _, phase := syncState(third); return phase == syncLanding })

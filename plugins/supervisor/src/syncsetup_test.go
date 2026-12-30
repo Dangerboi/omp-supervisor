@@ -12,17 +12,6 @@ import (
 	"unicode/utf8"
 )
 
-// configure rewrites the test repo's private entry.
-func (e *syncEnv) configure(keys map[string]any) {
-	e.t.Helper()
-	keys["enabled"], keys["secret_scan"] = true, false
-	// No check, said outright: a repository that says nothing gets a job that works one out.
-	if _, ok := keys["check"]; !ok {
-		keys["check"] = ""
-	}
-	writePrivateRepos(e.t, map[string]any{e.repo: keys})
-}
-
 func (e *syncEnv) hostFile(name, content string) string {
 	e.t.Helper()
 	path := filepath.Join(e.host.Home, name)
@@ -62,11 +51,7 @@ func TestSetupRunsBeforeTheAgentAndOnlyOnce(t *testing.T) {
 		"setup":    `echo "$GREETING" > greeting.txt; echo changed >> tracked.txt; echo run >> "$HOME/setups"; echo prepared`,
 	})
 	first := e.run("[write first.txt] [quota]")
-	e.until("the quota pause", func() bool {
-		first.mu.RLock()
-		defer first.mu.RUnlock()
-		return first.quotaPausedLocked() && first.monitorDone == nil
-	})
+	e.quotaPaused(first)
 	globalStore.resumeAfterQuota(first)
 	result := e.final(first)
 	if result["status"] != "done" {
@@ -90,10 +75,7 @@ func TestSetupRunsBeforeTheAgentAndOnlyOnce(t *testing.T) {
 
 	// The continuation keeps the saved commands and env file, whatever the config says now.
 	e.configure(map[string]any{"setup": "exit 9"})
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": first.ID, "text": "[write second.txt]"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	out := e.steer(first, "[write second.txt]")
 	next := e.job(out)
 	if result := e.final(next); result["status"] != "done" {
 		t.Fatalf("continuation: %v", result)
@@ -104,10 +86,7 @@ func TestSetupRunsBeforeTheAgentAndOnlyOnce(t *testing.T) {
 	if err := os.Remove(filepath.Join(e.host.Home, "job.env")); err != nil {
 		t.Fatal(err)
 	}
-	res, out = callTool(t, handleSteer, map[string]any{"job_id": next.ID, "text": "again"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
+	out = e.steer(next, "again")
 	result = e.final(e.job(out))
 	if report, _ := result["report"].(string); result["status"] != "error" || !strings.Contains(report, "job.env") {
 		t.Fatalf("the agent was launched without the saved env file: %v", result)
@@ -174,8 +153,6 @@ func TestSetupOutputInTheReportIsBoundedAndSanitized(t *testing.T) {
 
 func TestSetupPastItsTimeLimitIsEnded(t *testing.T) {
 	e := newSyncEnv(t)
-	old := syncSetupLimit
-	t.Cleanup(func() { syncSetupLimit = old })
 	syncSetupLimit = 2 * time.Second
 	e.configure(map[string]any{"setup": `echo marker-of-the-output; sleep 600 & echo $! > "$HOME/child"; wait`})
 	job := e.run("x")

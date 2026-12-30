@@ -14,15 +14,13 @@ import (
 func newOffloadEnv(t *testing.T) *placeEnv {
 	t.Helper()
 	e := newPlaceEnv(t)
-	oldLimit, oldAsk, oldLife, oldAgents := placeLimit, placeAskLimit, placeSlotLife, globalAgents
-	t.Cleanup(func() { placeLimit, placeAskLimit, placeSlotLife, globalAgents = oldLimit, oldAsk, oldLife, oldAgents })
 	placeLimit, placeAskLimit, globalAgents = 20*time.Second, 20*time.Second, nil
 	e.private["local"] = map[string]any{"limits": map[string]any{"agents": 1, "min_free_mb": 0, "max_cpu_percent": 100}}
-	e.entry(nil)
+	e.setEntry(nil)
 	return e
 }
 
-func (e *placeEnv) entry(extra map[string]any) {
+func (e *placeEnv) setEntry(extra map[string]any) {
 	entry := map[string]any{"enabled": true, "secret_scan": false}
 	for key, value := range extra {
 		entry[key] = value
@@ -83,7 +81,7 @@ func TestPlaceThatStaysHereAsksNoHost(t *testing.T) {
 		{"on request", map[string]any{"offload": "on_request"}, 3},
 		{"work must wait on its branch", map[string]any{"land": "branch"}, 3},
 	} {
-		e.entry(c.entry)
+		e.setEntry(c.entry)
 		machines, slots := e.place(c.n, 0, nil)
 		if strings.Join(machines, "") != "" || strings.Join(slots, "") != "" || e.ops("hello") != 0 {
 			t.Fatalf("%s: %q %q, %d hellos", c.name, machines, slots, e.ops("hello"))
@@ -93,7 +91,7 @@ func TestPlaceThatStaysHereAsksNoHost(t *testing.T) {
 
 func TestPlaceRemoteFirstMovesEverySpawnAHostTakes(t *testing.T) {
 	e := newOffloadEnv(t)
-	e.entry(map[string]any{"offload": "remote_first"})
+	e.setEntry(map[string]any{"offload": "remote_first"})
 	e.limit(1)
 	machines, _ := e.place(2, 0, nil)
 	e.expect([]string{e.host.Alias, ""}, machines)
@@ -101,7 +99,7 @@ func TestPlaceRemoteFirstMovesEverySpawnAHostTakes(t *testing.T) {
 
 func TestPlaceReservesEachSpawnUntilItsLaunch(t *testing.T) {
 	e := newOffloadEnv(t)
-	e.entry(map[string]any{"offload": "remote_first"})
+	e.setEntry(map[string]any{"offload": "remote_first"})
 	e.limit(1)
 	machines, slots := e.place(1, 0, nil)
 	e.expect([]string{e.host.Alias}, machines)
@@ -111,7 +109,7 @@ func TestPlaceReservesEachSpawnUntilItsLaunch(t *testing.T) {
 	args := e.args("[hold]")
 	args["sync"] = map[string]any{"land": "apply", "slot": slots[0]}
 	job := e.applying(args)
-	e.held(job, 1)
+	e.holding(job, 1)
 	if again, _ := e.place(1, 0, nil); again[0] != "" {
 		t.Fatalf("a running job does not count: %q", again)
 	}
@@ -123,7 +121,7 @@ func TestPlaceReservesEachSpawnUntilItsLaunch(t *testing.T) {
 
 func TestPlaceSlotOfALaunchThatNeverCameIsFreedAgain(t *testing.T) {
 	e := newOffloadEnv(t)
-	e.entry(map[string]any{"offload": "remote_first"})
+	e.setEntry(map[string]any{"offload": "remote_first"})
 	e.limit(1)
 	placeSlotLife = 100 * time.Millisecond
 	first, _ := e.place(1, 0, nil)
@@ -135,7 +133,7 @@ func TestPlaceSlotOfALaunchThatNeverCameIsFreedAgain(t *testing.T) {
 
 func TestPlaceSlotOfARefusedLaunchIsFreedAtOnce(t *testing.T) {
 	e := newOffloadEnv(t)
-	e.entry(map[string]any{"offload": "remote_first"})
+	e.setEntry(map[string]any{"offload": "remote_first"})
 	e.limit(1)
 	_, slots := e.place(1, 0, nil)
 	args := e.args("never")
@@ -189,7 +187,7 @@ func TestPlaceMovesWhenThisMachineIsLowOnMemory(t *testing.T) {
 
 func TestPlaceAnswersInTimeWhenHostsDoNot(t *testing.T) {
 	e := newOffloadEnv(t)
-	e.entry(map[string]any{"offload": "remote_first"})
+	e.setEntry(map[string]any{"offload": "remote_first"})
 	placeAskLimit = 500 * time.Millisecond
 	e.cut("hello", "hang")
 	started := time.Now()
@@ -205,12 +203,12 @@ func TestPlaceAnswersInTimeWhenHostsDoNot(t *testing.T) {
 
 func TestOffloadModeIsTheUsersToSet(t *testing.T) {
 	e := newOffloadEnv(t)
-	e.entry(map[string]any{"offload": "sometimes"})
+	e.setEntry(map[string]any{"offload": "sometimes"})
 	res, out := callTool(t, handlePlace, map[string]any{"cwd": e.repo, "spawns": []any{map[string]any{}}})
 	if !res.IsError || !strings.Contains(out["__error_text"].(string), `"offload"`) {
 		t.Fatalf("place: %v", out)
 	}
-	e.entry(nil)
+	e.setEntry(nil)
 	writeRepoFile(t, e.repo, ".omp-supervisor.json", `{"offload": "remote_first"}`)
 	commitAll(t, e.repo, "config")
 	if res, out := callTool(t, handlePlace, map[string]any{"cwd": e.repo, "spawns": []any{map[string]any{}, map[string]any{}}}); !res.IsError || !strings.Contains(out["__error_text"].(string), "committed") {
@@ -246,11 +244,11 @@ func placedOn(out map[string]any) string {
 
 func TestPlaceAsksNoHostUntilTheCallerSaysItWaits(t *testing.T) {
 	e := newOffloadEnv(t)
-	e.entry(map[string]any{"offload": "remote_first"})
+	e.setEntry(map[string]any{"offload": "remote_first"})
 	if out := e.askHosts(false, ""); out["ask_hosts"] != true || placedOn(out) != "" || e.ops("hello") != 0 {
 		t.Fatalf("%v, %d hellos", out, e.ops("hello"))
 	}
-	e.entry(nil)
+	e.setEntry(nil)
 	if out := e.askHosts(false, ""); out["ask_hosts"] == true || placedOn(out) != "" {
 		t.Fatalf("a spawn with room here: %v", out)
 	}
@@ -258,7 +256,7 @@ func TestPlaceAsksNoHostUntilTheCallerSaysItWaits(t *testing.T) {
 
 func TestPlaceTakesWhatAHostSaidAWhileAgo(t *testing.T) {
 	e := newOffloadEnv(t)
-	e.entry(map[string]any{"offload": "remote_first"})
+	e.setEntry(map[string]any{"offload": "remote_first"})
 	asked := func() map[string]int {
 		counts := map[string]int{}
 		for _, op := range []string{"hello", "host_load", "sync_have", "model_access"} {
@@ -280,7 +278,7 @@ func TestPlaceTakesWhatAHostSaidAWhileAgo(t *testing.T) {
 
 func TestPlaceGoesByEachSpawnsOwnModel(t *testing.T) {
 	e := newOffloadEnv(t)
-	e.entry(map[string]any{"offload": "remote_first"})
+	e.setEntry(map[string]any{"offload": "remote_first"})
 	e.addHost("other", nil, "openai/only-there")
 	if got := placedOn(e.askHosts(true, placeModel, "openai/only-there", "openai/nowhere")); got != e.host.Alias+",other," {
 		t.Fatalf("placed %q", got)
@@ -298,7 +296,7 @@ func TestPlaceMeasuresThisMachineAlsoWhileSpawnsStay(t *testing.T) {
 
 func TestCommittedLandBranchKeepsSpawnsHereAndRefusesApply(t *testing.T) {
 	e := newOffloadEnv(t)
-	e.entry(map[string]any{"offload": "remote_first"})
+	e.setEntry(map[string]any{"offload": "remote_first"})
 	writeRepoFile(t, e.repo, ".omp-supervisor.json", `{"land": "branch"}`)
 	commitAll(t, e.repo, "config")
 	out := e.askHosts(true, "")
@@ -312,7 +310,7 @@ func TestCommittedLandBranchKeepsSpawnsHereAndRefusesApply(t *testing.T) {
 
 func TestPlaceSlotOfALaunchRefusedAtTheDoorIsFreedAtOnce(t *testing.T) {
 	e := newOffloadEnv(t)
-	e.entry(map[string]any{"offload": "remote_first"})
+	e.setEntry(map[string]any{"offload": "remote_first"})
 	e.limit(1)
 	_, slots := e.place(1, 0, nil)
 	args := e.args("never")

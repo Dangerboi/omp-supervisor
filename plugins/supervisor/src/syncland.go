@@ -32,11 +32,6 @@ const (
 	landLockWait = 20 * time.Second
 )
 
-var (
-	// landMoved is where a test stands between the move of the branch and the end of the job.
-	landMoved = func() {}
-)
-
 // landState is guarded by the job's mu.
 type landState struct {
 	State       string `json:"state"`
@@ -504,7 +499,7 @@ func (s *JobStore) moveLanding(ctx context.Context, j *Job, t *target, commit st
 		log.Printf("job %s: its work is on %s although the move failed: %v", j.ID, t.Branch, err)
 	}
 	s.warnUnclean(moveCtx, j, t, commit)
-	landMoved()
+	syncStep("moved")
 	return landOutcome{landed: true, commit: commit, verified: verified, hooksChanged: hooksChanged}, false
 }
 

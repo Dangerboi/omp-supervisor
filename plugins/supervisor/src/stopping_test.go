@@ -64,7 +64,7 @@ func TestAStoppingHubStartsNoCronRun(t *testing.T) {
 func TestAStoppingHubKeepsAHeldJobWaiting(t *testing.T) {
 	e := newHoldEnv(t)
 	e.down()
-	job, _ := e.held(e.host.Alias, nil)
+	job, _ := e.launchHeld(e.host.Alias, nil)
 	stopHub(t)
 	e.up()
 	time.Sleep(5 * holdRetryDelayMax)

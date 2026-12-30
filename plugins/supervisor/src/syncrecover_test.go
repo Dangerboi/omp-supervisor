@@ -71,11 +71,7 @@ func TestQuotaResumeCutOffBeforeOmpIsReadyKeepsItsPrompt(t *testing.T) {
 		return !reset.IsZero()
 	})
 	e.lose("")
-	e.until("the quota pause", func() bool {
-		job.mu.RLock()
-		defer job.mu.RUnlock()
-		return job.quotaPausedLocked() && job.monitorDone == nil
-	})
+	e.quotaPaused(job)
 	e.flag("no-ready")
 	globalStore.resumeAfterQuota(job)
 	e.until("the resumed omp", func() bool { return len(e.omps()) == 2 })
@@ -166,7 +162,7 @@ func TestCollectingRetriesWhatCanChange(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newSyncEnv(t)
 			job := e.run("[write kept.txt] [hold]")
-			e.held(job, 1)
+			e.holding(job, 1)
 			lock := filepath.Join(e.repo, ".git", "refs", "heads", "supervisor", job.ID+".lock")
 			if name == "a ref is locked here" {
 				writeRepoFile(t, e.repo, ".git/refs/heads/supervisor/"+job.ID+".lock", "")
@@ -278,7 +274,7 @@ func TestBusyEndsInAnErrorAtTheReconnectLimit(t *testing.T) {
 func TestFirstStartOutlastsADropAndABusyHost(t *testing.T) {
 	t.Run("the agent's prompt is cut off", func(t *testing.T) {
 		e := newSyncEnv(t)
-		runAgentOmp(t, e, syncFakeOmp)
+		runAgentOmp(t, e)
 		e.configure(map[string]any{"setup": "true"})
 		e.cut("agent_prompt", "connection refused")
 		job := startAgentJob(t, e, agentLaunch(e, "hello", map[string]any{"name": "helper", "system_prompt": "p", "model": accessTask}))
@@ -304,8 +300,7 @@ func TestFirstStartOutlastsADropAndABusyHost(t *testing.T) {
 }
 
 func TestQuotaResumeThatCannotReachTheHostReconnects(t *testing.T) {
-	old, delay := syncReconnectDelay, syncReconnectDelayMax
-	t.Cleanup(func() { syncReconnectDelay, syncReconnectDelayMax = old, delay })
+	keepHubGlobals(t)
 	syncReconnectDelay, syncReconnectDelayMax = 20*time.Millisecond, 50*time.Millisecond
 	// The op that fails is the first one the resume sends to the host.
 	for name, c := range map[string]struct {
@@ -319,7 +314,7 @@ func TestQuotaResumeThatCannotReachTheHostReconnects(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newSyncEnv(t)
-			runAgentOmp(t, e, syncFakeOmp)
+			runAgentOmp(t, e)
 			prompt := "[quota]"
 			if c.continued {
 				prompt = "hello"
@@ -331,17 +326,10 @@ func TestQuotaResumeThatCannotReachTheHostReconnects(t *testing.T) {
 			job := startAgentJob(t, e, args)
 			if c.continued {
 				e.final(job)
-				res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[quota]"})
-				if res.IsError {
-					t.Fatalf("steer: %v", out)
-				}
+				out := e.steer(job, "[quota]")
 				job = e.job(out)
 			}
-			e.until("the quota pause", func() bool {
-				job.mu.RLock()
-				defer job.mu.RUnlock()
-				return job.quotaPausedLocked() && job.monitorDone == nil
-			})
+			e.quotaPaused(job)
 			e.cut(c.cut, "connection refused")
 			e.cut("job_state", "connection refused")
 			globalStore.resumeAfterQuota(job)
@@ -379,7 +367,7 @@ func TestFirstLaunchThatDropsReconnectsAndRunsTheTask(t *testing.T) {
 
 func TestPhaseIsNotWorkingBeforeOmpGetsItsLaunch(t *testing.T) {
 	e := newSyncEnv(t)
-	runAgentOmp(t, e, syncFakeOmp)
+	runAgentOmp(t, e)
 	e.cut("agent_prompt", "hang")
 	job := startAgentJob(t, e, agentLaunch(e, "hello", map[string]any{"name": "helper", "system_prompt": "p", "model": accessTask}))
 	e.until("the prompt to hang", func() bool { return e.hung("agent_prompt") > 0 })
@@ -396,7 +384,7 @@ func TestPhaseIsNotWorkingBeforeOmpGetsItsLaunch(t *testing.T) {
 
 func TestJobWhoseOmpSavedNoSessionCannotBeContinued(t *testing.T) {
 	t.Run("never started", func(t *testing.T) {
-		e := newAccessEnv(t, newSyncEnv(t), reconnectFakeOmp, nil)
+		e := newAccessEnv(t, newSyncEnv(t), nil)
 		if err := os.WriteFile(filepath.Join(e.host.Dir, "refuse-forward"), nil, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -484,8 +472,6 @@ func TestRecoveredSyncedJobKeepsNoProcessID(t *testing.T) {
 
 func TestOmpThatStopsAnsweringIsNotReportedDone(t *testing.T) {
 	e := newReconnectEnv(t)
-	ack := rpcAckTimeout
-	t.Cleanup(func() { rpcAckTimeout = ack })
 	rpcAckTimeout = 300 * time.Millisecond
 	withShortRPCTimers(t, 5*time.Second, time.Second, 0)
 	job := e.run("[write kept.txt] [hold]")
@@ -597,8 +583,6 @@ func TestLandingOutlastsAHostThatIsAwayForAMoment(t *testing.T) {
 }
 
 func TestRemovedMachineEndsTheReconnect(t *testing.T) {
-	gone := syncGoneLimit
-	t.Cleanup(func() { syncGoneLimit = gone })
 	e := newReconnectEnv(t)
 	syncGoneLimit = 300 * time.Millisecond
 	job := e.run("[hold]")

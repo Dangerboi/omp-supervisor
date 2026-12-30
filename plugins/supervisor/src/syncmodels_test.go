@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,60 +22,6 @@ const (
 	accessModel = "anthropic/claude-haiku-5-5"
 	accessTask  = "openai/gpt-test"
 )
-
-// accessFakeOmpHead makes a fake omp of a host answer `models --json` from its home, and load the
-// extension a gateway launch passes with -e the way omp does, recording what the launch gave it.
-const accessFakeOmpHead = `#!/usr/bin/env node
-(() => {
-  const fs = require("fs"), path = require("path"), args = process.argv.slice(2);
-  if (args[0] === "models") {
-    let listed = [];
-    try { listed = JSON.parse(fs.readFileSync(path.join(process.env.HOME, "host-models"), "utf8")); } catch {}
-    process.stdout.write(JSON.stringify({ models: listed.map(selector => ({ selector })) }));
-    process.exit(0);
-  }
-  if (!args.includes("--mode=rpc")) return;
-  const flag = args.find(arg => arg.startsWith("--config="));
-  const launch = { args, token: process.env.OMP_SUPERVISOR_GATEWAY_TOKEN || "", providers: {},
-    config: flag ? JSON.parse(fs.readFileSync(flag.slice(9), "utf8")) : null };
-  const record = () => fs.appendFileSync(RECORD, JSON.stringify(launch) + "\n");
-  const at = args.indexOf("-e");
-  if (at < 0) return record();
-  import(args[at + 1]).then(async ({ default: extension }) => {
-    const handlers = {};
-    extension({ registerProvider: (name, config) => launch.providers[name] = { baseUrl: config.baseUrl, apiKey: config.apiKey, transport: config.transport },
-      on: (event, handler) => handlers[event] = handler, setModel: async () => true });
-    record();
-    await handlers.session_start({}, { model: undefined, modelRegistry: { getAll: () => [], find: () => undefined } });
-  });
-})();
-`
-
-// accessSSH records its arguments, allocates a port for a remote forward or refuses it as ssh does,
-// and hands the connection to the fake ssh it stands in front of.
-const accessSSH = `#!/usr/bin/env node
-const fs = require("fs"), path = require("path"), cp = require("child_process");
-const dir = DIR, args = process.argv.slice(2);
-fs.appendFileSync(path.join(dir, "args.jsonl"), JSON.stringify(args) + "\n");
-const at = args.indexOf("-R");
-if (at >= 0 && fs.existsSync(path.join(dir, "mute-forward"))) {
-  fs.writeFileSync(path.join(dir, "hung-forward"), String(process.pid));
-  // A helper that keeps stderr open makes the start go on for a while after this ssh is killed.
-  if (fs.readFileSync(path.join(dir, "mute-forward"), "utf8") === "linger")
-    require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 4000)"], { detached: true, stdio: ["ignore", "ignore", "inherit"] }).unref();
-  return setInterval(() => {}, 1000);
-}
-if (at >= 0) {
-  if (fs.existsSync(path.join(dir, "refuse-forward"))) {
-    process.stderr.write("Error: remote port forwarding failed for listen port 0\r\n");
-    process.exit(255);
-  }
-  const port = 40000 + fs.readFileSync(path.join(dir, "args.jsonl"), "utf8").split("\n").length;
-  process.stderr.write("Allocated port " + port + " for remote forward to " + args[at + 1].slice(2) + "\r\n");
-}
-const child = cp.spawn(path.join(dir, "ssh.behind"), args, { stdio: "inherit" });
-child.on("exit", code => process.exit(code ?? 1));
-`
 
 type accessLaunch struct {
 	Args      []string                     `json:"args"`
@@ -100,54 +45,25 @@ type accessEnv struct {
 
 // newAccessEnv gives env's hub the given roles, a login for accessModel and accessTask, a fake
 // gateway and a host whose omp has a login for the listed models.
-func newAccessEnv(t *testing.T, env *syncEnv, fake string, roles map[string]string, hostModels ...string) accessEnv {
+func newAccessEnv(t *testing.T, env *syncEnv, roles map[string]string, hostModels ...string) accessEnv {
 	t.Helper()
 	fixture := newGatewayFixture(t)
-
-	oldLoad, oldGateway := loadMachineModels, globalModelGateway
-	machineModelsMu.Lock()
-	machineModelsCache = map[string]machineModelsEntry{}
-	machineModelsMu.Unlock()
 	loadMachineModels = func(context.Context, *remoteMachine, bool) (machineModels, error) {
 		return machineModels{Roles: roles, FallbackChains: map[string][]string{}, Catalog: []ompModel{
 			{Provider: "anthropic", ID: "claude-haiku-5-5", Selector: accessModel},
 			{Provider: "openai", ID: "gpt-test", Selector: accessTask},
 		}}, nil
 	}
+	forgetModels()
 	globalModelGateway = fixture.gateway(t)
+	// The jobs end before the gateway fixture's own cleanups take their servers away.
 	t.Cleanup(func() {
 		env.drain()
 		env.awaitTasks()
-		loadMachineModels, globalModelGateway = oldLoad, oldGateway
-		machineModelsMu.Lock()
-		machineModelsCache = map[string]machineModelsEntry{}
-		machineModelsMu.Unlock()
 	})
-
-	e := accessEnv{env, fixture}
-	record, _ := json.Marshal(filepath.Join(e.host.Dir, "launches.jsonl"))
-	head := strings.Replace(accessFakeOmpHead, "RECORD", string(record), 1)
-	omp := filepath.Join(t.TempDir(), "omp")
-	writeFake(t, omp, head+strings.TrimPrefix(fake, "#!/usr/bin/env node\n"))
-	host := filepath.Join(e.host.Dir, "ssh.real")
-	script, err := os.ReadFile(host)
-	if err != nil {
-		t.Fatal(err)
-	}
-	script = regexp.MustCompile(`'OMP_BIN=[^']*'`).ReplaceAllLiteral(script, []byte(shellQuote("OMP_BIN="+omp)))
-	if err := os.WriteFile(host, script, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(filepath.Join(e.host.Dir, "ssh"), filepath.Join(e.host.Dir, "ssh.behind")); err != nil {
-		t.Fatal(err)
-	}
-	dir, _ := json.Marshal(e.host.Dir)
-	writeFake(t, filepath.Join(e.host.Dir, "ssh"), strings.Replace(accessSSH, "DIR", string(dir), 1))
 	listed, _ := json.Marshal(append([]string{}, hostModels...))
-	if err := os.WriteFile(filepath.Join(e.host.Home, "host-models"), listed, 0600); err != nil {
-		t.Fatal(err)
-	}
-	return e
+	env.hostFile("host-models", string(listed))
+	return accessEnv{env, fixture}
 }
 
 func jsonLines[T any](t *testing.T, path string) []T {
@@ -167,7 +83,7 @@ func jsonLines[T any](t *testing.T, path string) []T {
 }
 
 func (e accessEnv) launches() []accessLaunch {
-	return jsonLines[accessLaunch](e.t, filepath.Join(e.host.Dir, "launches.jsonl"))
+	return jsonLines[accessLaunch](e.t, filepath.Join(filepath.Dir(e.omp), "launches.jsonl"))
 }
 
 // forwards returns the -R argument of each ssh that asked for one.
@@ -241,7 +157,7 @@ func noFileHolds(t *testing.T, secret string, roots ...string) {
 
 func TestSyncedJobRunsOnTheHostsOwnLogin(t *testing.T) {
 	roles := map[string]string{"smol": accessModel + ":low", "task": accessTask, "web": "web/parallel"}
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, roles, accessModel)
+	e := newAccessEnv(t, newSyncEnv(t), roles, accessModel)
 
 	refused, receipt := e.runModel("hello", "@smol")
 	if refused || receipt["model"] != accessModel {
@@ -269,7 +185,7 @@ func TestSyncedJobRunsOnTheHostsOwnLogin(t *testing.T) {
 
 func TestSyncedJobReachesItsModelThroughTheGateway(t *testing.T) {
 	roles := map[string]string{"default": accessModel, "task": accessTask, "slow": "nologin/model"}
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, roles)
+	e := newAccessEnv(t, newSyncEnv(t), roles)
 
 	job := e.start("hello", "")
 	result := e.final(job)
@@ -317,11 +233,11 @@ func TestSyncedJobReachesItsModelThroughTheGateway(t *testing.T) {
 }
 
 func TestTwoGatewayJobsEachGetTheirOwnPortAndToken(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	e := newAccessEnv(t, newSyncEnv(t), nil)
 	first := e.start("[hold]", accessModel)
-	e.held(first, 1)
+	e.holding(first, 1)
 	second := e.start("[hold]", accessModel)
-	e.held(second, 2)
+	e.holding(second, 2)
 
 	launches := e.launches()
 	if len(launches) != 2 || launches[0].Token == launches[1].Token || launches[0].Providers["anthropic"]["baseUrl"] == launches[1].Providers["anthropic"]["baseUrl"] {
@@ -340,7 +256,7 @@ func TestTwoGatewayJobsEachGetTheirOwnPortAndToken(t *testing.T) {
 }
 
 func TestSyncIsRefusedWhenNeitherSideHasALogin(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	e := newAccessEnv(t, newSyncEnv(t), nil)
 	writeRepoFile(t, e.repo, "dirty.txt", "not committed\n")
 
 	refused, receipt := e.runModel("hello", "nologin/model")
@@ -360,7 +276,7 @@ func TestSyncIsRefusedWhenNeitherSideHasALogin(t *testing.T) {
 }
 
 func TestRefusedForwardNamesTheSshdSetting(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	e := newAccessEnv(t, newSyncEnv(t), nil)
 	if err := os.WriteFile(filepath.Join(e.host.Dir, "refuse-forward"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +294,7 @@ func TestRefusedForwardNamesTheSshdSetting(t *testing.T) {
 
 func TestResumedGatewayJobGetsNewAccess(t *testing.T) {
 	base := newReconnectEnv(t)
-	e := newAccessEnv(t, base.syncEnv, reconnectFakeOmp, nil)
+	e := newAccessEnv(t, base.syncEnv, nil)
 	job := e.start("[hold]", accessModel)
 	base.ready(job, 1)
 	base.lose("")
@@ -408,9 +324,7 @@ func TestHubStartDropsTheAccessOfJobsThatAreOver(t *testing.T) {
 	acquireGateway(t, earlier, "job_unknown")
 	earlier.Close()
 
-	old := globalModelGateway
 	globalModelGateway = fixture.gateway(t)
-	t.Cleanup(func() { globalModelGateway = old })
 	globalStore.add(&Job{ID: "job_live", Status: "running"})
 	globalStore.add(&Job{ID: "job_done", Status: "done"})
 	pruneModelGateway(globalStore)
@@ -464,7 +378,7 @@ func TestForwardStderrFindsThePortAndKeepsTheLog(t *testing.T) {
 
 func TestSyncedModelMustPassTheRulesOfTheCaller(t *testing.T) {
 	roles := map[string]string{"default": accessTask, "smol": accessModel, "task": accessTask}
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, roles)
+	e := newAccessEnv(t, newSyncEnv(t), roles)
 	target, err := resolveRemoteMachine(e.host.Alias)
 	if err != nil {
 		t.Fatal(err)
@@ -492,7 +406,7 @@ func TestSyncedModelMustPassTheRulesOfTheCaller(t *testing.T) {
 }
 
 func TestCancelWhileWaitingForThePortEndsTheStart(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	e := newAccessEnv(t, newSyncEnv(t), nil)
 	mute := filepath.Join(e.host.Dir, "mute-forward")
 	if err := os.WriteFile(mute, nil, 0600); err != nil {
 		t.Fatal(err)
@@ -530,16 +444,6 @@ func (e accessEnv) mutedPid() int {
 	return pid
 }
 
-// quotaPaused waits until the job waits for its quota and its worker is gone.
-func (e accessEnv) quotaPaused(job *Job) {
-	e.t.Helper()
-	e.until("the quota pause", func() bool {
-		job.mu.RLock()
-		defer job.mu.RUnlock()
-		return job.quotaPausedLocked() && job.monitorDone == nil
-	})
-}
-
 func (e accessEnv) ownAccess(n int) {
 	e.t.Helper()
 	launches := e.launches()
@@ -557,7 +461,7 @@ func (e accessEnv) ownAccess(n int) {
 }
 
 func TestQuotaResumeGetsNewAccess(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	e := newAccessEnv(t, newSyncEnv(t), nil)
 	job := e.start("[quota]", accessModel)
 	e.quotaPaused(job)
 	globalStore.resumeAfterQuota(job)
@@ -568,7 +472,7 @@ func TestQuotaResumeGetsNewAccess(t *testing.T) {
 }
 
 func TestCancelDuringAQuotaResumeEndsItsStart(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	e := newAccessEnv(t, newSyncEnv(t), nil)
 	job := e.start("[quota]", accessModel)
 	e.quotaPaused(job)
 	if err := os.WriteFile(filepath.Join(e.host.Dir, "mute-forward"), nil, 0600); err != nil {
@@ -594,7 +498,7 @@ func TestCancelDuringAQuotaResumeEndsItsStart(t *testing.T) {
 }
 
 func TestACancelDuringAQuotaResumeCollectsOnlyAfterItsStartEnded(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	e := newAccessEnv(t, newSyncEnv(t), nil)
 	job := e.start("[quota]", accessModel)
 	e.quotaPaused(job)
 	if err := os.WriteFile(filepath.Join(e.host.Dir, "mute-forward"), []byte("linger"), 0600); err != nil {
@@ -623,11 +527,11 @@ func TestACancelDuringAQuotaResumeCollectsOnlyAfterItsStartEnded(t *testing.T) {
 }
 
 func TestContinuationGetsNewAccess(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	e := newAccessEnv(t, newSyncEnv(t), nil)
 	first := e.start("hello", accessModel)
 	e.final(first)
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": first.ID, "text": "again"})
-	if res.IsError || out["continued"] != true {
+	out := e.steer(first, "again")
+	if out["continued"] != true {
 		t.Fatalf("steer: %v", out)
 	}
 	if result := e.final(e.job(out)); result["status"] != "done" {
@@ -637,7 +541,7 @@ func TestContinuationGetsNewAccess(t *testing.T) {
 }
 
 func TestTheTokenAnAgentPrintsReachesNothingOfTheHub(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	e := newAccessEnv(t, newSyncEnv(t), nil)
 	job := e.start("[env]", accessModel)
 	result := e.final(job)
 	e.awaitTasks()
@@ -690,8 +594,8 @@ type steered struct {
 	out     map[string]any
 }
 
-// steer sends a message to a job from a goroutine of its own.
-func (e accessEnv) steer(jobID string) <-chan steered {
+// steerAside sends a message to a job from a goroutine of its own.
+func (e accessEnv) steerAside(jobID string) <-chan steered {
 	answer := make(chan steered, 1)
 	go func() {
 		res, out := callTool(e.t, handleSteer, map[string]any{"job_id": jobID, "text": "again"})
@@ -717,15 +621,15 @@ func (e accessEnv) soon(answer <-chan steered, what string) steered {
 }
 
 func TestAGatewayContinuationStartsWithoutHoldingUpOthers(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	e := newAccessEnv(t, newSyncEnv(t), nil)
 	first := e.start("hello", accessModel)
 	e.final(first)
 	plain := e.finishedPlain()
 	e.muteForward()
 
-	gateway := e.steer(first.ID)
+	gateway := e.steerAside(first.ID)
 	e.until("ssh to be asked for the forward", func() bool { return e.mutedPid() > 0 })
-	other := e.soon(e.steer(plain.ID), "the continuation of a job without sync waited for the gateway job's")
+	other := e.soon(e.steerAside(plain.ID), "the continuation of a job without sync waited for the gateway job's")
 	if other.refused || other.out["continued"] != true {
 		t.Fatalf("plain continuation: %v", other.out)
 	}
@@ -750,7 +654,7 @@ func TestAGatewayContinuationStartsWithoutHoldingUpOthers(t *testing.T) {
 }
 
 func TestTwoContinuationsAtOnceGiveOneJob(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	e := newAccessEnv(t, newSyncEnv(t), nil)
 	first := e.start("hello", accessModel)
 	e.final(first)
 	e.muteForward()
@@ -761,7 +665,7 @@ func TestTwoContinuationsAtOnceGiveOneJob(t *testing.T) {
 	}
 	before := count()
 
-	a, b := e.steer(first.ID), e.steer(first.ID)
+	a, b := e.steerAside(first.ID), e.steerAside(first.ID)
 	one := e.soon(a, "a continuation did not answer")
 	two := e.soon(b, "a continuation did not answer")
 	if one.out["kept"] == true {
@@ -778,7 +682,7 @@ func TestTwoContinuationsAtOnceGiveOneJob(t *testing.T) {
 }
 
 func TestAQuotaResumeStartsWithoutHoldingUpOthers(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	e := newAccessEnv(t, newSyncEnv(t), nil)
 	job := e.start("[quota]", accessModel)
 	e.quotaPaused(job)
 	plain := e.finishedPlain()
@@ -794,7 +698,7 @@ func TestAQuotaResumeStartsWithoutHoldingUpOthers(t *testing.T) {
 	first := resume()
 	e.until("ssh to be asked for the forward", func() bool { return e.mutedPid() > 0 })
 
-	other := e.soon(e.steer(plain.ID), "the continuation of a job without sync waited for the quota resume")
+	other := e.soon(e.steerAside(plain.ID), "the continuation of a job without sync waited for the quota resume")
 	if other.refused {
 		t.Fatalf("plain continuation: %v", other.out)
 	}
@@ -809,9 +713,7 @@ func TestAQuotaResumeStartsWithoutHoldingUpOthers(t *testing.T) {
 
 // catalogs gives the hub and the host of e their own omp models answers.
 func (e accessEnv) catalogs(hub machineModels, host ...string) {
-	machineModelsMu.Lock()
-	machineModelsCache = map[string]machineModelsEntry{}
-	machineModelsMu.Unlock()
+	forgetModels()
 	loadMachineModels = func(_ context.Context, target *remoteMachine, _ bool) (machineModels, error) {
 		if target == nil {
 			return hub, nil
@@ -827,7 +729,7 @@ func (e accessEnv) catalogs(hub machineModels, host ...string) {
 func TestNoModelAnywhereNeedsAHostThatListsOne(t *testing.T) {
 	for name, listed := range map[string][]string{"a host with models": {accessModel}, "a host with none": nil} {
 		t.Run(name, func(t *testing.T) {
-			e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil, listed...)
+			e := newAccessEnv(t, newSyncEnv(t), nil, listed...)
 			e.catalogs(machineModels{}, listed...)
 
 			refused, receipt := e.runModel("hello", "")
@@ -853,7 +755,7 @@ func TestNoModelAnywhereNeedsAHostThatListsOne(t *testing.T) {
 }
 
 func TestTheHostsRolesDoNotPickTheModelOfASyncedJob(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, map[string]string{"task": accessModel}, accessModel, accessTask)
+	e := newAccessEnv(t, newSyncEnv(t), map[string]string{"task": accessModel}, accessModel, accessTask)
 	target, err := resolveRemoteMachine(e.host.Alias)
 	if err != nil {
 		t.Fatal(err)
@@ -869,7 +771,7 @@ func TestTheHostsRolesDoNotPickTheModelOfASyncedJob(t *testing.T) {
 
 func TestAHostWithItsOwnLoginGetsThisMachinesFallbackChains(t *testing.T) {
 	roles := map[string]string{"default": accessModel}
-	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, roles, accessModel, accessTask)
+	e := newAccessEnv(t, newSyncEnv(t), roles, accessModel, accessTask)
 	hub := machineModels{Roles: roles, FallbackChains: map[string][]string{"default": {accessTask, "nologin/model"}}, Catalog: []ompModel{
 		{Selector: accessModel}, {Selector: accessTask}, {Selector: "nologin/model"},
 	}}

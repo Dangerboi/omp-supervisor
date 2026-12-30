@@ -258,10 +258,9 @@ func TestScanTimeLimitEndsTheScannerAndWhatItStarted(t *testing.T) {
 	e := scanEnv(t, nil)
 	pidFile := filepath.Join(t.TempDir(), "child")
 	fakeGitleaks(t, "sleep 60 &\necho $! > "+shellQuote(pidFile)+"\nwait")
-	old := syncScanLimit
 	// Long enough for the script to record its child first.
+	keepHubGlobals(t)
 	syncScanLimit = 2 * time.Second
-	t.Cleanup(func() { syncScanLimit = old })
 
 	wantText(t, e.refused(e.args("go")), "did not finish", "SUPERVISOR_GITLEAKS", `"secret_scan": false`)
 

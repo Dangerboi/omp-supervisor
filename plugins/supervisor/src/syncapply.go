@@ -210,7 +210,7 @@ func (s *JobStore) applyToFolder(ctx context.Context, j *Job, root, tip string, 
 		return landWait("the combined files could not be kept: %v", err), false
 	}
 
-	landStep("merged")
+	syncStep("merged")
 	// A session that has not looked for a while gets the time to, before a cancel is too late and
 	// before the folder is locked.
 	j.mu.RLock()
@@ -238,14 +238,14 @@ func (s *JobStore) applyToFolder(ctx context.Context, j *Job, root, tip string, 
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), landMoveLimit)
 	defer cancel()
-	landStep("saved")
+	syncStep("saved")
 	release, err := holdIndex(writeCtx, root, j.ID)
 	if err != nil {
 		unmoved()
 		return landWait("%s cannot take the change: %v", root, err), false
 	}
 	defer release()
-	landStep("apply")
+	syncStep("apply")
 	edited, err := editedSince(writeCtx, root, env, changed)
 	if err != nil {
 		unmoved()
@@ -268,7 +268,7 @@ func (s *JobStore) applyToFolder(ctx context.Context, j *Job, root, tip string, 
 		unmoved()
 		return landWait("%s, so nothing was changed in %s", why, root), false
 	}
-	landStep("write")
+	syncStep("write")
 	if err := readTree(writeCtx, root, env, tip, after); err != nil {
 		written, partial, cause := failedWrite(writeCtx, root, tip, after, changed, err)
 		if !partial {
@@ -277,7 +277,7 @@ func (s *JobStore) applyToFolder(ctx context.Context, j *Job, root, tip string, 
 		}
 		return partialApply(writeCtx, root, tip, after, written, cause), false
 	}
-	landStep("applied")
+	syncStep("applied")
 	return appliedOutcome(writeCtx, root, env, tip, after), false
 }
 

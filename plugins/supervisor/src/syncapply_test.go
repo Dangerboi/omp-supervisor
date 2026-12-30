@@ -31,7 +31,7 @@ func (e *syncEnv) applying(args map[string]any) *Job {
 func (e *syncEnv) atWork(prompt string) *Job {
 	e.t.Helper()
 	job := e.applying(e.applyArgs(prompt + " [hold]"))
-	e.held(job, 1)
+	e.holding(job, 1)
 	return job
 }
 
@@ -205,17 +205,12 @@ func TestAnEditBetweenSnapshotAndWriteStartsTheApplyOver(t *testing.T) {
 	commitAll(t, e.repo, "start")
 	job := e.atWork("")
 	writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", lines(map[int]string{2: "the job's"}))
-	old := landStep
 	writes := 0
-	landStep = func(step string) {
-		if step != "apply" {
-			return
-		}
+	onStep(t, "apply", func() {
 		if writes++; writes == 1 {
 			writeRepoFile(t, e.repo, "both.txt", lines(map[int]string{10: "late"}))
 		}
-	}
-	t.Cleanup(func() { landStep = old })
+	})
 	e.release(job)
 
 	e.lands(job)
@@ -229,12 +224,11 @@ func TestTwoAppliedJobsOfOneFolderGoOneAfterTheOther(t *testing.T) {
 	writeRepoFile(t, e.repo, "both.txt", lines(nil))
 	commitAll(t, e.repo, "start")
 	first, second := e.atWork(""), e.applying(e.applyArgs("[hold]"))
-	e.held(second, 2)
+	e.holding(second, 2)
 	writeRepoFile(t, e.hostCheckout(first.ID), "both.txt", lines(map[int]string{2: "first"}))
 	writeRepoFile(t, e.hostCheckout(second.ID), "both.txt", lines(map[int]string{10: "second"}))
 	var inside, most int
-	old := landStep
-	landStep = func(step string) {
+	syncStep = func(step string) {
 		switch step {
 		case "apply":
 			inside++
@@ -244,7 +238,6 @@ func TestTwoAppliedJobsOfOneFolderGoOneAfterTheOther(t *testing.T) {
 			inside--
 		}
 	}
-	t.Cleanup(func() { landStep = old })
 	e.release(first)
 	e.release(second)
 	e.lands(first)
@@ -255,7 +248,7 @@ func TestTwoAppliedJobsOfOneFolderGoOneAfterTheOther(t *testing.T) {
 }
 
 func TestApplyConflictWritesNothingUntilTheAuthorSolvesIt(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, "both.txt", "one\n")
 	commitAll(t, e.repo, "start")
 	// What the repair's checkout holds: the folder as it is now, uncommitted edits and new files too.
@@ -267,14 +260,10 @@ printf "the parent's\nthe job's\n" > both.txt`)
 	writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", "the job's\n")
 	writeRepoFile(t, e.repo, "both.txt", "the parent's\n")
 	writeRepoFile(t, e.repo, "untracked.txt", "new in the folder\n")
-	old := landStep
 	var before string
-	landStep = func(step string) {
-		if step == "apply" {
-			before = e.read("both.txt")
-		}
-	}
-	t.Cleanup(func() { landStep = old })
+	onStep(t, "apply", func() {
+		before = e.read("both.txt")
+	})
 	e.release(job)
 
 	result := e.lands(job)
@@ -298,7 +287,7 @@ printf "the parent's\nthe job's\n" > both.txt`)
 }
 
 func TestApplyConflictLeftUnsolvedLeavesTheFolderAlone(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, "both.txt", "one\n")
 	writeRepoFile(t, e.repo, "free.txt", "one\n")
 	commitAll(t, e.repo, "start")
@@ -321,8 +310,7 @@ func TestApplyConflictLeftUnsolvedLeavesTheFolderAlone(t *testing.T) {
 }
 
 func TestAttachedWorkIsAppliedOnlyWhileItsSessionReads(t *testing.T) {
-	old, fresh := applyWatchWait, applyWatchFresh
-	t.Cleanup(func() { applyWatchWait, applyWatchFresh = old, fresh })
+	keepHubGlobals(t)
 	applyWatchWait, applyWatchFresh = time.Second, 500*time.Millisecond
 	read := func(t *testing.T, job *Job, session string, gone bool) {
 		t.Helper()
@@ -334,7 +322,7 @@ func TestAttachedWorkIsAppliedOnlyWhileItsSessionReads(t *testing.T) {
 		args["sync"] = map[string]any{"land": "apply", "attached": true}
 		args["root_session_id"], args["parent_session_id"] = "parent", "parent"
 		job := e.applying(args)
-		e.held(job, 1)
+		e.holding(job, 1)
 		return e, job
 	}
 	t.Run("nobody reads", func(t *testing.T) {
@@ -350,7 +338,6 @@ func TestAttachedWorkIsAppliedOnlyWhileItsSessionReads(t *testing.T) {
 		e, job := start(t)
 		// Its last read stays recent: only that it said it is ending counts.
 		applyWatchFresh = time.Minute
-		t.Cleanup(func() { applyWatchFresh = 500 * time.Millisecond })
 		read(t, job, "parent", false)
 		read(t, job, "parent", true)
 		e.release(job)
@@ -387,17 +374,15 @@ func TestHubRestartWhileItAppliesSaysWhatIsLeft(t *testing.T) {
 			}
 			// The record a hub leaves that dies right before it writes.
 			var record []byte
-			old := landStep
-			landStep = func(step string) {
-				if step == "apply" && record == nil {
+			onStep(t, "apply", func() {
+				if record == nil {
 					data, err := os.ReadFile(filepath.Join(globalStore.dataDir, job.ID+".json"))
 					if err != nil {
 						t.Error(err)
 					}
 					record = data
 				}
-			}
-			t.Cleanup(func() { landStep = old })
+			})
 			e.release(job)
 			e.lands(job)
 
@@ -456,8 +441,7 @@ func runShell(t *testing.T, command string) {
 }
 
 func TestACancelWhileTheSessionIsAwaitedIsNotTooLate(t *testing.T) {
-	old, wait, step := applyWatchFresh, applyWatchWait, landStep
-	t.Cleanup(func() { applyWatchFresh, applyWatchWait, landStep = old, wait, step })
+	keepHubGlobals(t)
 	applyWatchWait = 3 * time.Second
 	e := newLandEnv(t)
 	args := e.args("[write added.txt]")
@@ -466,10 +450,7 @@ func TestACancelWhileTheSessionIsAwaitedIsNotTooLate(t *testing.T) {
 	job := e.applying(args)
 	answered := make(chan map[string]any, 1)
 	// The session stops looking once the result is merged, and the caller cancels while it is awaited.
-	landStep = func(at string) {
-		if at != "merged" {
-			return
-		}
+	onStep(t, "merged", func() {
 		job.mu.Lock()
 		job.Sync.seen = time.Time{}
 		job.mu.Unlock()
@@ -478,7 +459,7 @@ func TestACancelWhileTheSessionIsAwaitedIsNotTooLate(t *testing.T) {
 			_, out := callTool(t, handleCancel, map[string]any{"job_id": job.ID})
 			answered <- out
 		}()
-	}
+	})
 	e.until("the job to end", func() bool {
 		callTool(t, handleEvents, map[string]any{"job_id": job.ID, "watcher_session_id": "parent"})
 		status, phase := syncState(job)
@@ -512,7 +493,7 @@ func TestADraftLeftByAKilledHubDoesNotReachTheLock(t *testing.T) {
 }
 
 func TestASecondTryOfAnApplyIsToldOfTheFolder(t *testing.T) {
-	e := newRepairEnv(t)
+	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, "both.txt", "one\n")
 	commitAll(t, e.repo, "start")
 	// The first repair changes nothing, so the author is asked again.

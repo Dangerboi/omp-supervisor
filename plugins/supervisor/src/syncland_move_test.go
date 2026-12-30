@@ -40,9 +40,9 @@ func moveOfEveryKind(t *testing.T) (repo string, at *target, commit string) {
 
 // dieAt stops a move at a step as a killed hub would, leaving everything as it is there.
 func dieAt(t *testing.T, step string, before func(), move func()) {
-	old := landStep
-	defer func() { landStep = old }()
-	landStep = func(at string) {
+	old := syncStep
+	defer func() { syncStep = old }()
+	syncStep = func(at string) {
 		if at != step {
 			return
 		}
@@ -62,17 +62,6 @@ func dieAt(t *testing.T, step string, before func(), move func()) {
 func untracked(t *testing.T, repo string) string {
 	t.Helper()
 	return syncRepoGit(t, repo, "status", "--porcelain", "--untracked-files=all")
-}
-
-func onStep(t *testing.T, step string, do func()) {
-	t.Helper()
-	old := landStep
-	t.Cleanup(func() { landStep = old })
-	landStep = func(at string) {
-		if at == step {
-			do()
-		}
-	}
 }
 
 // writePart leaves the worktree as a read-tree that was cut off would.
@@ -327,22 +316,13 @@ func TestGitOfAMoveOutlivesAKilledHub(t *testing.T) {
 
 func TestHubRestartWhileTheBranchMoves(t *testing.T) {
 	e := newLandEnv(t)
-	reached, release := make(chan struct{}), make(chan struct{})
-	old := landStep
-	t.Cleanup(func() { landStep = old })
-	landStep = func(step string) {
-		if step == "files" {
-			close(reached)
-			<-release
-		}
-	}
+	reached, release := holdAt(t, "files")
 	job := e.run("[write new.txt]")
 	await(t, "the files to be written", reached)
-	landStep = func(string) {}
 	dropLandLines()
 	reloaded := e.restart(job)
 	e.lands(reloaded)
-	close(release)
+	release()
 	if e.git("status", "--porcelain") != "" || e.git("show", "HEAD:new.txt") != "new.txt" {
 		t.Fatalf("status %q", e.git("status", "--porcelain"))
 	}
@@ -432,9 +412,6 @@ func TestLandingWaitsForTheStateOfTheStartBranch(t *testing.T) {
 }
 
 func TestLandingSaysWhenTheMoveCannotBeRead(t *testing.T) {
-	old := landStep
-	// Registered first, so it runs after every task that reads it is gone.
-	t.Cleanup(func() { landStep = old })
 	e := newLandEnv(t)
 	real, err := exec.LookPath("git")
 	if err != nil {
@@ -446,11 +423,7 @@ func TestLandingSaysWhenTheMoveCannotBeRead(t *testing.T) {
 exec `+shellQuote(real)+` "$@"
 `)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	landStep = func(step string) {
-		if step == "ref" {
-			writeRepoFile(t, bin, "broken", "")
-		}
-	}
+	onStep(t, "ref", func() { writeRepoFile(t, bin, "broken", "") })
 	job := e.run("[write new.txt]")
 	e.waits(job, "could not be read")
 	job.mu.RLock()
