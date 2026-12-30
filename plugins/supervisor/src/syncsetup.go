@@ -18,12 +18,13 @@ const (
 	defaultMaxCommands = 2
 	maxSetupRetries    = 3
 	setupTailBytes     = 32 << 10
+
+	// execReplyGrace bounds how much longer than the command's own limit the host may take to answer.
+	execReplyGrace = 2 * time.Minute
 )
 
 var (
 	syncSetupLimit = 30 * time.Minute
-	// execReplyGrace bounds how much longer than the command's own limit the host may take to answer.
-	execReplyGrace = 2 * time.Minute
 )
 
 // commandQueue counts the setup and check commands of one host; the rest wait in arrival order.
@@ -302,12 +303,11 @@ func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, 
 	default:
 		return nil
 	}
-	if j.Status != "running" || j.Sync.Pending != nil {
+	if j.agentOverLocked() {
 		return nil
 	}
-	j.pinHostReportLocked(setupReport(fmt.Sprintf("Setup on %s %s, so omp was not started.", j.Machine, why), tail.String()))
 	log.Printf("job %s: setup on %s %s", j.ID, j.Machine, why)
-	s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})
+	s.failSyncLocked(j, setupReport(fmt.Sprintf("Setup on %s %s, so omp was not started.", j.Machine, why), tail.String()), -1)
 	return nil
 }
 

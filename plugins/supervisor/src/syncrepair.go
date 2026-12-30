@@ -397,13 +397,11 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	handover.Try++
 	cur.Repair = &handover
 	l.State, l.Reason = landRepairing, hostNote{machine, cutReason(sanitizeSecretString(f.reason))}
-	cur.Pending, cur.Unfinished, cur.LaunchID = nil, nil, newLaunchID()
-	cur.Unsent = syncPromptPrefix + "\n\n" + repairPrompt(cur.Branch, cur.Check, f, handover.Try, limit)
-	cur.Resumes, cur.Attempts, cur.LastError, cur.HostLive = 0, 0, hostNote{}, false
+	cur.Pending, cur.Unfinished, cur.Resumes, cur.syncLink = nil, nil, 0, syncLink{}
+	j.beginTurnLocked(newLaunchID(), repairPrompt(cur.Branch, cur.Check, f, handover.Try, limit), true)
 	j.EndTime, j.reportPinned = time.Time{}, false
 	// Only what the author says from here on answers this repair; next holds what was said before.
 	j.setSaidLocked(said{})
-	j.TurnAdded = false
 	log.Printf("job %s: repair %d of %d on %s: %s", j.ID, handover.Try, limit, machine, l.Reason.Text)
 	s.armDeadlineLocked(j)
 	s.resumeLocked(j)
@@ -412,12 +410,27 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	return true, landOutcome{}
 }
 
+// underRepair reports a landing that waits for the job's author to repair it.
+func (s *jobSync) underRepair() bool {
+	return s.Landing != nil && s.Landing.State == landRepairing
+}
+
+// shownSaidLocked is what the job has said. A repair under way has not replaced what was said before
+// it until it says something.
+func (j *Job) shownSaidLocked() said {
+	spoken := j.saidLocked()
+	if st := j.Sync; st != nil && st.Repair != nil && st.underRepair() {
+		spoken = spoken.or(st.Repair.Said)
+	}
+	return spoken
+}
+
 // endRepairLocked settles the landing of a job that ends while its author repairs it. The work was
 // finished before the repair, so only a cancel changes how the job ended.
 func (j *Job) endRepairLocked() {
 	st := j.Sync
 	l, r := st.Landing, st.Repair
-	if l == nil || l.State != landRepairing || r == nil {
+	if !st.underRepair() || r == nil {
 		return
 	}
 	end := st.Pending

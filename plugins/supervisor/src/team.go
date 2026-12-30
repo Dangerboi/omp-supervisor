@@ -221,7 +221,7 @@ func (j *Job) standingLocked() (standing, string) {
 	switch {
 	case j.Status != "running":
 		return standingFinished, j.Status
-	case j.Sync != nil && (j.Sync.Pending != nil || j.Sync.Phase == syncCollecting || j.Sync.Phase == syncLanding):
+	case j.endingLocked():
 		return standingFinished, j.Sync.Phase
 	case j.quotaPausedLocked():
 		return standingPaused, "paused until its provider quota resets"

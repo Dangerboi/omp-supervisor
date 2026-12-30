@@ -605,7 +605,7 @@ func TestTeamToolIsRefusedToAJobThatWasNotGivenIt(t *testing.T) {
 		t.Fatalf("%q %v", text, failed)
 	}
 	for name, job := range map[string]*Job{
-		"proposal":     {RootSessionID: teamRoot, Sync: &jobSync{Proposal: &proposalState{}}},
+		"proposal":     {RootSessionID: teamRoot, Sync: &jobSync{syncOutcome: syncOutcome{Proposal: &proposalState{}}}},
 		"no root":      {Sync: &jobSync{}},
 		"without sync": {RootSessionID: teamRoot},
 	} {

@@ -99,7 +99,7 @@ func TestOnlyTheFinishOfThisLaunchEndsAResumedJob(t *testing.T) {
 		job := e.run("[write kept.txt] [hold]")
 		e.ready(job, 1)
 		job.mu.Lock()
-		job.Sync.Unsent = syncPromptPrefix + "\n\n" + job.Prompt
+		job.Sync.Unsent = job.Prompt
 		job.mu.Unlock()
 		e.say("job_state", finished("LAUNCH"))
 		e.lose("hold")

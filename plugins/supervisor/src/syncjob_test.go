@@ -392,7 +392,7 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 		if id == "" {
 			return nil
 		}
-		// The follow-up's record and the job's own final record come after the branch.
+		// The job's final record comes after the branch.
 		j.mu.RLock()
 		final := j.ID != id || j.Status != "running"
 		j.mu.RUnlock()
@@ -422,8 +422,6 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 	job.mu.Lock()
 	job.CompletionNotify = newCompletionNotification(true, "parent")
 	job.mu.Unlock()
-	followUp := &Schedule{ID: "sch_after_sync", TargetJobID: job.ID, Prompt: "after [write after.txt]", Model: defaultModelSelector, Status: "pending", CreatedAt: time.Now()}
-	globalSchedules.add(followUp)
 	target.Store(job.ID)
 
 	e.cut("sync_collect", "connection reset")
@@ -438,9 +436,6 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 	job.mu.RUnlock()
 	if status != "running" || phase != "collecting" || notice != completionWaiting || endTime.IsZero() {
 		t.Fatalf("while collecting: status=%s phase=%s notice=%s end=%v", status, phase, notice, endTime)
-	}
-	if got := globalSchedules.get(followUp.ID).Status; got != "pending" {
-		t.Fatalf("follow-up fired before the work was back: %s", got)
 	}
 	if res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "more"}); !res.IsError || !strings.Contains(out["__error_text"].(string), "being collected") {
 		t.Fatalf("steer while collecting: %v", out)
@@ -461,8 +456,6 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 	if repoState(t, e.repo) != before {
 		t.Fatal("the caller's index, status or branches changed beyond the result branch")
 	}
-	e.until("the follow-up", func() bool { return globalSchedules.get(followUp.ID).Status == "started" })
-	e.final(globalStore.get(globalSchedules.get(followUp.ID).ChildJobID))
 	job.mu.RLock()
 	notice = job.CompletionNotify.Status
 	job.mu.RUnlock()

@@ -367,7 +367,7 @@ func (s *JobStore) runningSteerableJobs() []*Job {
 	var out []*Job
 	for _, j := range s.jobs {
 		j.mu.RLock()
-		live := j.Steerable && j.Status == "running" && !j.endingLocked() && isProcessAlive(j.PID)
+		live := j.Steerable && !j.agentOverLocked() && isProcessAlive(j.PID)
 		j.mu.RUnlock()
 		if live {
 			out = append(out, j)
@@ -1033,11 +1033,7 @@ func (j *Job) getReport(maxChars int) (string, bool) {
 	effectiveCWD := j.CWD
 	logPath := j.LogPath
 	status := j.Status
-	spoken := j.saidLocked()
-	// A repair under way has not replaced what was said before it until it says something.
-	if st := j.Sync; st != nil && st.Repair != nil && st.Landing != nil && st.Landing.State == landRepairing {
-		spoken = spoken.or(st.Repair.Said)
-	}
+	spoken := j.shownSaidLocked()
 	remote := j.Machine != "" && j.Machine != localMachineName()
 	rpc := j.Steerable
 	j.mu.RUnlock()
@@ -1937,7 +1933,7 @@ func startJob(spec jobSpec) (*Job, error) {
 			job.Sync = spec.Sync.prior.next()
 			job.Sync.Phase = syncWorking
 			// A first start without an attach is always remote, so the launch line is there.
-			job.Sync.LaunchID, job.Sync.Unsent = launch["launch_id"].(string), spec.childPrompt()
+			job.beginTurnLocked(launch["launch_id"].(string), spec.Prompt, true)
 			job.reportAccessModel(access)
 		}
 	}
@@ -2008,7 +2004,7 @@ func startJob(spec jobSpec) (*Job, error) {
 			launch["gateway"] = map[string]any{"port": port, "token": lease.Token, "providers": access.providers()}
 		}
 		if spec.attach != nil && spec.Sync != nil {
-			if err := store.beginLaunch(spec.attach, launch["launch_id"].(string), spec.childPrompt()); err != nil {
+			if err := store.beginLaunch(spec.attach, launch["launch_id"].(string), spec.Prompt); err != nil {
 				return abandon(err)
 			}
 			if spec.attach.job.turnAdded() {

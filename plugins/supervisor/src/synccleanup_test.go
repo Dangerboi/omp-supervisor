@@ -690,7 +690,7 @@ func TestCheckoutRowOfAContinuedJobNamesItsFolderAndUnmeasuredSize(t *testing.T)
 	if err := json.Unmarshal([]byte(`{"job_id":"sub_first","bytes":null}`), &entry); err != nil {
 		t.Fatal(err)
 	}
-	later := &Job{ID: "sub_later", Status: "done", EndTime: time.Now(), Sync: &jobSync{CheckoutID: "sub_first"}}
+	later := &Job{ID: "sub_later", Status: "done", EndTime: time.Now(), Sync: &jobSync{syncPlan: syncPlan{CheckoutID: "sub_first"}}}
 
 	data, err := json.Marshal(checkoutRow("host", entry, []*Job{later}))
 

@@ -34,7 +34,7 @@ func (s *JobStore) teamGroups() map[string][]*Job {
 	defer s.mu.RUnlock()
 	for _, j := range s.jobs {
 		j.mu.RLock()
-		if j.Status == "running" && j.Sync != nil && j.Sync.Proposal == nil && j.Backend == "" && j.Sync.Pending == nil {
+		if j.Sync != nil && j.Sync.Proposal == nil && j.Backend == "" && !j.agentOverLocked() {
 			key := j.Caller + "\x00" + j.Sync.CommonDir
 			groups[key] = append(groups[key], j)
 		}
@@ -107,7 +107,7 @@ func (j *Job) working() (machine, checkout, base string, ok bool) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	st := j.Sync
-	if j.Status != "running" || st.Pending != nil || st.Phase != syncWorking || st.Checkout == "" {
+	if j.agentOverLocked() || st.Phase != syncWorking || st.Checkout == "" {
 		return "", "", "", false
 	}
 	return j.Machine, st.CheckoutID, st.frame(), true

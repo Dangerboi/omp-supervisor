@@ -30,9 +30,7 @@ const (
 
 	maxProposalBytes   = 16 << 10
 	maxProposedCommand = 4 << 10
-)
 
-var (
 	// proposalRetryAfter is how long a proposal that did not work out is not tried again.
 	proposalRetryAfter = 7 * 24 * time.Hour
 )
@@ -270,8 +268,13 @@ func parseProposal(data []byte) (setup, check string, err error) {
 	return setup, check, nil
 }
 
+// proposalLocked reports a job that fixes a repository's commands instead of doing work of its own.
+func (j *Job) proposalLocked() bool {
+	return j.Sync != nil && j.Sync.Proposal != nil
+}
+
 func (j *Job) proposalPendingLocked() bool {
-	return j.Sync != nil && j.Sync.Proposal != nil && j.Sync.Proposal.State == "" && j.Status != "running"
+	return j.proposalLocked() && j.Sync.Proposal.State == "" && j.Status != "running"
 }
 
 // decideProposal runs once a proposal job has ended: the hub, not the agent, says whether its

@@ -677,9 +677,9 @@ func TestTeamAFailureInAnAddedTurnIsWhatIsQuoted(t *testing.T) {
 	long := strings.Repeat("task report ", 100)
 	failed := func() *Job {
 		return &Job{Status: "error", Report: long, Added: "the provider fell over", TurnAdded: true, Sync: &jobSync{
-			Pending: &syncEnd{Status: "error", ExitCode: 1},
-			Landing: &landState{State: landRepairing}, Repair: &repairRecord{Open: true},
-			Proposal: &proposalState{},
+			Pending:     &syncEnd{Status: "error", ExitCode: 1},
+			syncMerge:   syncMerge{Landing: &landState{State: landRepairing}, Repair: &repairRecord{Open: true}},
+			syncOutcome: syncOutcome{Proposal: &proposalState{}},
 		}}
 	}
 	job := failed()
@@ -715,7 +715,7 @@ func TestTeamACompletionNoticeCutsATitleInPlaceOfTheReport(t *testing.T) {
 }
 
 func TestTeamAReportReadsAsBeforeWhileARepairHasSaidNothing(t *testing.T) {
-	job := &Job{Steerable: true, Sync: &jobSync{Landing: &landState{State: landRepairing}, Repair: &repairRecord{Said: said{Report: "report", Added: "addition"}}}}
+	job := &Job{Steerable: true, Sync: &jobSync{syncMerge: syncMerge{Landing: &landState{State: landRepairing}, Repair: &repairRecord{Said: said{Report: "report", Added: "addition"}}}}}
 	if report, _ := job.getReport(100); report != "report\n\n"+teamAddedLine+"\naddition" {
 		t.Fatalf("report = %q", report)
 	}
@@ -732,8 +732,8 @@ func TestTeamACutCopyWithASecretNeverReplacesItsText(t *testing.T) {
 
 func TestTeamAFailedRepairWithoutTextStillSaysWhy(t *testing.T) {
 	job := &Job{Status: "error", Sync: &jobSync{
-		Pending: &syncEnd{Status: "error", ExitCode: 3},
-		Landing: &landState{State: landRepairing}, Repair: &repairRecord{Open: true},
+		Pending:   &syncEnd{Status: "error", ExitCode: 3},
+		syncMerge: syncMerge{Landing: &landState{State: landRepairing}, Repair: &repairRecord{Open: true}},
 	}}
 	job.endRepairLocked()
 	if reason := job.Sync.Landing.Reason.Text; !strings.Contains(reason, "exit code 3") || strings.Contains(reason, "()") {

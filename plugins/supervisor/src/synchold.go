@@ -26,11 +26,12 @@ const (
 	hostDownSkip = "skip"
 )
 
+// skippedKept is how long a session's skipped hosts are remembered.
+const skippedKept = 30 * 24 * time.Hour
+
 var (
 	holdRetryDelay    = 5 * time.Second
 	holdRetryDelayMax = time.Minute
-	// skippedKept is how long a session's skipped hosts are remembered.
-	skippedKept = 30 * 24 * time.Hour
 )
 
 // hostDownInfo is one host that did not answer a launch.
@@ -179,7 +180,7 @@ func (s *JobStore) holdSync(j *Job) {
 	ctx, cancel := context.WithCancel(context.Background())
 	launched := make(chan struct{})
 	j.mu.Lock()
-	if j.Status != "running" || j.Sync.Pending != nil {
+	if j.agentOverLocked() {
 		j.mu.Unlock()
 		cancel()
 		// It ended meanwhile; what it left is dropped.
@@ -272,7 +273,7 @@ func (s *JobStore) startReleased(spec jobSpec, decided *Job, remote *remoteMachi
 		decided.Sync.Placement = &placed.chosen
 	}
 	j.mu.Lock()
-	if j.Status != "running" || j.Sync.Pending != nil {
+	if j.agentOverLocked() {
 		j.mu.Unlock()
 		hubGateway().Revoke(j.ID)
 		return nil
@@ -305,12 +306,12 @@ func (s *JobStore) startReleased(spec jobSpec, decided *Job, remote *remoteMachi
 func (s *JobStore) waitAgain(j *Job) {
 	j.mu.Lock()
 	st := j.Sync
-	if j.Status != "running" || st.Pending != nil {
+	if j.agentOverLocked() {
 		j.mu.Unlock()
 		return
 	}
 	gateway := st.Access.throughGateway()
-	st.Phase, st.Access, st.HostLive = syncWaiting, nil, false
+	st.Phase, st.Access, st.syncLink = syncWaiting, nil, syncLink{}
 	st.Checkout, st.Kind, st.LaunchID, st.Unsent = "", "", "", ""
 	j.CWD, j.SessionID = "", ""
 	if st.Held.Sent {

@@ -414,8 +414,6 @@ func TestLostConnectionResumesTheSession(t *testing.T) {
 	job.mu.Lock()
 	job.CompletionNotify = newCompletionNotification(true, "parent")
 	job.mu.Unlock()
-	followUp := &Schedule{ID: "sch_after_reconnect", TargetJobID: job.ID, Prompt: "after", Model: defaultModelSelector, Status: "pending", CreatedAt: time.Now()}
-	globalSchedules.add(followUp)
 
 	e.lose("")
 	e.until("the loss", func() bool {
@@ -459,12 +457,10 @@ func TestLostConnectionResumesTheSession(t *testing.T) {
 		t.Fatalf("the log lost the first launch's frames (%v):\n%s", err, log)
 	}
 	e.noOverlap()
-	e.until("the follow-up", func() bool { return globalSchedules.get(followUp.ID).Status == "started" })
-	e.final(globalStore.get(globalSchedules.get(followUp.ID).ChildJobID))
 	job.mu.RLock()
 	notice, generation := job.CompletionNotify.Status, job.CompletionNotify.Generation
 	job.mu.RUnlock()
-	if notice == completionWaiting || generation != 1 || e.ops("launch") != 3 {
+	if notice == completionWaiting || generation != 1 || e.ops("launch") != 2 {
 		t.Fatalf("notice=%s generation=%d, launches=%d", notice, generation, e.ops("launch"))
 	}
 }

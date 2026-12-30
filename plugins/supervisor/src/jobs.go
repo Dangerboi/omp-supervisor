@@ -67,7 +67,7 @@ func (s *JobStore) retainedJobs(limit int, offset int64) retainedJobsPage {
 			MaxTime:            job.MaxTime,
 			Sync:               job.syncViewLocked(),
 		}
-		if job.Sync != nil && job.Sync.Proposal != nil {
+		if job.proposalLocked() {
 			row.Title = job.Title
 		}
 		if !job.Deadline.IsZero() {

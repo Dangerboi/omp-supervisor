@@ -62,7 +62,7 @@ func (j *Job) quotaPausedLocked() bool {
 }
 
 func (j *Job) pauseForQuotaLocked(reset time.Time, cause string, now time.Time) bool {
-	if reset.IsZero() || j.Status != "running" || j.endingLocked() || j.Backend != "" || !j.Steerable || j.SessionID == "" ||
+	if reset.IsZero() || j.agentOverLocked() || j.Backend != "" || !j.Steerable || j.SessionID == "" ||
 		j.CaptureError != "" || j.QuotaRecoveries >= quotaRecoveryLimit || reset.After(now.Add(quotaWaitLimit)) ||
 		(!j.Deadline.IsZero() && !reset.Before(j.Deadline)) {
 		return false
@@ -190,7 +190,7 @@ func (s *JobStore) attachWorker(spec jobSpec, rules []modelRule, cmd *exec.Cmd, 
 	var child *rpcChild
 	if err == nil {
 		j.mu.Lock()
-		if j.Status == "running" && !j.endingLocked() {
+		if !j.agentOverLocked() {
 			j.cmd, j.cancelFn, j.monitorDone = cmd, cancelFn, make(chan struct{})
 			if j.Sync != nil {
 				j.Sync.dropCause = ""
@@ -273,7 +273,7 @@ func (s *JobStore) failQuotaResume(j *Job, attempt int, err error) {
 	if j.Sync != nil && !permanentHostError(err) && !refusedByPolicy(err) {
 		// Reconnecting tries until its limit and sends the prompt of the resume. The launch id is one
 		// no host has seen, so the record of the run that hit the quota does not count.
-		j.Sync.Unsent, j.Sync.LaunchID = syncPromptPrefix+"\n\n"+quotaResumePrompt, newLaunchID()
+		j.beginTurnLocked(newLaunchID(), quotaResumePrompt, false)
 		j.QuotaRecoveries = attempt
 		if j.quotaTimer != nil {
 			j.quotaTimer.Stop()
@@ -289,17 +289,13 @@ func (s *JobStore) failQuotaResume(j *Job, attempt int, err error) {
 
 func (s *JobStore) endAfterQuotaLocked(j *Job, report string) {
 	if j.Sync != nil {
-		j.pinHostReportLocked(report)
-		s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: 1})
+		s.failSyncLocked(j, report, 1)
 		j.mu.Unlock()
 		log.Printf("job %s: %s", j.ID, report)
 		return
 	}
-	j.Status, j.ExitCode = "error", 1
+	s.endJobLocked(j, syncEnd{Status: "error", ExitCode: 1})
 	j.pinHostReportLocked(report)
-	if j.EndTime.IsZero() {
-		j.EndTime = time.Now()
-	}
 	j.endQuotaWaitLocked()
 	j.mu.Unlock()
 	log.Printf("job %s: %s", j.ID, report)
@@ -314,7 +310,7 @@ func (s *JobStore) restoreQuotaWait(j *Job) {
 	now := time.Now()
 	j.mu.Lock()
 	r := j.Retry
-	if j.Status != "running" || j.endingLocked() || j.Backend != "" || r == nil || r.QuotaResetAtMs == 0 {
+	if j.agentOverLocked() || j.Backend != "" || r == nil || r.QuotaResetAtMs == 0 {
 		j.mu.Unlock()
 		return
 	}
@@ -326,18 +322,14 @@ func (s *JobStore) restoreQuotaWait(j *Job) {
 			return
 		}
 		j.Retry = nil
-	case j.deadlinePassedLocked(now):
+	// A synced job's deadline is armed by resumeSyncJobs, since its end needs the other stores.
+	case j.Sync == nil && j.deadlinePassedLocked(now):
 		message := j.deadlineMessageLocked()
 		if j.Report == "" {
 			j.Report = message
 		}
 		j.deadlineMessage = message
-		if j.Sync != nil {
-			s.recordSyncEndLocked(j, syncEnd{Status: "error", ExitCode: deadlineExpired})
-			break
-		}
-		j.Status, j.ExitCode = "error", deadlineExpired
-		j.EndTime = now
+		s.endJobLocked(j, syncEnd{Status: "error", ExitCode: deadlineExpired})
 		j.Retry = nil
 	case r.recovery() || j.pauseForQuotaLocked(time.UnixMilli(r.QuotaResetAtMs), r.ErrorMessage, now):
 

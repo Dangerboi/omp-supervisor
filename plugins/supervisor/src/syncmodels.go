@@ -101,7 +101,7 @@ var nonChatRoles = map[string]bool{"web": true, "speech": true, "dictation": tru
 const hostModelsTimeout = 90 * time.Second
 
 // gatewayAcquireTimeout covers starting both servers and the gateway reading the new token.
-var gatewayAcquireTimeout = 3 * time.Minute
+const gatewayAcquireTimeout = 3 * time.Minute
 
 func hubModels(ctx context.Context, catalog bool) machineModels {
 	models, err := modelsForMachine(ctx, localMachineName(), nil, catalog)
@@ -464,7 +464,7 @@ func (spec jobSpec) gatewayLease(jobID string, access *modelAccess) (*gatewayLea
 func (a *workerAttach) running() bool {
 	a.job.mu.RLock()
 	defer a.job.mu.RUnlock()
-	return a.job.Status == "running" && !a.job.endingLocked()
+	return !a.job.agentOverLocked()
 }
 
 // remoteConnectLimit is how long ssh gets to connect and set up a forward.

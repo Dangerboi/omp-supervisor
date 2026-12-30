@@ -98,7 +98,7 @@ func (j *Job) deadlineMessageLocked() string {
 func (s *JobStore) stopRunning(j *Job, exitCode int, message string, replaceReport bool, due func() bool) {
 	j.mu.Lock()
 	// The deadline does not cut a synced job's collection short.
-	if j.Status != "running" || j.endingLocked() || !due() {
+	if j.agentOverLocked() || !due() {
 		j.mu.Unlock()
 		return
 	}
@@ -107,16 +107,11 @@ func (s *JobStore) stopRunning(j *Job, exitCode int, message string, replaceRepo
 		j.reportPinned = replaceReport
 	}
 	j.deadlineMessage = message
+	s.endJobLocked(j, syncEnd{Status: "error", ExitCode: exitCode})
 	if j.Sync != nil {
-		s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: exitCode})
 		j.mu.Unlock()
 		log.Printf("job %s: %s", j.ID, message)
 		return
-	}
-	j.Status = "error"
-	j.ExitCode = exitCode
-	if j.EndTime.IsZero() {
-		j.EndTime = time.Now()
 	}
 
 	j.endQuotaWaitLocked()

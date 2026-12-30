@@ -405,7 +405,7 @@ func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.Re
 					return
 				}
 				job.mu.RLock()
-				ended := job.Status != "running" || job.endingLocked()
+				ended := job.agentOverLocked()
 				job.mu.RUnlock()
 				if ended {
 					return
@@ -704,7 +704,7 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 	}
 	c.job.mu.Lock()
 	metadataChanged := false
-	if c.job.Sync == nil || !c.store.forkedSessionLocked(c.job, frame) {
+	if !c.store.forkedSessionLocked(c.job, frame) {
 		metadataChanged = c.job.observeExecutionLocked(frame)
 	}
 	guard := ""
@@ -740,9 +740,7 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 
 	if frame.Type == "prompt_result" && frame.ErrorCode == costCapReason {
 		c.job.mu.Lock()
-		if c.job.Sync != nil {
-			c.store.endCostCapLocked(c.job, sanitizeSecretString(string(frame.Error)))
-		}
+		c.store.endCostCapLocked(c.job, sanitizeSecretString(string(frame.Error)))
 		c.job.mu.Unlock()
 	}
 
@@ -1161,7 +1159,7 @@ func (c *rpcChild) forceFinish() {
 	c.mu.Unlock()
 	paused := false
 	c.job.mu.Lock()
-	if c.job.Status == "running" && !c.job.endingLocked() {
+	if !c.job.agentOverLocked() {
 
 		paused = c.job.pauseForQuotaLocked(quotaReset, terminalError, time.Now())
 		if !paused {
@@ -1174,17 +1172,7 @@ func (c *rpcChild) forceFinish() {
 				end = syncEnd{Status: "error", ExitCode: 1}
 				c.job.noteFailureLocked(terminalError, false)
 			}
-			if c.job.Sync != nil {
-				c.store.endSyncLocked(c.job, end)
-			} else {
-				c.job.Status, c.job.ExitCode = end.Status, end.ExitCode
-				if end.TerminationReason != "" {
-					c.job.TerminationReason = end.TerminationReason
-				}
-				if c.job.EndTime.IsZero() {
-					c.job.EndTime = time.Now()
-				}
-			}
+			c.store.endJobLocked(c.job, end)
 		}
 	}
 	c.job.mu.Unlock()
@@ -1201,7 +1189,7 @@ func (c *rpcChild) forceFinish() {
 // is never reported as done.
 func (c *rpcChild) stalled() {
 	c.job.mu.Lock()
-	if c.job.Sync == nil || c.job.Status != "running" || c.job.endingLocked() {
+	if c.job.Sync == nil || c.job.agentOverLocked() {
 		c.job.mu.Unlock()
 		c.forceFinish()
 		return

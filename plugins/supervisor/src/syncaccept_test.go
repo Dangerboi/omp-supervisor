@@ -171,7 +171,7 @@ func TestAPromptOmpAcceptedAndNeverStoredIsSentAgain(t *testing.T) {
 }
 
 func TestOnlyItsOwnMessageSaysThePromptIsTaken(t *testing.T) {
-	job := &Job{Steerable: true, Sync: &jobSync{Unsent: "prefix\n\nthe task"}}
+	job := &Job{Steerable: true, Sync: &jobSync{syncRun: syncRun{Unsent: "prefix\n\nthe task"}}}
 	child := &rpcChild{job: job, pending: map[string]chan rpcFrame{}, initialPromptID: "sup-1", initialPrompt: "prefix\n\nthe task"}
 	succeeded := true
 	child.handleFrame(rpcFrame{Type: "response", ID: "sup-1", Command: "prompt", Success: &succeeded})
@@ -187,7 +187,7 @@ func TestOnlyItsOwnMessageSaysThePromptIsTaken(t *testing.T) {
 
 // omp can change a prompt's text before it stores it; a reply shows that it has it.
 func TestAReplyAfterTheAnswerSaysThePromptIsTaken(t *testing.T) {
-	job := &Job{Steerable: true, Sync: &jobSync{Unsent: "the task"}}
+	job := &Job{Steerable: true, Sync: &jobSync{syncRun: syncRun{Unsent: "the task"}}}
 	child := &rpcChild{job: job, pending: map[string]chan rpcFrame{}, initialPromptID: "sup-1", initialPrompt: "the task"}
 	child.handleFrame(teamTestFrame("assistant", "before the answer"))
 	if job.Sync.Unsent == "" {

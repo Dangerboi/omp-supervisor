@@ -150,7 +150,7 @@ func launchContinuation(tail *Job, spec jobSpec) (*Job, error) {
 	tailID := tail.ID
 	tail.mu.RLock()
 	gone := tail.checkoutGoneLocked()
-	proposal := tail.Sync != nil && tail.Sync.Proposal != nil
+	proposal := tail.proposalLocked()
 	tail.mu.RUnlock()
 	// Its commands were decided, and a continuation would be an ordinary job that brings work back.
 	if proposal {

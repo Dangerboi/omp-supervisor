@@ -196,7 +196,7 @@ func TestTeamLeavesTheFolderAloneWhileAJobLands(t *testing.T) {
 
 func TestTeamGroupsAreJobsOfOneRepositoryAndCaller(t *testing.T) {
 	job := func(id, repo, status, caller, root string) *Job {
-		return &Job{ID: id, Status: status, Caller: caller, RootSessionID: root, Sync: &jobSync{CommonDir: repo}}
+		return &Job{ID: id, Status: status, Caller: caller, RootSessionID: root, Sync: &jobSync{syncPlan: syncPlan{CommonDir: repo}}}
 	}
 	store := &JobStore{jobs: map[string]*Job{
 		"a": job("a", "/r1", "running", "", "s1"), "b": job("b", "/r2", "running", "", "s1"),

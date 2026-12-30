@@ -27,6 +27,9 @@ const (
 	// costCapReason is omp's error code, and the job's termination reason, for a reached cost limit.
 	costCapReason = "cost_cap"
 	costCapExit   = 3
+
+	// syncHostCallLimit bounds one job_state or job_stop, on top of ssh's own keepalive.
+	syncHostCallLimit = 2 * time.Minute
 )
 
 // newLaunchID names one launch line, so the host's record can be told apart from an earlier one's.
@@ -53,7 +56,7 @@ func ompTakesSessionID(version string) bool {
 
 // endCostCapLocked ends a synced job omp refuses to spend more on. omp itself keeps running.
 func (s *JobStore) endCostCapLocked(j *Job, message string) {
-	if j.Status != "running" || j.Sync.Pending != nil {
+	if j.Sync == nil || j.agentOverLocked() {
 		return
 	}
 	if j.Report == "" {
@@ -71,8 +74,6 @@ var (
 	syncReconnectDelay    = 2 * time.Second
 	syncReconnectDelayMax = time.Minute
 	syncReconnectLimit    = 30 * time.Minute
-	// syncHostCallLimit bounds one job_state or job_stop, on top of ssh's own keepalive.
-	syncHostCallLimit = 2 * time.Minute
 	// syncGoneLimit is how long a job's machine may be missing from the machines file.
 	syncGoneLimit = 5 * time.Minute
 )
@@ -104,10 +105,19 @@ func (c *rpcChild) quotaWait() (time.Time, string) {
 	return c.quotaResetAt, c.terminalError
 }
 
+// beginTurnLocked names the next launch of a synced job's author and the prompt omp is owed. anew
+// starts a turn of the task, rather than going on with one that was cut off.
+func (j *Job) beginTurnLocked(launchID, prompt string, anew bool) {
+	j.Sync.LaunchID, j.Sync.Unsent = launchID, prompt
+	if anew {
+		j.TurnAdded = false
+	}
+}
+
 // loseConnectionLocked puts a synced job whose omp may or may not still run into reconnecting.
 func (s *JobStore) loseConnectionLocked(j *Job, cause string) {
 	st := j.Sync
-	st.HostLive, st.Attempts, st.LastError = true, 0, hostNote{j.Machine, cause}
+	st.syncLink = syncLink{HostLive: true, LastError: hostNote{j.Machine, cause}}
 	log.Printf("job %s: lost the connection to %s, reconnecting: %s", j.ID, j.Machine, cause)
 	s.resumeLocked(j)
 }
@@ -144,7 +154,7 @@ func (s *JobStore) reconnect(ctx context.Context, j *Job) {
 		case <-time.After(delay):
 		}
 		j.mu.Lock()
-		if j.Status != "running" || j.Sync.Pending != nil || claimsNothing() {
+		if j.agentOverLocked() || claimsNothing() {
 			j.mu.Unlock()
 			return
 		}
@@ -174,7 +184,7 @@ func (s *JobStore) reconnect(ctx context.Context, j *Job) {
 		}
 		permanent := permanentHostError(err) || refusedByPolicy(err) || !goneSince.IsZero() && time.Since(goneSince) >= syncGoneLimit
 		j.mu.Lock()
-		if j.Status != "running" || j.Sync.Pending != nil {
+		if j.agentOverLocked() {
 			j.mu.Unlock()
 			return
 		}
@@ -202,8 +212,7 @@ func (s *JobStore) endReconnectLocked(j *Job, report string) {
 	if j.Report != "" {
 		report += "\n\nLast output:\n" + j.Report
 	}
-	j.pinHostReportLocked(report)
-	s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})
+	s.failSyncLocked(j, report, -1)
 }
 
 // askHost returns the host's record of the run once nothing of it is running any more, or a finished
@@ -246,7 +255,7 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 	j.mu.Lock()
 	st := j.Sync
 	// The stop may have begun while the host was asked: the next start asks it again.
-	if j.Status != "running" || st.Pending != nil || st.Phase != syncReconnecting || claimsNothing() {
+	if j.agentOverLocked() || st.Phase != syncReconnecting || claimsNothing() {
 		j.mu.Unlock()
 		return nil
 	}
@@ -260,7 +269,7 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 		s.expireDeadline(j)
 		j.mu.RLock()
 		defer j.mu.RUnlock()
-		if j.Status == "running" && st.Pending == nil && st.Phase == syncReconnecting {
+		if !j.agentOverLocked() && st.Phase == syncReconnecting {
 			return errors.New("the job's deadline moved while it was being ended")
 		}
 		return nil
@@ -275,7 +284,7 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 		j.mu.Unlock()
 		return nil
 	}
-	repairing := st.Landing != nil && st.Landing.State == landRepairing
+	repairing := st.underRepair()
 	unsaved := st.PickID && state.Saved != nil && !*state.Saved
 	switch {
 	case repairing && unsaved:
@@ -295,7 +304,7 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 		spec := j.continuationSpecLocked()
 		spec.Prompt = syncResumePrompt
 		if st.Unsent != "" {
-			spec.Prompt = strings.TrimPrefix(st.Unsent, syncPromptPrefix+"\n\n")
+			spec.Prompt = st.Unsent
 			if state.LaunchID == st.LaunchID && state.PromptAccepted && !strings.HasPrefix(spec.Prompt, syncRepeatedLine) {
 				spec.Prompt = syncRepeatedLine + "\n\n" + spec.Prompt
 			}
@@ -317,7 +326,7 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 		}
 		j.mu.Lock()
 		defer j.mu.Unlock()
-		if j.Status != "running" || st.Pending != nil {
+		if j.agentOverLocked() {
 			return nil
 		}
 		// No omp took the launch, so it does not count as a resume and reconnect judges the error.
@@ -358,7 +367,7 @@ func (s *JobStore) finishFromRecordLocked(j *Job, state hostRun) {
 
 func (s *JobStore) claimReconnect(j *Job, _, pid int, tools []string, rules []modelRule) (bool, error) {
 	j.mu.Lock()
-	if j.Status != "running" || j.Sync.Pending != nil || j.Sync.Phase != syncReconnecting {
+	if j.agentOverLocked() || j.Sync.Phase != syncReconnecting {
 		j.mu.Unlock()
 		return false, fmt.Errorf("job %s ended while it was resumed", j.ID)
 	}
@@ -376,7 +385,7 @@ func (s *JobStore) claimReconnect(j *Job, _, pid int, tools []string, rules []mo
 func (s *JobStore) forkedSessionLocked(j *Job, frame rpcFrame) bool {
 	st := j.Sync
 	if st != nil && frame.Type == "notice" && rawString(frame.Source) == "session-persistence" && rawString(frame.Level) == "warning" {
-		if j.Status == "running" && st.Pending == nil {
+		if !j.agentOverLocked() {
 			s.endForkedLocked(j, sanitizeSecretString(rawString(frame.Message)))
 		}
 		return true
@@ -391,7 +400,7 @@ func (s *JobStore) forkedSessionLocked(j *Job, frame rpcFrame) bool {
 	if state.SessionID == st.Resume {
 		return false
 	}
-	if j.Status == "running" && st.Pending == nil {
+	if !j.agentOverLocked() {
 		s.endForkedLocked(j, "It answered for "+sanitizeSecretString(state.SessionID)+".")
 	}
 	return true
