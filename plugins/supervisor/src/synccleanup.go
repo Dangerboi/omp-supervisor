@@ -191,6 +191,7 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 		s.save(newest)
 		return err
 	}
+	dropAgentPrompt(key.id)
 	now := time.Now()
 	for _, j := range jobs {
 		j.mu.Lock()

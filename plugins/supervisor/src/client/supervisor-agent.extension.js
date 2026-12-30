@@ -1467,6 +1467,8 @@ function createRemoteTool(pi, tracker, identity) {
         const operation = info?.operations?.[name];
         if (sync && operation?.sync !== true)
             return { error: `Launch withheld: sync needs a Supervisor hub newer than 0.13.0, and this one did not confirm it${probe.ok ? "" : ` (capabilities: ${probe.error})`}. Update the hub, or spawn without sync. Nothing was sent.` };
+        if (sync && params.agent?.trim() && operation.sync_agent !== true)
+            return { error: "Launch withheld: this Supervisor did not confirm sync.agent, so it would refuse or ignore the agent. Update the hub, or spawn without agent. Nothing was sent." };
         if (info?.protocolVersion !== 1 || operation?.allowed !== true || operation.ready !== true)
             return { error: `Launch withheld: this Supervisor did not confirm that ${name} is available to this caller.` };
         if (key !== undefined && operation.idempotency_key !== true)

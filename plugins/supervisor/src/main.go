@@ -1222,8 +1222,8 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithArray("tools", mcp.Description("Allowlist of omp tool names the job may use (omp --tools); the access policy may cap it further, and an omitted list then becomes the cap"), mcp.WithStringItems()),
 		mcp.WithString("max_cost", mcp.Description("USD budget for the job (omp --max-cost); omp hosts only")),
 		mcp.WithObject("sync",
-			mcp.Description("SSH hosts only: run the job in its own checkout, made from a snapshot of the git repository at cwd on the Supervisor host (uncommitted and untracked files included, ignored ones not). The result comes back to that repository as the branch supervisor/<job_id>; the caller's branch, index and files are not changed. from: \"working\" (default) or \"commit\" (HEAD only). The new files are scanned for secrets and measured before anything is sent; allow_large: true passes the size limit, only after the user agreed."),
-			mcp.Properties(map[string]any{"from": map[string]any{"type": "string", "enum": []string{"working", "commit"}}, "allow_large": map[string]any{"type": "boolean"}}),
+			mcp.Description("SSH hosts only: run the job in its own checkout, made from a snapshot of the git repository at cwd on the Supervisor host (uncommitted and untracked files included, ignored ones not). The result comes back to that repository as the branch supervisor/<job_id>; the caller's branch, index and files are not changed. from: \"working\" (default) or \"commit\" (HEAD only). agent: the definition of a task agent {name, system_prompt, tools, model, thinking, spawns, source, omp_version}: its prompt is appended to the host omp's, its tools are narrowed by tools and policy, and model and thinking of this call win over its own. The new files are scanned for secrets and measured before anything is sent; allow_large: true passes the size limit, only after the user agreed."),
+			mcp.Properties(map[string]any{"from": map[string]any{"type": "string", "enum": []string{"working", "commit"}}, "allow_large": map[string]any{"type": "boolean"}, "agent": map[string]any{"type": "object"}}),
 			func(schema map[string]any) { schema["additionalProperties"] = false },
 		),
 		callerModelPolicyOption,
@@ -1578,6 +1578,19 @@ func startJob(spec jobSpec) (*Job, error) {
 		return nil, err
 	}
 	spec.Tools = grant.Tools
+	agent, checkoutID := spec.agentKept()
+	// A first launch carries the definition itself; every later one what the job kept of it.
+	switch {
+	case spec.Sync != nil && spec.Sync.agent != nil:
+		defined := spec.Sync.agent
+		if spec.Tools, err = agentTools(defined.Name, grant.Tools, defined.Tools, len(defined.Spawns) == 0); err != nil {
+			return nil, err
+		}
+	case agent != nil:
+		if spec.Tools, err = agentTools(agent.Name, grant.Tools, nil, agent.NoSpawn); err != nil {
+			return nil, err
+		}
+	}
 	if spec.Sync != nil {
 		switch {
 		case remote == nil:
@@ -1617,6 +1630,9 @@ func startJob(spec jobSpec) (*Job, error) {
 	plan, err := planFallback(rawModel, modelName, thinking, fallback)
 	if err != nil {
 		return nil, err
+	}
+	if agent != nil {
+		plan.Overlay = agentOverlay(plan.Overlay, agent.NoSpawn, spec.Tools)
 	}
 
 	var cwd string
@@ -1699,8 +1715,8 @@ func startJob(spec jobSpec) (*Job, error) {
 	}
 	// The gateway and ssh's port take long, and a continuation is launched under a lock every
 	// continuation waits for.
-	if spec.attach == nil && access.throughGateway() {
-		return continueGatewaySync(spec, newJob(), limit)
+	if spec.attach == nil && (access.throughGateway() || agent != nil) {
+		return continueSyncLater(spec, newJob(), limit)
 	}
 	if access != nil {
 		name, level, _ := parseModelAndThinking(access.Model, thinking)
@@ -1721,6 +1737,12 @@ func startJob(spec jobSpec) (*Job, error) {
 				hubGateway().Revoke(jobID)
 			}
 		}()
+	}
+
+	if agent != nil && agent.PromptHash != "" && remote != nil {
+		if err := sendAgentPrompt(spec.context(), remote, agent, checkoutID); err != nil {
+			return nil, err
+		}
 	}
 
 	execCtx, cancelFn := context.WithCancel(context.Background())
@@ -1757,6 +1779,9 @@ func startJob(spec jobSpec) (*Job, error) {
 				cancelFn()
 				return nil, err
 			}
+		}
+		if agent != nil && agent.PromptHash != "" {
+			init["agent"] = map[string]any{"prompt_sha256": agent.PromptHash}
 		}
 		if lease != nil {
 			init["config"] = access.overlay(plan.Overlay)
@@ -2185,6 +2210,7 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		CallerModels:       callerModels,
 		Sync:               syncOptions,
 	}
+	spec.applyAgent()
 	if idempotencyKey != "" {
 		if globalIdempotency == nil {
 			return mcp.NewToolResultError("idempotency_key is unavailable: the idempotency store did not start"), nil

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +52,7 @@ var hubIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
 type syncSpec struct {
 	From       string
 	AllowLarge bool
+	agent      *agentSpec
 	// prior is set by a continuation, which reuses the finished job's checkout.
 	prior *jobSync
 }
@@ -101,7 +103,8 @@ type jobSync struct {
 	// Unsent is the prompt of the current launch until omp acknowledges it.
 	Unsent string `json:"unsent,omitempty"`
 	// HostLive marks that the host may still run this job's omp: it is stopped before collecting.
-	HostLive bool `json:"host_live,omitempty"`
+	HostLive bool      `json:"host_live,omitempty"`
+	Agent    *jobAgent `json:"agent,omitempty"`
 	// Access is what the job's models run on; a continuation keeps it.
 	Access *modelAccess `json:"access,omitempty"`
 	// Landed marks work the user's branch has taken, so the checkout is not needed any more.
@@ -135,8 +138,19 @@ func syncArg(args map[string]any) (*syncSpec, error) {
 			spec.AllowLarge = allow
 			continue
 		}
+		if key == "agent" {
+			if value == nil {
+				continue
+			}
+			agent, err := parseAgentSpec(value)
+			if err != nil {
+				return nil, err
+			}
+			spec.agent = agent
+			continue
+		}
 		if key != "from" {
-			return nil, fmt.Errorf(`sync has no option %q; it takes from: "working" (the default) or "commit", and allow_large`, key)
+			return nil, fmt.Errorf(`sync has no option %q; it takes from: "working" (the default) or "commit", allow_large and agent`, key)
 		}
 		from, _ := value.(string)
 		if from != "working" && from != "commit" {
@@ -158,7 +172,7 @@ func (s *jobSync) next() *jobSync {
 	return &jobSync{
 		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
 		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind,
-		Setup: s.Setup, Check: s.Check, EnvFile: s.EnvFile, Access: s.Access, PickID: s.PickID,
+		Setup: s.Setup, Check: s.Check, EnvFile: s.EnvFile, Agent: s.Agent, Access: s.Access, PickID: s.PickID,
 	}
 }
 
@@ -186,6 +200,9 @@ func (j *Job) syncViewLocked() map[string]any {
 		if value != "" {
 			view[key] = value
 		}
+	}
+	if st.Agent != nil {
+		view["agent"] = st.Agent.Name
 	}
 	if st.Changed != nil {
 		view["changed"] = *st.Changed
@@ -282,6 +299,10 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	if err != nil {
 		return nil, fmt.Errorf("cannot read this hub's id: %w", err)
 	}
+	agent := spec.Sync.agent
+	if agent != nil && !slices.Contains(hello.Features, "agent") {
+		return nil, oldLauncher(spec.Machine, remote)
+	}
 	// Before anything of the repository is read: a host that cannot run the model gets no snapshot.
 	access, lease, modelWarnings, err := chooseModelAccess(ctx, remote, spec.Machine, job.ID, want)
 	if err != nil {
@@ -310,6 +331,15 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	}
 	logFile.Close()
 
+	var kept *jobAgent
+	warnings := append(snap.Warnings, modelWarnings...)
+	if agent != nil {
+		if kept, err = saveAgent(agent, job.ID); err != nil {
+			return nil, errors.Join(err, dropSnapshot(ctx, snap.Root, job.ID))
+		}
+		warnings = append(warnings, agentWarnings(agent, spec.Machine, hello.Omp)...)
+	}
+
 	prepareCtx, cancel := context.WithCancel(context.Background())
 	launched := make(chan struct{})
 	job.CWD = ""
@@ -318,7 +348,8 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		Root: snap.Root, CommonDir: snap.CommonDir, Subdir: snap.Subdir, Branch: snap.Branch, Head: snap.Head, Base: snap.Base,
 		RepoKey: syncRepoKey(hub, snap.CommonDir), CheckoutID: job.ID,
 		Setup: config.Setup, Check: config.Check, EnvFile: config.EnvFile,
-		Warnings: append(snap.Warnings, modelWarnings...),
+		Warnings: warnings,
+		Agent:    kept,
 		Access:   access,
 		PickID:   ompTakesSessionID(hello.Omp),
 		cancel:   cancel, launched: launched,
@@ -347,9 +378,9 @@ func (j *Job) reportAccessModel(access *modelAccess) {
 	}
 }
 
-// continueGatewaySync answers for a continuation at once and starts its omp afterwards. The checkout
+// continueSyncLater answers for a continuation at once and starts its omp afterwards. The checkout
 // is already on the host, so the job is preparing until omp gets its launch line.
-func continueGatewaySync(spec jobSpec, job *Job, limit time.Duration) (*Job, error) {
+func continueSyncLater(spec jobSpec, job *Job, limit time.Duration) (*Job, error) {
 	store := globalStore
 	logFile, err := os.OpenFile(job.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
@@ -412,7 +443,13 @@ func (s *JobStore) settlePrepare(j *Job, err error) {
 		s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})
 	}
 	discard := j.Sync.Discard
+	// A job that ended without a checkout cannot be continued.
+	unused := j.Status != "running" && j.Sync.Checkout == "" && j.Sync.Agent != nil
+	checkoutID := j.Sync.CheckoutID
 	j.mu.Unlock()
+	if unused {
+		dropAgentPrompt(checkoutID)
+	}
 	if discard {
 		s.discardSync(j)
 	}
@@ -818,7 +855,11 @@ func (s *JobStore) discardSync(j *Job) {
 	defer cancel()
 	j.mu.RLock()
 	id, machine, root := j.ID, j.Machine, j.Sync.Root
+	hasAgent := j.Sync.Agent != nil
 	j.mu.RUnlock()
+	if hasAgent {
+		dropAgentPrompt(id)
+	}
 	if err := dropSnapshot(ctx, root, id); err != nil {
 		log.Printf("job %s: the snapshot refs could not be removed: %v", id, err)
 	}

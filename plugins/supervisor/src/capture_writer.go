@@ -44,6 +44,8 @@ type captureWriter struct {
 	timerAt time.Time
 	err     error
 	closed  bool
+	// dropPrompt keeps the system prompt of get_state answers out of the capture.
+	dropPrompt bool
 }
 
 type heldFrame struct {
@@ -167,9 +169,36 @@ func (w *captureWriter) frameLocked(line []byte, now time.Time) {
 	case "agent_end", "agent_pause", "turn_end":
 		w.flushAllLocked(now)
 		w.writeLocked(line)
+	case "response":
+		if w.dropPrompt && frame.Command == "get_state" {
+			line = withoutSystemPrompt(line)
+		}
+		w.writeLocked(line)
 	default:
 		w.writeLocked(line)
 	}
+}
+
+// withoutSystemPrompt returns a get_state answer without its system prompt, or nothing when it cannot
+// be read.
+func withoutSystemPrompt(line []byte) []byte {
+	var frame, data map[string]json.RawMessage
+	if json.Unmarshal(line, &frame) != nil || json.Unmarshal(frame["data"], &data) != nil {
+		return nil
+	}
+	if _, ok := data["systemPrompt"]; !ok {
+		return line
+	}
+	delete(data, "systemPrompt")
+	var err error
+	if frame["data"], err = json.Marshal(data); err != nil {
+		return nil
+	}
+	out, err := json.Marshal(frame)
+	if err != nil {
+		return nil
+	}
+	return append(out, '\n')
 }
 
 func (w *captureWriter) writeLocked(line []byte) {
@@ -273,7 +302,9 @@ func (w *captureWriter) Close() error {
 		w.timer = nil
 	}
 	w.flushAllLocked(w.now())
-	if len(w.partial) > 0 {
+	// A cut answer cannot be stripped, so with a prompt to keep out it is dropped.
+	cut := w.dropPrompt && (bytes.Contains(w.partial, []byte(`"systemPrompt"`)) || isChunkLine(w.partial))
+	if len(w.partial) > 0 && !cut {
 		w.writeLocked(w.partial)
 		w.partial = nil
 	}

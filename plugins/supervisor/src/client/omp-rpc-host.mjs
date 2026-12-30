@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { StringDecoder } from "node:string_decoder";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 export function launchOptions(input, home = os.homedir()) {
     if (!input || typeof input !== "object" || Array.isArray(input))
         throw new Error("Launch configuration must be an object");
@@ -298,6 +298,28 @@ function gatewayLaunch(value) {
 // removal of the job clears what a killed launcher left.
 function launchDir(paths, jobId) {
     return path.join(paths.tmp, `launch-${jobId}`);
+}
+// The agent's prompt is stored beside the job's records: it is too large for the launch line.
+const AGENT_PROMPT_LIMIT = 256 * 1024;
+function promptRecord(paths, jobId) {
+    return path.join(paths.root, "jobs", `${jobId}.prompt`);
+}
+// Puts the stored prompt the launch asks for into the launch folder.
+function writeAgentPrompt(paths, jobId, agent, dir) {
+    let text;
+    try {
+        text = fs.readFileSync(promptRecord(paths, jobId));
+    }
+    catch (error) {
+        if (error.code !== "ENOENT")
+            throw error;
+    }
+    if (!text || createHash("sha256").update(text).digest("hex") !== agent?.prompt_sha256)
+        throw new Error("This host does not hold the agent prompt the launch names");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, "agent.md");
+    fs.writeFileSync(file, text, { mode: 0o600 });
+    return file;
 }
 function writeGateway(dir, gateway) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -805,6 +827,7 @@ function removeCheckout(paths, request) {
     fs.rmSync(markerFile, { force: true });
     fs.rmSync(execRecord(paths, jobId), { force: true });
     fs.rmSync(runRecord(paths, jobId), { force: true });
+    fs.rmSync(promptRecord(paths, jobId), { force: true });
     // A marker is written before the managed copy is used, so another job of this repository shows here.
     // One whose marker cannot be read may be such a job.
     if (!request.keep_repo && HOST_ID.test(marker.repo_key) && markers(paths).every(other => other.marker?.repo_key && other.marker.repo_key !== marker.repo_key))
@@ -838,7 +861,7 @@ const SYNC_OPS = {
             return run.status === 0 ? run.stdout.trim().split("\n")[0].trim() : "";
         };
         await sendReply({
-            type: "hello", protocol: HOST_PROTOCOL, features: ["sync"], platform: process.platform, arch: process.arch, home,
+            type: "hello", protocol: HOST_PROTOCOL, features: ["sync", "agent"], platform: process.platform, arch: process.arch, home,
             omp: version(binary, ["--version"]), git: version("git", ["--version"], gitEnv()).replace(/^git version /, ""), node: process.versions.node,
         });
     },
@@ -873,6 +896,25 @@ const SYNC_OPS = {
         finally {
             removeTree(temp);
         }
+    },
+    async agent_prompt(request, { paths, header }) {
+        const temp = makeTemp(path.join(paths.tmp, "prompt-"));
+        try {
+            const file = path.join(temp, "prompt");
+            // Read everything before refusing anything, as sync_receive does.
+            const bytes = await spoolStdin(file, header);
+            const jobId = ownedJob(paths, request);
+            if (bytes > AGENT_PROMPT_LIMIT)
+                throw new HostError("invalid_request", `The agent prompt is over the limit of ${AGENT_PROMPT_LIMIT} bytes.`);
+            if (bytes !== request.bytes)
+                throw new HostError("invalid_request", `The agent prompt arrived with ${bytes} of ${request.bytes} bytes.`);
+            fs.chmodSync(file, 0o600);
+            renameRetrying(file, promptRecord(paths, jobId));
+        }
+        finally {
+            removeTree(temp);
+        }
+        await sendReply({ type: "agent_prompt", stored: true });
     },
     async sync_list(request, { paths }) {
         await sendReply(listCheckouts(paths, request));
@@ -912,9 +954,9 @@ const SYNC_OPS = {
 async function runSyncOp(request, context) {
     process.stdout.on("error", () => { });
     process.stderr.on("error", () => { });
-    // Only sync_receive reads past the first line.
+    // Only sync_receive and agent_prompt read past the first line.
     // exec keeps it open: closing it ends the command.
-    if (request.op !== "sync_receive" && request.op !== "exec")
+    if (request.op !== "sync_receive" && request.op !== "agent_prompt" && request.op !== "exec")
         process.stdin.destroy();
     try {
         await SYNC_OPS[request.op](request, context);
@@ -1083,7 +1125,9 @@ export async function runHost() {
             const gateway = input.gateway === undefined ? undefined : gatewayLaunch(input.gateway);
             if (gateway && input.job_id === undefined)
                 throw new Error("A gateway needs a job_id");
-            let gatewayDir = "", routing;
+            if (input.agent !== undefined && input.job_id === undefined)
+                throw new Error("An agent needs a job_id");
+            let jobDir = "", routing, promptFile;
             if (input.job_id !== undefined) {
                 const paths = hostPaths(home);
                 const record = runRecord(paths, ownedJob(paths, input));
@@ -1095,8 +1139,8 @@ export async function runHost() {
                     return;
                 run = newRun(record, input.session_id || (options.args.includes("--session-id") ? input.session_id_new : ""), () => closing);
                 process.on("SIGHUP", stop);
-                gatewayDir = launchDir(paths, input.job_id);
-                removeTree(gatewayDir);
+                jobDir = launchDir(paths, input.job_id);
+                removeTree(jobDir);
             }
             let overlayDir = "";
             const dropOverlay = () => { if (overlayDir) {
@@ -1107,8 +1151,13 @@ export async function runHost() {
                 overlayDir = "";
             } };
             process.on("exit", dropOverlay);
+            if (input.agent !== undefined) {
+                overlayDir = jobDir;
+                promptFile = writeAgentPrompt(hostPaths(home), input.job_id, input.agent, jobDir);
+                options.args = [`--append-system-prompt=${promptFile}`, ...options.args];
+            }
             if (gateway) {
-                overlayDir = gatewayDir;
+                overlayDir = jobDir;
                 routing = writeGateway(overlayDir, gateway);
                 options.args = ["-e", routing.extension, ...options.args];
             }

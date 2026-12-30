@@ -55,7 +55,8 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-async function harness() {
+async function harness(features: { sync_agent?: boolean } = { sync_agent: true }) {
+  const capabilities = { allowed: true, ready: true, sync: true, ...features };
   const sent: { model?: string; sync: { agent: Record<string, unknown> } }[] = [], hooks = new Map(), tools = new Map();
   const pi = {
     on: (event: string, fn: unknown) => hooks.set(event, fn), getSessionName: () => "definition", registerCommand() {},
@@ -70,7 +71,7 @@ async function harness() {
     const body = JSON.parse(String(options.body));
     const name = body.params?.name;
     if (name === "run") sent.push(body.params.arguments);
-    const out = name === "capabilities" ? { protocolVersion: 1, operations: { run: { allowed: true, ready: true, sync: true } } }
+    const out = name === "capabilities" ? { protocolVersion: 1, operations: { run: capabilities } }
       : name === "events" ? { job_id: "sub_a", status: "running", stream_closed: true, has_more: false, reset: false, from_cursor: 0, next_cursor: 0, events: [] }
       : { job_id: "sub_a", status: "running", sync: { phase: "preparing" } };
     return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify(out) }] } });
@@ -144,6 +145,16 @@ test("an agent that cannot run remotely launches nothing and says why", async ()
     expect(res.content[0].text).not.toContain("é");
   }
   expect(h.sent).toEqual([]);
+});
+
+test("a hub that does not confirm sync.agent gets no launch with an agent, and still one without", async () => {
+  const h = await harness({});
+  const res = await h.run({ agent: "helper", sync: true });
+  expect(res.isError).toBe(true);
+  expect(res.content[0].text).toContain("did not confirm sync.agent");
+  expect(h.sent).toEqual([]);
+  await h.run({ sync: true });
+  expect(h.sent).toHaveLength(1);
 });
 
 test("agent without sync is refused", async () => {

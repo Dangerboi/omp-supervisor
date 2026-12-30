@@ -28,6 +28,7 @@ func handleCapabilities(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallTo
 		}
 		if op == "run" {
 			features["sync"] = ready[op]
+			features["sync_agent"] = ready[op]
 		}
 		operations[op] = features
 	}

@@ -594,6 +594,10 @@ func (c *rpcChild) readLoop(stdout io.ReadCloser) {
 	if c.logFile != nil {
 
 		capture = newCaptureWriter(c.logFile, captureCoalesceWindow())
+		c.job.mu.RLock()
+		// get_state answers with the system prompt, which holds the agent's.
+		capture.dropPrompt = c.job.Sync != nil && c.job.Sync.Agent != nil
+		c.job.mu.RUnlock()
 		input = io.TeeReader(stdout, capture)
 	}
 
