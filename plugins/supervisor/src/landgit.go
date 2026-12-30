@@ -563,41 +563,11 @@ func landMessage(o landOptions) string {
 }
 
 func runLandHooks(ctx context.Context, o landOptions, tree, gitDir, msgFile string) error {
-	var config []string
-	hooks, err := gitOutputUser(ctx, tree, "config", "--type=path", "--get", "core.hooksPath")
-	if err != nil && gitExitCode(err) != 1 {
+	folder, err := landHooksFolder(ctx, o, tree)
+	if err != nil {
 		return err
 	}
-	if filepath.IsAbs(hooks) {
-		inside, err := inWorktree(ctx, o.Root, hooks)
-		if err != nil {
-			return err
-		}
-		if inside != "" {
-			hooks = inside
-			config = []string{"-c", "core.hooksPath=" + filepath.Join(tree, inside)}
-		}
-	}
-	if hooks != "" && !filepath.IsAbs(hooks) {
-		changed, err := landChangedPaths(ctx, o.Root, o.Parent, o.Tree)
-		if err != nil {
-			return err
-		}
-		if path := changedHook(tree, hooks, changed); path != "" {
-			return fmt.Errorf("the change touches %s, which belongs to the hooks folder %s (core.hooksPath); hooks the job wrote do not run on this machine", path, hooks)
-		}
-		// Hooks that a tool generates into an ignored folder, as husky does, are
-		// only in the user's checkout; without this they would be skipped silently.
-		if _, err := os.Stat(filepath.Join(tree, hooks)); errors.Is(err, fs.ErrNotExist) {
-			folder, err := userHooksDir(ctx, o.Root, hooks)
-			if err != nil {
-				return err
-			}
-			if folder != "" {
-				config = []string{"-c", "core.hooksPath=" + folder}
-			}
-		}
-	}
+	config := []string{"-c", "core.hooksPath=" + folder}
 	hookCtx, cancel := context.WithTimeout(ctx, o.HookLimit)
 	defer cancel()
 	for _, hook := range [][]string{{"pre-commit"}, {"prepare-commit-msg", "--", msgFile, "message"}, {"commit-msg", "--", msgFile}} {
@@ -609,6 +579,62 @@ func runLandHooks(ctx context.Context, o landOptions, tree, gitDir, msgFile stri
 		}
 	}
 	return nil
+}
+
+// landHooksFolder answers two questions. Do the merged files hold the hooks folder? Then that is
+// used, which the job must not have changed. Else it is the folder git takes for a commit of the
+// user's in the job's worktree, or in the main one once that is gone.
+func landHooksFolder(ctx context.Context, o landOptions, tree string) (string, error) {
+	top, err := gitOutput(ctx, o.Root, nil, "rev-parse", "--show-toplevel")
+	gone := err != nil
+	if gone {
+		list, err := gitOutput(ctx, o.Root, nil, "worktree", "list", "--porcelain", "-z")
+		if err != nil {
+			return "", err
+		}
+		top, _ = strings.CutPrefix(strings.SplitN(list, "\x00", 2)[0], "worktree ")
+	}
+	hooks, err := gitOutputUser(ctx, top, "config", "--type=path", "--get", "core.hooksPath")
+	if err != nil && gitExitCode(err) != 1 {
+		return "", err
+	}
+	if hooks == "" {
+		common, err := gitOutput(ctx, o.Root, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		return filepath.Join(common, "hooks"), err
+	}
+	folder, inside := hooks, ""
+	if filepath.IsAbs(hooks) {
+		if inside, err = inWorktree(ctx, o.Root, hooks); err != nil {
+			return "", err
+		}
+	} else {
+		folder = filepath.Join(top, hooks)
+		if clean := filepath.Clean(hooks); clean != ".." && !strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+			inside = clean
+		}
+	}
+	if inside != "" {
+		changed, err := landChangedPaths(ctx, o.Root, o.Parent, o.Tree)
+		if err != nil {
+			return "", err
+		}
+		if path := changedHook(tree, inside, changed); path != "" {
+			return "", fmt.Errorf("the change touches %s, which belongs to the hooks folder %s (core.hooksPath); hooks the job wrote do not run on this machine", path, inside)
+		}
+		if held := filepath.Join(tree, inside); isDir(held) {
+			return held, nil
+		}
+	}
+	// Without the worktree a generated folder is lost, and its hooks would be skipped silently.
+	if gone && !isDir(folder) {
+		return "", fmt.Errorf("the hooks cannot run: the worktree the job started in is gone, and core.hooksPath %q is neither in the merged files nor in %s", hooks, top)
+	}
+	return folder, nil
+}
+
+func isDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 // inWorktree returns path relative to the worktree of the repository it is in, or "" when it is in
@@ -651,29 +677,6 @@ func inWorktree(ctx context.Context, root, path string) (string, error) {
 		}
 	}
 	return found, nil
-}
-
-// userHooksDir finds a relative hooks folder that the merged files do not hold: in the job's
-// worktree, where a commit of the user's would look, and in the main one once that is gone.
-// "" means a commit there would run no hooks either.
-func userHooksDir(ctx context.Context, root, hooks string) (string, error) {
-	top, err := gitOutput(ctx, root, nil, "rev-parse", "--show-toplevel")
-	gone := err != nil
-	if gone {
-		list, err := gitOutput(ctx, root, nil, "worktree", "list", "--porcelain", "-z")
-		if err != nil {
-			return "", err
-		}
-		top, _ = strings.CutPrefix(strings.SplitN(list, "\x00", 2)[0], "worktree ")
-	}
-	folder := filepath.Join(top, hooks)
-	if info, err := os.Stat(folder); err == nil && info.IsDir() {
-		return folder, nil
-	}
-	if gone {
-		return "", fmt.Errorf("the hooks cannot run: the worktree the job started in is gone, and core.hooksPath %q is neither in the merged files nor in %s", hooks, top)
-	}
-	return "", nil
 }
 
 // changedHook returns a changed path that is part of the hooks folder, or of what a hook in it
@@ -774,6 +777,37 @@ func gitOutputUser(ctx context.Context, dir string, args ...string) (string, err
 // landStep is where a test stands, or dies, between the steps of a move.
 var landStep = func(string) {}
 
+// landTakenError says a commit made during the move took the landing's files in.
+type landTakenError struct{ commit string }
+
+func (e *landTakenError) Error() string {
+	return "the commit " + e.commit + " took the landing in"
+}
+
+// tookIn returns the branch's tip when it moved on from tip to a commit that holds each of paths as
+// commit does, else "".
+func tookIn(ctx context.Context, root, branch, tip, commit string, paths []string) (string, error) {
+	now, err := gitCommit(ctx, root, "refs/heads/"+branch)
+	if err != nil || now == "" || now == tip {
+		return "", err
+	}
+	if on, err := isAncestor(ctx, root, tip, now); err != nil || !on {
+		return "", err
+	}
+	out, err := landChangedPaths(ctx, root, now, commit)
+	if err != nil {
+		return "", err
+	}
+	differs := map[string]bool{}
+	for _, path := range out {
+		differs[path] = true
+	}
+	if slices.ContainsFunc(paths, func(p string) bool { return differs[p] }) {
+		return "", nil
+	}
+	return now, nil
+}
+
 var errLandHeadMoved = errors.New("the branch was checked out or switched away from during the landing")
 
 // landPartialError is a move that left files of the landing in a worktree. It is never tried again,
@@ -860,6 +894,9 @@ func moveCheckedOut(ctx context.Context, t *target, commit string) error {
 		return &landOverwriteError{overlap}
 	}
 	landStep("head")
+	if err := refreshIndex(ctx, wt); err != nil {
+		return err
+	}
 	// A refusal comes before git writes anything; a failure after a clean rehearsal may not.
 	if err := moveGit(ctx, wt, "read-tree", "-n", "-m", "-u", t.Tip, commit); err != nil {
 		return err
@@ -888,9 +925,20 @@ func moveCheckedOut(ctx context.Context, t *target, commit string) error {
 	// Also after a move that ran out of time.
 	back, cancel := context.WithTimeout(context.WithoutCancel(ctx), landMoveLimit)
 	defer cancel()
-	if backErr := bringOver(back, wt, commit, t.Tip); backErr != nil {
+	// Back to what HEAD is by now, not to the old tip: a two-way merge keeps the files that a commit
+	// of the user's took in, which going to the tip would stage in reverse.
+	head, backErr := gitCommit(back, wt, "HEAD")
+	if backErr == nil {
+		backErr = bringOver(back, wt, commit, head)
+	}
+	if backErr != nil {
 		left, readErr := dirtyOverlap(back, t, changed)
 		return partialMove(back, t, commit, left, errors.Join(err, backErr, readErr))
+	}
+	if taken, readErr := tookIn(back, t.Root, t.Branch, t.Tip, commit, changed); readErr != nil {
+		return errors.Join(err, readErr)
+	} else if taken != "" {
+		return &landTakenError{taken}
 	}
 	return err
 }
@@ -898,11 +946,15 @@ func moveCheckedOut(ctx context.Context, t *target, commit string) error {
 // bringOver takes index and files from one commit to another: git keeps staged and flagged
 // entries, applies filters and sparse rules, and takes and frees the index lock.
 func bringOver(ctx context.Context, worktree, from, to string) error {
-	// Without this a changed stat alone makes git refuse.
-	if err := moveGit(ctx, worktree, "update-index", "-q", "--refresh"); err != nil {
+	if err := refreshIndex(ctx, worktree); err != nil {
 		return err
 	}
 	return moveGit(ctx, worktree, "read-tree", "-m", "-u", "--no-recurse-submodules", from, to)
+}
+
+// refreshIndex has git look at files whose times changed: read-tree refuses them unread.
+func refreshIndex(ctx context.Context, worktree string) error {
+	return moveGit(ctx, worktree, "update-index", "-q", "--refresh")
 }
 
 // moveGit runs a git command of a move in a process group of its own, so that what kills the hub's
@@ -955,16 +1007,19 @@ func partialMove(ctx context.Context, t *target, commit string, paths []string, 
 	if len(paths) > 0 {
 		fmt.Fprintf(&b, "; git reports these files there: %s", namedPaths(paths))
 	}
-	restore := fmt.Sprintf("git -C %s diff --name-only --no-renames %s %s | git -C %s --literal-pathspecs restore --source=%s --staged --worktree --pathspec-from-file=-",
-		wt, t.Tip, commit, wt, commit)
-	fmt.Fprintf(&b, ". Save edits of your own in them first.")
+	// read-tree --reset needs no list of paths, works whichever side the index is on, and writes
+	// nothing through a link. What it keeps is what the two commits have alike.
+	reset := func(from, to string) string {
+		return fmt.Sprintf("git -C %s read-tree --reset -u %s %s", wt, from, to)
+	}
+	fmt.Fprintf(&b, ". Save your own edits and files at the paths of the landing first.")
 	if lock, err := indexLock(ctx, t.Worktree); err == nil {
 		if _, err := os.Lstat(lock); err == nil {
 			fmt.Fprintf(&b, " Remove %s once no git command runs there.", lock)
 		}
 	}
-	fmt.Fprintf(&b, " To finish, run `%s` and then `git -C %s update-ref refs/heads/%s %s %s`. To undo, run that first command and then `git -C %s read-tree -m -u %s %s`.",
-		restore, wt, t.Branch, commit, t.Tip, wt, commit, t.Tip)
+	fmt.Fprintf(&b, " To finish, run `%s` and then `git -C %s update-ref %s %s %s`. To undo, run that first command and then `%s`.",
+		reset(t.Tip, commit), wt, shellQuote("refs/heads/"+t.Branch), commit, t.Tip, reset(commit, t.Tip))
 	return &landPartialError{b.String()}
 }
 
@@ -1011,6 +1066,11 @@ func finishMove(ctx context.Context, root, branch, commit, worktree string) (mov
 	changed, err := landChangedPaths(ctx, root, tip, commit)
 	if err != nil {
 		return false, err
+	}
+	if taken, err := tookIn(ctx, root, branch, tip, commit, changed); err != nil {
+		return false, err
+	} else if taken != "" {
+		return false, &landTakenError{taken}
 	}
 	on, err := onBranch(ctx, worktree, branch)
 	if err != nil {

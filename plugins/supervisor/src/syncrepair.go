@@ -39,6 +39,12 @@ type repairFailure struct {
 	markerless []string
 }
 
+// undecidedFiles is replaced, never changed, as the record that holds it is.
+type undecidedFiles struct {
+	Commit string   `json:"commit"`
+	Paths  []string `json:"paths"`
+}
+
 // repairRecord is all a job keeps of its last repair. It is written before the checkout is
 // touched; closeRepairLocked alone ends it being open.
 type repairRecord struct {
@@ -51,6 +57,9 @@ type repairRecord struct {
 	// Undecided are conflicted files git left no markers in: one that stays as Commit holds it was
 	// not decided by anyone, so it must not land.
 	Undecided []string `json:"undecided,omitempty"`
+	// Before are the undecided files with the commit they were given in, from before this repair.
+	// Undecided take their place once a result builds on Commit: the checkout may never get it.
+	Before *undecidedFiles `json:"before,omitempty"`
 	// Report is the job's from before the repair.
 	Report string `json:"report,omitempty"`
 	// Try counts the repairs the author was resumed for.
@@ -114,6 +123,7 @@ func (j *Job) closeRepairLocked(built bool) bool {
 			}
 		}
 		next.Based = true
+		next.Before = &undecidedFiles{next.Commit, next.Undecided}
 		j.Sync.FrameBase = next.Frame
 	}
 	j.Sync.Repair = &next
@@ -125,35 +135,53 @@ func (s *JobStore) pruneUndecided(ctx context.Context, j *Job, root, result stri
 	j.mu.RLock()
 	r := j.Sync.Repair
 	j.mu.RUnlock()
-	if r == nil || len(r.Undecided) == 0 {
+	if r == nil {
 		return nil, nil
 	}
-	// A result that does not build on the commit says nothing about the files in it.
-	have, err := gitCommit(ctx, root, r.Commit)
-	if err != nil || have == "" {
-		return nil, err
+	builtOn := func(commit string) (bool, error) {
+		have, err := gitCommit(ctx, root, commit)
+		if err != nil || have == "" {
+			return false, err
+		}
+		return isAncestor(ctx, root, commit, result)
 	}
-	built, err := isAncestor(ctx, root, r.Commit, result)
-	if err != nil || !built {
-		return nil, err
-	}
-	out, err := gitOutput(ctx, root, nil, "diff-tree", "-r", "-z", "--no-renames", "--name-only", r.Commit, result)
+	// A result that does not build on the repair's commit says nothing about the files in it.
+	built, err := builtOn(r.Commit)
 	if err != nil {
 		return nil, err
 	}
-	changed := map[string]bool{}
-	for _, path := range splitNUL(out) {
-		changed[path] = true
+	pair := r.Before
+	if built {
+		pair = &undecidedFiles{r.Commit, r.Undecided}
 	}
-	left := slices.DeleteFunc(slices.Clone(r.Undecided), func(path string) bool { return changed[path] })
-	if len(left) != len(r.Undecided) {
-		next := *r
+	if pair == nil {
+		return nil, nil
+	}
+	left := pair.Paths
+	seen, err := builtOn(pair.Commit)
+	if err != nil {
+		return nil, err
+	}
+	if seen && len(left) > 0 {
+		out, err := gitOutput(ctx, root, nil, "diff-tree", "-r", "-z", "--no-renames", "--name-only", pair.Commit, result)
+		if err != nil {
+			return nil, err
+		}
+		changed := map[string]bool{}
+		for _, path := range splitNUL(out) {
+			changed[path] = true
+		}
+		left = slices.DeleteFunc(slices.Clone(left), func(path string) bool { return changed[path] })
+	}
+	next := *r
+	next.Before = &undecidedFiles{pair.Commit, left}
+	if built {
 		next.Undecided = left
-		j.mu.Lock()
-		j.Sync.Repair = &next
-		j.mu.Unlock()
-		s.save(j)
 	}
+	j.mu.Lock()
+	j.Sync.Repair = &next
+	j.mu.Unlock()
+	s.save(j)
 	return left, nil
 }
 
@@ -312,7 +340,7 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	j.mu.Lock()
 	next.Report = j.Report
 	if r := j.Sync.Repair; r != nil {
-		next.Based = r.Based
+		next.Based, next.Before = r.Based, r.Before
 	}
 	j.Sync.Repair = next
 	j.mu.Unlock()

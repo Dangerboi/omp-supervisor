@@ -390,8 +390,11 @@ func (s *JobStore) moveLanding(ctx context.Context, j *Job, t *target, commit st
 	err := retryMove(moveCtx, func() (again bool, err error) {
 		err = moveBranch(moveCtx, t, commit)
 		// The move is judged by its result, whatever it reported, and not by a context it used up.
+		var taken *landTakenError
 		var readErr error
-		if on, readErr = landedOn(t.Root, t.Branch, commit); readErr != nil {
+		if errors.As(err, &taken) {
+			on = true
+		} else if on, readErr = landedOn(t.Root, t.Branch, commit); readErr != nil {
 			return false, &landUnknownError{readErr}
 		}
 		j.mu.RLock()
@@ -424,6 +427,10 @@ func (s *JobStore) moveLanding(ctx context.Context, j *Job, t *target, commit st
 			return landOutcome{}, true
 		}
 		return landWait("%v", err), false
+	}
+	var taken *landTakenError
+	if errors.As(err, &taken) {
+		commit = taken.commit
 	}
 	if err != nil {
 		log.Printf("job %s: its work is on %s although the move failed: %v", j.ID, t.Branch, err)
@@ -777,6 +784,10 @@ func (s *JobStore) takeUpMove(j *Job) (landOutcome, bool) {
 	defer cancel()
 	moved, err := finishMove(ctx, root, st.Branch, l.Commit, l.Worktree)
 	var partial *landPartialError
+	var taken *landTakenError
+	if errors.As(err, &taken) {
+		moved, l.Commit, err = true, taken.commit, nil
+	}
 	switch {
 	case moved:
 		if tip, err := gitCommit(ctx, root, l.Commit+"^"); err == nil {
