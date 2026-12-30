@@ -36,7 +36,11 @@ fi`)
 func (e *syncEnv) collectLate(job *Job) *Job {
 	e.t.Helper()
 	e.uncut("sync_collect")
+	// Only a collection that is cut has to give up soon, and the follow-up's may be again.
+	short := syncCollectLimit
+	syncCollectLimit = time.Minute
 	globalStore.cleanCheckouts()
+	syncCollectLimit = short
 	if view := e.view(job); view["error"] != nil {
 		e.t.Fatalf("not collected: %v", view)
 	}
@@ -105,6 +109,26 @@ func TestAConfirmationCountsWhenItsRepairIsCollectedLate(t *testing.T) {
 	next := e.collectLate(job)
 	e.lands(next)
 	if e.git("show", "main:data.bin") != "theirs" || !strings.Contains(e.git("show", "main:new.txt"), "new.txt") {
+		t.Fatalf("main: %s", e.git("log", "-p", "-1", "main"))
+	}
+}
+
+// A follow-up may finish a repair that failed, and then its own report confirms the files.
+func TestAFollowUpOfAFailedRepairConfirms(t *testing.T) {
+	e := newRepairEnv(t)
+	e.onRepair(`exit 7`)
+	job, _ := e.binaryAndText()
+	e.handed(job, 1, "the model broke")
+	res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[keep]"})
+	if res.IsError {
+		t.Fatalf("steer: %v", out)
+	}
+	next := e.job(out)
+	e.lands(next)
+	if got := len(e.repairPrompts()); got != 1 {
+		t.Fatalf("%d repairs were asked for", got)
+	}
+	if e.git("show", "main:data.bin") != "theirs" {
 		t.Fatalf("main: %s", e.git("log", "-p", "-1", "main"))
 	}
 }
