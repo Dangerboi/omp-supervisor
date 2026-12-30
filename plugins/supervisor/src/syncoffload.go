@@ -20,9 +20,6 @@ var (
 	placeAskLimit = 9500 * time.Millisecond
 	// A reserved place that no launch took is free again after this.
 	placeSlotLife = 90 * time.Second
-	// A job whose work only its session takes is ended once no session has read it for this long.
-	attachedUnread = 5 * time.Minute
-	attachedLook   = time.Second
 )
 
 // The plugin's key for a moved spawn begins with offloadKeyPrefix.
@@ -119,38 +116,28 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	if private.offload != "" {
 		mode = private.offload
 	}
-	switch {
-	case mode == offloadOnRequest:
+	if mode == offloadOnRequest {
 		return stay(`"offload" is "on_request"`)
-	case private.land != nil && *private.land == "branch":
-		return stay(`"land" is "branch", so no work may reach the folder`)
 	}
-	targets, err := loadRemoteMachines()
+	// The plugin asks for every task here, so a repository whose config keeps work away answers
+	// before any host or load is asked. A config that cannot be read is told only when it matters.
+	const landsOnBranch = `"land" is "branch", so no work may reach the folder`
+	if private.land != nil && *private.land == "branch" {
+		return stay(landsOnBranch)
+	}
+	repo, commonRoot, repoErr := placeConfig(ctx, cwd, commonDir, private)
+	if repoErr == nil && repo.Land == "branch" {
+		return stay(landsOnBranch)
+	}
+	pool, err := loadHostPool(ask.caller)
 	if err != nil {
 		return answer, err
 	}
-	visible, err := seenBy(ask.caller, targets)
-	if err != nil {
-		return answer, err
-	}
-	config, err := loadPlacementConfig(targets, visible)
-	if err != nil {
-		return answer, err
-	}
+	config := pool.config
 	p := s.placing()
 	here := localMachineName()
-	hosts, all := map[string]*remoteMachine{}, map[string]*remoteMachine{}
-	for alias, target := range targets {
-		if !placeableHost(alias, target) {
-			continue
-		}
-		all[alias] = &target
-		if visible(alias) {
-			hosts[alias] = &target
-		}
-	}
 	// Also for spawns that stay: CPU only counts once it has been measured for a while.
-	p.sample(all)
+	p.sample(pool.all)
 	var moving []int
 	if mode == offloadRemoteFirst {
 		for i := range ask.spawns {
@@ -169,15 +156,10 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 		if ask.session != "" {
 			delete(agents[here], heartbeatHolder+ask.session)
 		}
-		used := map[string]int{}
-		for machine, holders := range agents {
-			for _, n := range holders {
-				used[machine] += n
-			}
-		}
+		used := agents.counts()
 		used[here] += ask.running
 		for i := range ask.spawns {
-			if local.leftOut(placementRequest{}, used, config.groups, time.Now()) == "" {
+			if local.full(used, config.groups, time.Now()) == "" {
 				used[here]++
 				continue
 			}
@@ -187,15 +169,11 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	if len(moving) == 0 {
 		return answer, nil
 	}
-	if len(hosts) == 0 {
+	if len(pool.hosts) == 0 {
 		return stay("machines.json has no SSH omp host")
 	}
-	repo, commonRoot, err := placeConfig(ctx, cwd, commonDir, private)
-	if err != nil {
-		return answer, err
-	}
-	if repo.Land == "branch" {
-		return stay(`"land" is "branch", so no work may reach the folder`)
+	if repoErr != nil {
+		return answer, repoErr
 	}
 	if !ask.askHosts {
 		answer.AskHosts = true
@@ -206,7 +184,6 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	if err != nil {
 		return answer, fmt.Errorf("cannot read this hub's id: %w", err)
 	}
-	aliases := slices.Sorted(maps.Keys(hosts))
 	// The probes outlive this answer, so that what they learn is there for the next call.
 	// Each spawn goes by its own model.
 	candidates := map[spawnAsk][]hostCandidate{}
@@ -237,7 +214,7 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 					HostDown: hostDownSkip, Sync: &syncSpec{}}
 				question := s.placementAsk(probing, spec, needs, syncRepoKey(hub, commonDir))
 				question.cached = true
-				found, _ := p.probeAll(probing, question, config, aliases, targets)
+				found, _ := p.probeAll(probing, question, pool)
 				mu.Lock()
 				candidates[spawn] = found
 				mu.Unlock()
@@ -275,36 +252,6 @@ func placeConfig(ctx context.Context, cwd, commonDir string, private *configKeys
 	}
 	repo, err := loadRepoConfig(ctx, &repoSnapshot{Root: root, CommonDir: commonDir, Base: head}, "")
 	return repo, root, err
-}
-
-// endUnread cancels an attached job that no session has read for attachedUnread while its agent is
-// still to finish: nothing would take its work. It counts its own looks, so that the time a
-// machine slept, when no session could read, is not counted.
-func (s *JobStore) endUnread(j *Job) {
-	goSync(func() {
-		var quiet time.Duration
-		var last time.Time
-		tick := time.NewTicker(attachedLook)
-		defer tick.Stop()
-		for range tick.C {
-			j.mu.RLock()
-			over, finished, seen := j.Status != "running", j.Sync.Pending != nil, j.Sync.seen
-			j.mu.RUnlock()
-			switch {
-			case over:
-				return
-			case finished || !seen.Equal(last):
-				quiet, last = 0, seen
-				continue
-			}
-			if quiet += attachedLook; quiet < attachedUnread {
-				continue
-			}
-			s.addWarning(j, fmt.Sprintf("No session read this job for %s, so it was ended.", attachedUnread))
-			s.cancelSyncJob(j)
-			return
-		}
-	})
 }
 
 type offeredSlot struct {

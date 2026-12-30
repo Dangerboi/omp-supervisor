@@ -318,14 +318,14 @@ func TestCheckoutOnAnAbsentHostIsListedAndTriedAgain(t *testing.T) {
 
 func TestCheckoutCleanerRunsByItself(t *testing.T) {
 	e := newCleanupEnv(t)
-	oldDelay, oldInterval := checkoutCleanupDelay, checkoutCleanupInterval
-	t.Cleanup(func() { checkoutCleanupDelay, checkoutCleanupInterval = oldDelay, oldInterval })
-	checkoutCleanupDelay, checkoutCleanupInterval = 10*time.Millisecond, 10*time.Millisecond
+	oldDelay, oldInterval := hourlyDelay, hourlyInterval
+	t.Cleanup(func() { hourlyDelay, hourlyInterval = oldDelay, oldInterval })
+	hourlyDelay, hourlyInterval = 10*time.Millisecond, 10*time.Millisecond
 	job := e.finished("[write kept.txt]")
 	e.cut("sync_list", "no route to host")
 	ageJob(job, 8)
 
-	t.Cleanup(startCheckoutCleaner())
+	t.Cleanup(startHourly())
 	e.until("a run against the absent host", func() bool { return e.ops("sync_list") >= 1 })
 	e.uncut("sync_list")
 	e.until("a later run to remove the checkout", func() bool { return !e.hasCheckout(job) })

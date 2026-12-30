@@ -2905,7 +2905,7 @@ func main() {
 	// Before any quota wait is armed: a job its resume has just started must not look interrupted.
 	globalStore.resumeSyncJobs()
 	globalStore.resumeQuotaWaits()
-	startCheckoutCleaner()
+	startHourly()
 	stopped := make(chan os.Signal, 1)
 	signal.Notify(stopped, os.Interrupt, syscall.SIGTERM)
 	go closeGatewayOnStop(stopped, os.Exit)

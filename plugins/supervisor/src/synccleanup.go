@@ -20,8 +20,6 @@ import (
 const defaultCheckoutDays = 7
 
 var (
-	checkoutCleanupDelay    = 5 * time.Minute
-	checkoutCleanupInterval = time.Hour
 	// checkoutHostLimit bounds one sync_list or sync_remove.
 	checkoutHostLimit = 2 * time.Minute
 )
@@ -32,40 +30,6 @@ func checkoutKeep() time.Duration {
 		days = n
 	}
 	return time.Duration(days) * 24 * time.Hour
-}
-
-// startCheckoutCleaner removes finished checkouts a while after start and then hourly. One goroutine
-// waits for each run, so two never overlap. The returned func ends it.
-func startCheckoutCleaner() (stop func()) {
-	quit, done := make(chan struct{}), make(chan struct{})
-	delay, interval := checkoutCleanupDelay, checkoutCleanupInterval
-	go func() {
-		defer close(done)
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		for {
-			select {
-			case <-quit:
-				return
-			case <-timer.C:
-			}
-			ran := make(chan struct{})
-			goSync(func() {
-				defer close(ran)
-				globalStore.cleanCheckouts()
-				// Each moved spawn left a key, and none matters once its job could have ended.
-				if globalIdempotency != nil {
-					globalIdempotency.prune(idempotencyRun, offloadKeyPrefix, time.Now().Add(-offloadKeyKept))
-				}
-			})
-			<-ran
-			timer.Reset(interval)
-		}
-	}()
-	return func() {
-		close(quit)
-		<-done
-	}
 }
 
 // checkoutKey names one checkout on one host; a job and its continuations share it.

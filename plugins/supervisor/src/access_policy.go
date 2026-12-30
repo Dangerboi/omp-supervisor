@@ -466,8 +466,20 @@ func machineAccessError(policy *accessPolicy, caller callerIdentity, machine str
 	return nil
 }
 
-func checkMachineVisible(ctx context.Context, machine string) error {
+// machineCheck answers, for one caller, why policy keeps it off a machine with that entry, or nil.
+func machineCheck(caller callerIdentity) (func(machine string, mpol *machinePolicy) error, error) {
 	policy, err := loadAccessPolicy()
+	if err != nil {
+		return nil, err
+	}
+	caller = policy.resolve(caller)
+	return func(machine string, mpol *machinePolicy) error {
+		return machineAccessError(policy, caller, machine, mpol)
+	}, nil
+}
+
+func checkMachineVisible(ctx context.Context, machine string) error {
+	check, err := machineCheck(callerFrom(ctx))
 	if err != nil {
 		return err
 	}
@@ -475,7 +487,32 @@ func checkMachineVisible(ctx context.Context, machine string) error {
 	if err != nil {
 		return err
 	}
-	return machineAccessError(policy, policy.resolve(callerFrom(ctx)), machine, mpol)
+	return check(machine, mpol)
+}
+
+// seenBy returns which of the configured machines the caller may use. Placing answers as if the
+// others were not configured.
+func seenBy(caller callerIdentity, targets map[string]remoteMachine) (func(string) bool, error) {
+	check, err := machineCheck(caller)
+	if err != nil {
+		return nil, err
+	}
+	return func(alias string) bool {
+		target, ok := targets[alias]
+		return ok && check(alias, target.Policy) == nil
+	}, nil
+}
+
+// configError is a file of the user's that cannot be read or does not parse.
+type configError struct{ error }
+
+func (e configError) Unwrap() error { return e.error }
+
+func unreadable(err error) error {
+	if err == nil {
+		return nil
+	}
+	return configError{err}
 }
 
 func globMatch(pattern, s string) bool {

@@ -90,18 +90,6 @@ type hubFault struct{ error }
 
 func (f hubFault) Unwrap() error { return f.error }
 
-// configError is a file of the user's that cannot be read or does not parse.
-type configError struct{ error }
-
-func (e configError) Unwrap() error { return e.error }
-
-func unreadable(err error) error {
-	if err == nil {
-		return nil
-	}
-	return configError{err}
-}
-
 // sessionHosts keeps the hosts each session skips. A session is the caller the hub knows by its
 // token together with the root session the caller names.
 type sessionHosts struct {
