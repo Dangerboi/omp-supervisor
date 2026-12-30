@@ -253,6 +253,8 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 		j.mu.Unlock()
 		return nil
 	}
+	// First of all, so that every end below, and the resumed launch, start from what was said.
+	j.takeRecordLocked(state)
 	if j.deadlinePassedLocked(time.Now()) {
 		// Its timer may not have fired yet, as after a sleep, and an extension would then leave
 		// the job reconnecting with nobody trying.
@@ -271,8 +273,7 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 	}
 	// A finished turn counts when it is the last launch's. A refused prompt is never acknowledged, and another one
 	// would be refused too.
-	ours := state.LaunchID == st.LaunchID
-	if state.State == "finished" && ours || state.Code == costCapReason {
+	if state.State == "finished" && state.LaunchID == st.LaunchID || state.Code == costCapReason {
 		s.finishFromRecordLocked(j, state)
 		j.mu.Unlock()
 		return nil
@@ -337,14 +338,6 @@ func (s *JobStore) finishFromRecordLocked(j *Job, state hostRun) {
 		s.endForkedLocked(j, sanitizeSecretString(state.Forked))
 		return
 	}
-	// The record holds what the last launch's turns said, of the task and beside it.
-	if state.Report != "" && !j.reportPinned {
-		j.Report = sanitizeSecretString(state.Report)
-	}
-	if state.Added != "" {
-		j.Added = sanitizeSecretString(state.Added)
-	}
-	j.TurnAdded = state.AddedTurn
 	if state.Code == costCapReason {
 		s.endCostCapLocked(j, sanitizeSecretString(state.Error))
 		return

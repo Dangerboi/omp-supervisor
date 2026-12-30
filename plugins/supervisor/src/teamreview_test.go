@@ -544,6 +544,7 @@ func TestTeamEveryKindOfTurnKeepsTheReport(t *testing.T) {
 		"resume of a task turn":    {[]step{user("do more"), user(resume), said("resumed")}, "resumed"},
 		"resume of an added turn":  {[]step{user(sibling), user(resume), said("finished")}, below("task report", "finished")},
 		"quota resume of an added": {[]step{user(sibling), user(quotaResumePrompt), said("finished")}, below("task report", "finished")},
+		"sibling joins a resume":   {[]step{user("do more"), said("steered"), user(resume), user(sibling), said("both")}, "both"},
 		"quota resume of a task":   {[]step{user(quotaResumePrompt), said("finished")}, "finished"},
 		"repair after an added":    {[]step{user(sibling), said("aside"), user("The work does not apply. Repair it."), said("repaired")}, below("repaired", "aside")},
 	} {
@@ -568,7 +569,8 @@ func TestTeamARecordReadBackKeepsTheReport(t *testing.T) {
 		"error in a task turn":      {`{"report":"task report"}`, `{"error":"provider fell over"}`, "provider fell over"},
 		"a masked secret":           {fmt.Sprintf(`{"report":%q,"turn_added":true}`, secret), fmt.Sprintf(`{"report":%q,"added":"ok","added_turn":true}`, secret), sanitizeSecretString(secret) + "\n\n" + teamAddedLine + "\nok"},
 	} {
-		job := &Job{Steerable: true, ID: "sub_record", Status: "running", Sync: &jobSync{Phase: syncReconnecting}}
+		// Ended already: an end would start collecting on a host this test has none of.
+		job := &Job{Steerable: true, ID: "sub_record", Status: "done", Sync: &jobSync{Phase: syncReconnecting}}
 		var record hostRun
 		if err := json.Unmarshal([]byte(row.job), job); err != nil {
 			t.Fatal(err)
@@ -576,6 +578,7 @@ func TestTeamARecordReadBackKeepsTheReport(t *testing.T) {
 		if err := json.Unmarshal([]byte(row.record), &record); err != nil {
 			t.Fatal(err)
 		}
+		job.takeRecordLocked(record)
 		(&JobStore{}).finishFromRecordLocked(job, record)
 		if got, _ := job.getReport(100000); got != row.want {
 			t.Errorf("%s: report = %q", name, got)
@@ -615,5 +618,65 @@ func TestTeamAHungFileReadIsNotRetriedFileByFile(t *testing.T) {
 	differing(ctx, repo, "HEAD", []string{"a.txt", "b.txt"})
 	if n := strings.Count(logged.String(), "could not be read"); n != 1 {
 		t.Fatalf("%d lines:\n%s", n, logged.String())
+	}
+}
+
+func TestTeamAReportSaidUnheardBeforeACutOffAnswerSurvives(t *testing.T) {
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	two := e.start("two", nil)
+	e.flag("later-two")
+	if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "fyi"}); failed {
+		t.Fatal(text)
+	}
+	e.until("the message", func() bool { return len(e.received("two")) == 1 })
+	if err := os.WriteFile(filepath.Join(e.host.Dir, "freeze"), []byte("hold"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The connection goes, and both turns happen where the hub cannot hear them.
+	e.drop(two)
+	if err := os.Remove(filepath.Join(e.host.Home, "later-two")); err != nil {
+		t.Fatal(err)
+	}
+	e.until("the answer's turn", func() bool { return len(e.records("taken.jsonl")) == 1 })
+	// The launcher saves its record on reading the frame, and nothing tells the test when it has.
+	time.Sleep(500 * time.Millisecond)
+	e.until("the resume", func() bool { return e.started("two") == 2 })
+	e.flag("end-two")
+	report, _ := e.final(two)["report"].(string)
+	if report != "task report of two\n\n"+teamAddedLine+"\nfinished two" {
+		t.Fatalf("report = %q", report)
+	}
+}
+
+func TestTeamACompletionNoticeCutsEachPartAlone(t *testing.T) {
+	job := &Job{ID: "sub_long", Status: "done", Steerable: true, Report: strings.Repeat("r", maxAskRunes+10), Added: "the addition"}
+	for name, text := range map[string]string{"notice": completionAgentText(job, "e1"), "webhook": buildCompletionPayload(job)["report"].(string)} {
+		if !strings.Contains(text, "r…") || !strings.Contains(text, "the addition") {
+			t.Errorf("%s: ...%s", name, text[max(0, len(text)-300):])
+		}
+	}
+	report, truncated := job.getReport(100)
+	if !truncated || !strings.HasPrefix(report, strings.Repeat("r", 100)+" [cut]\n") || !strings.HasSuffix(report, "the addition") {
+		t.Errorf("result: %v %q", truncated, report)
+	}
+}
+
+func TestTeamAFailureInAnAddedTurnIsWhatIsQuoted(t *testing.T) {
+	long := strings.Repeat("task report ", 100)
+	failed := func() *Job {
+		return &Job{Status: "error", Report: long, Added: "the provider fell over", TurnAdded: true, Sync: &jobSync{
+			Pending: &syncEnd{Status: "error", ExitCode: 1},
+			Landing: &landState{State: landRepairing}, Repair: &repairRecord{Open: true},
+			Proposal: &proposalState{},
+		}}
+	}
+	job := failed()
+	job.endRepairLocked()
+	if reason := job.Sync.Landing.Reason.Text; !strings.Contains(reason, "the provider fell over") {
+		t.Errorf("repair: %s", reason)
+	}
+	if err := (&JobStore{}).readProposal(context.Background(), failed()); err == nil || !strings.Contains(err.Error(), "the provider fell over") {
+		t.Errorf("proposal: %v", err)
 	}
 }

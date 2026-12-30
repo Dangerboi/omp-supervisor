@@ -132,6 +132,17 @@ require("readline").createInterface({ input: process.stdin }).on("line", line =>
         userEntry(command.message);
         return;
       }
+      // The task's turn ends and the message is taken up only once the test says so.
+      if (flag("later-" + name)) {
+        const wait = setInterval(() => {
+          if (flag("later-" + name)) return;
+          clearInterval(wait);
+          say("task report of " + name);
+          userEntry(command.message);
+          log("taken.jsonl", { name });
+        }, 5);
+        return;
+      }
       // The turn that did the task reports, and only then takes the message up and answers it.
       const reply = flag("reply-" + name);
       if (reply) say("task report of " + name);

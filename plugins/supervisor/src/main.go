@@ -1030,8 +1030,17 @@ func (j *Job) getReport(maxChars int) (string, bool) {
 
 	if rpc {
 		report, truncated := headCut(sanitizeSecretString(finalText), maxChars)
+		if added == "" {
+			return report, truncated
+		}
 		// Each has the limit, so that a long report never hides what was said beside it.
 		more, cut := headCut(sanitizeSecretString(added), maxChars)
+		if truncated {
+			report += " [cut]"
+		}
+		if cut {
+			more += " [cut]"
+		}
 		return withAdded(report, more), truncated || cut
 	}
 
@@ -1305,7 +1314,7 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithDescription("Get final result/report of a completed or running child OMP process by job_id."),
 		mcp.WithString("job_id", mcp.Description("Job ID returned by run (preferred)")),
 		mcp.WithString("id", mcp.Description("Deprecated alias for job_id")),
-		mcp.WithNumber("max_chars", mcp.Description("Max characters for report (default: 4000, max: 8000)")),
+		mcp.WithNumber("max_chars", mcp.Description("Max characters for the report, and as many again for what was added to it (default: 4000, max: 8000)")),
 	)
 	s.AddTool(resultTool, handleResult)
 

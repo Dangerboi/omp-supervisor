@@ -373,8 +373,12 @@ func resumes(text string) bool {
 // else is kept beside the report. One reply to such a message and to a prompt together is the report.
 func (c *rpcChild) noteAsked(message rpcMessage) {
 	text := userText(message.Content)
-	// A resumed turn answers what the cut off one did.
+	// A resumed turn answers what the cut off one did, also when a message joins it before its reply.
 	if resumes(text) {
+		added := c.job.turnAdded()
+		c.mu.Lock()
+		c.taskAsked = !added
+		c.mu.Unlock()
 		return
 	}
 	c.mu.Lock()
@@ -405,6 +409,32 @@ func (j *Job) noteFailureLocked(text string, pin bool) {
 		return
 	}
 	j.Report, j.reportPinned = text, j.reportPinned || pin
+}
+
+// takeRecordLocked takes what the host recorded of the last launch, its turns finished or cut off.
+func (j *Job) takeRecordLocked(state hostRun) {
+	if state.LaunchID != j.Sync.LaunchID {
+		return
+	}
+	// The host knows better than a hub that went before it saved the answer to its prompt.
+	if state.PromptAccepted {
+		j.Sync.Unsent, j.Sync.busySince = "", time.Time{}
+	}
+	if state.Report != "" && !j.reportPinned {
+		j.Report = sanitizeSecretString(state.Report)
+	}
+	if state.Added != "" {
+		j.Added = sanitizeSecretString(state.Added)
+	}
+	j.TurnAdded = state.AddedTurn
+}
+
+// lastSaidLocked is what the last turn left, such as why it failed.
+func (j *Job) lastSaidLocked() string {
+	if j.TurnAdded && !j.reportPinned && j.Added != "" {
+		return j.Added
+	}
+	return j.Report
 }
 
 // withAdded is a report with what was said beside it below.

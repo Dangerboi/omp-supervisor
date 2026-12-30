@@ -23,6 +23,8 @@ const repairHook = `streaming = true;
     if (said) { streaming = false; say(said); return end(); }
   }`
 
+func repairFakeOmp() string { return strings.Replace(syncFakeOmp, "streaming = true;", repairHook, 1) }
+
 func newRepairEnv(t *testing.T) *syncEnv {
 	t.Helper()
 	old := syncReconnectDelay
@@ -31,8 +33,7 @@ func newRepairEnv(t *testing.T) *syncEnv {
 	syncReconnectDelay = 10 * time.Millisecond
 	e := newLandEnv(t)
 	omp := filepath.Join(t.TempDir(), "omp")
-	fake := strings.Replace(syncFakeOmp, "streaming = true;", repairHook, 1)
-	writeFake(t, omp, fake)
+	writeFake(t, omp, repairFakeOmp())
 	host := filepath.Join(e.host.Dir, "ssh.real")
 	script, err := os.ReadFile(host)
 	if err != nil {
@@ -635,6 +636,43 @@ func TestAFileConfirmedAsGivenLands(t *testing.T) {
 			}
 			if prompt := e.repairPrompts()[0]; !strings.Contains(prompt, "KEEP AS GIVEN: <path>") {
 				t.Fatalf("prompt: %s", prompt)
+			}
+		})
+	}
+}
+
+// Only what is said since the repair began confirms a file, and a repair that did not finish puts back
+// what the job had.
+func TestALineSaidBeforeARepairConfirmsNothing(t *testing.T) {
+	for name, finishes := range map[string]bool{"repair done": true, "repair failed": false} {
+		t.Run(name, func(t *testing.T) {
+			e := newRepairEnv(t)
+			writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
+			writeRepoFile(t, e.repo, "data.bin", "one\n")
+			commitAll(t, e.repo, "start")
+			e.hostFile("report.txt", "Checked it.\n")
+			if !finishes {
+				e.onRepair(`exit 7`)
+			}
+			job := e.heldJob("[write data.bin] [write new.txt]")
+			job.mu.Lock()
+			job.Added = "KEEP AS GIVEN: data.bin"
+			job.mu.Unlock()
+			writeRepoFile(t, e.repo, "data.bin", "theirs\n")
+			theirs := commitAll(t, e.repo, "theirs")
+			e.release(job)
+			if finishes {
+				e.handed(job, 2, "data.bin")
+			} else {
+				e.handed(job, 1, "the repair did not finish")
+			}
+			if e.git("rev-parse", "main") != theirs {
+				t.Fatal("main moved")
+			}
+			job.mu.RLock()
+			defer job.mu.RUnlock()
+			if !finishes && job.Added != "KEEP AS GIVEN: data.bin" {
+				t.Fatalf("added = %q", job.Added)
 			}
 		})
 	}

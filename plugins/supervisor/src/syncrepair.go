@@ -62,8 +62,9 @@ type repairRecord struct {
 	// Before are the undecided files with the commit they were given in, from before this repair.
 	// Undecided take their place once a result builds on Commit: the checkout may never get it.
 	Before *undecidedFiles `json:"before,omitempty"`
-	// Report is the job's from before the repair.
+	// Report and Added are the job's from before the repair.
 	Report string `json:"report,omitempty"`
+	Added  string `json:"added,omitempty"`
 	// Try counts the repairs the author was resumed for.
 	Try int `json:"try,omitempty"`
 	// Failed is the conflict or failed check the author was last asked to fix, and Detail what it
@@ -349,7 +350,7 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	// What the prompt promises is kept whole for a later try: the reason's limit is far below it.
 	next.Detail, _ = headCut(sanitizeSecretString(firstNonEmpty(f.failedDetail, f.detail)), maxRepairOutput+maxLandReason)
 	j.mu.Lock()
-	next.Report = j.Report
+	next.Report, next.Added = j.Report, j.Added
 	if r := j.Sync.Repair; r != nil {
 		next.Based, next.Before = r.Based, r.Before
 	}
@@ -420,6 +421,8 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	cur.Unsent = syncPromptPrefix + "\n\n" + repairPrompt(cur.Branch, cur.Check, f, handover.Try, limit)
 	cur.Resumes, cur.Attempts, cur.LastError, cur.HostLive = 0, 0, hostNote{}, false
 	j.EndTime, j.reportPinned = time.Time{}, false
+	// Only what the author says from here on answers this repair.
+	j.Added, j.TurnAdded = "", false
 	log.Printf("job %s: repair %d of %d on %s: %s", j.ID, handover.Try, limit, machine, l.Reason.Text)
 	s.armDeadlineLocked(j)
 	s.resumeLocked(j)
@@ -452,15 +455,18 @@ func (j *Job) endRepairLocked() {
 		case end.ExitCode == deadlineExpired:
 			why = "the deadline passed during the repair"
 		default:
-			said, _ := headCut(strings.TrimSpace(j.shownReportLocked()), maxRepairEndedMessage)
+			said, _ := headCut(strings.TrimSpace(j.lastSaidLocked()), maxRepairEndedMessage)
 			why = "the repair did not finish (" + said + ")"
 		}
 		l.Handed = true
 		*end = syncEnd{Status: "done"}
 		j.deadlineMessage = ""
 	}
-	if !r.Done && r.Report != "" {
-		j.Report = r.Report
+	if !r.Done {
+		j.Added = r.Added
+		if r.Report != "" {
+			j.Report = r.Report
+		}
 	}
 	l.State = landWaiting
 	// What the repair was for is cut to what is left, so that its own start and end both stay.

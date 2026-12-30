@@ -439,7 +439,7 @@ type proposalVerdict struct{ error }
 func (s *JobStore) readProposal(ctx context.Context, j *Job) error {
 	j.mu.RLock()
 	root, result, base, read, failed := j.Sync.Root, j.Sync.Result, j.Sync.Base, j.Sync.Proposal.Read, j.Sync.Error.Text
-	status, report := j.Status, j.shownReportLocked()
+	status, report := j.Status, j.lastSaidLocked()
 	unchanged := j.Sync.Changed != nil && !*j.Sync.Changed
 	j.mu.RUnlock()
 	if read {

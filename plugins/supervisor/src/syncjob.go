@@ -772,7 +772,8 @@ func (s *JobStore) prepareSync(ctx context.Context, j *Job, spec jobSpec, remote
 // settlePrepare ends a job whose start failed, and drops what one that ended early left behind.
 func (s *JobStore) settlePrepare(j *Job, err error) {
 	j.mu.Lock()
-	// A start that failed as the hub stops, say for its closed gateway, is taken up by the next start.
+	// A start that fails as the hub stops, say for its closed gateway, is no failure of the job: the next
+	// start judges it, and ends one that is not held as interrupted while preparing.
 	if err != nil && !claimsNothing() && j.Status == "running" && j.Sync.Pending == nil {
 		j.hostReportLocked(fmt.Sprintf("The synced job could not start on %s: %s", j.Machine, sanitizeSecretString(err.Error())))
 		j.reportPinned = true

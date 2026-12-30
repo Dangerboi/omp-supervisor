@@ -517,7 +517,9 @@ func hostModelAccess(ctx context.Context, target *remoteMachine, models []string
 type hostRun struct {
 	State     string `json:"state"`
 	SessionID string `json:"session_id"`
-	Report    string `json:"report"`
+	// PromptAccepted says omp took the launch's prompt, whether or not the hub heard of it.
+	PromptAccepted bool   `json:"prompt_accepted"`
+	Report         string `json:"report"`
 	// Added is the last text of a turn nothing of the task started, and AddedTurn says the last turn was one.
 	Added      string `json:"added"`
 	AddedTurn  bool   `json:"added_turn"`

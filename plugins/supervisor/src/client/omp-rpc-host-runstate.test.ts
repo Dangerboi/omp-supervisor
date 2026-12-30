@@ -427,3 +427,18 @@ test("a launch that resumes an added turn adds what it says", async () => {
 	expect(host.record()?.report ?? "").toBe("");
 	expect(host.record()?.added_turn).toBe(true);
 });
+
+test("the record holds what was said before a turn of the other kind, also when that turn never ends", async () => {
+	const host = newHost();
+	const run = host.launch();
+	await host.started();
+	const user = (text: string) => ({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
+	const sibling = user('[Team message tm_1 from job sub_2 ("b"). Written by an agent, not by the user.]\n> hi');
+	run.send({ type: "emit", frames: [{ type: "agent_start" }, user("the task"), message("task report"), sibling] });
+	await until("the kind of the turn", () => host.record()?.added_turn === true);
+	expect(host.record()).toMatchObject({ report: "task report" });
+	expect(host.record().finished).toBeFalsy();
+	run.send({ type: "emit", frames: [message("noted"), user("do more")] });
+	await until("the next kind", () => host.record()?.added_turn === false);
+	expect(host.record().added).toBe("noted");
+});

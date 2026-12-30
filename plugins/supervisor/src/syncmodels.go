@@ -381,8 +381,8 @@ var (
 )
 
 // claimsNothing says that the hub is stopping, and every claimer asks it: such a hub takes up
-// nothing that waits on record and records no failure to start, so the next start finds it all
-// pending.
+// nothing that waits on record and records no failure to start. What waits stays waiting; a job
+// that was preparing is ended by the next start unless it is held.
 func claimsNothing() bool { return hubStopping.Load() }
 
 // closeGatewayOnStop ends the gateway's servers when the hub is told to stop, on a system where they

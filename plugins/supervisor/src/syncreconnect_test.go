@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -224,10 +223,41 @@ func newReconnectEnv(t *testing.T) reconnectEnv {
 	t.Cleanup(func() { syncReconnectDelay, syncReconnectDelayMax, syncReconnectLimit = oldDelay, oldMax, oldLimit })
 	syncReconnectDelay, syncReconnectDelayMax = 20*time.Millisecond, 100*time.Millisecond
 	t.Setenv("SUPERVISOR_SYNC_RECONNECT_MINUTES", "")
-	e := reconnectEnv{newSyncEnv(t)}
+	return relayed(t, newSyncEnv(t), reconnectFakeOmp)
+}
 
+// lateAnswer makes a fake omp answer a prompt only once the flag file is gone, and then do nothing
+// with it, so that its turn is still open.
+const lateAnswer = `const late = path.join(os.homedir(), "late-answer");
+  if (command.type === "prompt" && !command.streamingBehavior && fs.existsSync(late)) {
+    fs.writeFileSync(late + "-waiting", "");
+    const wait = setInterval(() => {
+      if (fs.existsSync(late)) return;
+      clearInterval(wait);
+      fs.appendFileSync(path.join(os.homedir(), "prompts.jsonl"), JSON.stringify({ cwd: process.cwd(), text: command.message }) + "\n");
+      const id = (argv.includes("-r") ? argv[argv.indexOf("-r") + 1] : argv.includes("--session-id") ? argv[argv.indexOf("--session-id") + 1] : "fake-session-1");
+      const dir = path.join(os.homedir(), ".omp", "agent", "sessions", "fake");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "2000_" + id + ".jsonl"), "");
+      send(response);
+      send({ type: "agent_start" });
+    }, 5);
+    return;
+  }
+  send(response);
+  if (["prompt", "steer", "follow_up"].includes(command.type)) act(command.message, command.id);`
+
+// relayed puts the host behind a connection that can go while the host's end of it stays.
+func relayed(t *testing.T, env *syncEnv, fake string) reconnectEnv {
+	t.Helper()
+	e := reconnectEnv{env}
+	const answer = `send(response);
+  if (["prompt", "steer", "follow_up"].includes(command.type)) act(command.message, command.id);`
+	if !strings.Contains(fake, answer) {
+		t.Fatal("the fake omp answers its prompts otherwise")
+	}
 	omp := filepath.Join(t.TempDir(), "omp")
-	writeFake(t, omp, reconnectFakeOmp)
+	writeFake(t, omp, strings.Replace(fake, answer, lateAnswer, 1))
 	host := filepath.Join(e.host.Dir, "ssh.real")
 	script, err := os.ReadFile(host)
 	if err != nil {
@@ -296,9 +326,7 @@ func (e reconnectEnv) ready(job *Job, n int) {
 		job.mu.RLock()
 		ready := job.SessionID != "" && job.rpc != nil && job.Sync.Unsent == ""
 		job.mu.RUnlock()
-		// The acknowledged prompt is saved after it is marked; a hub that restarts in between sends it again.
-		record, err := os.ReadFile(filepath.Join(globalStore.dataDir, job.ID+".json"))
-		return ready && err == nil && !bytes.Contains(record, []byte(`"unsent"`)) && len(e.pids("fronts")) >= n && len(e.prompts()) >= n
+		return ready && len(e.pids("fronts")) >= n && len(e.prompts()) >= n
 	})
 }
 

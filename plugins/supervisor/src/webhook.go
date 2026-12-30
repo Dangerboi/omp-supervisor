@@ -115,7 +115,7 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
-func completionSummary(id, status, reason, title, report string, maxReport int) string {
+func completionSummary(id, status, reason, title, report string) string {
 	body := strings.TrimSpace(report)
 	if body == "" {
 		body = strings.TrimSpace(title)
@@ -123,7 +123,7 @@ func completionSummary(id, status, reason, title, report string, maxReport int) 
 	if body == "" {
 		body = "(no report)"
 	}
-	body = truncateRunes(sanitizeSecretString(body), maxReport)
+	body = sanitizeSecretString(body)
 	var b strings.Builder
 	b.WriteString("Supervisor job ")
 	b.WriteString(id)
@@ -153,7 +153,7 @@ func completionGuidance(reason string) string {
 }
 
 func completionAsk(id, status, reason, title, report string) string {
-	return completionSummary(id, status, reason, title, report, maxAskRunes) + "\n\nSummarize for the user in chat. " + completionGuidance(reason)
+	return completionSummary(id, status, reason, title, report) + "\n\nSummarize for the user in chat. " + completionGuidance(reason)
 }
 
 func buildCompletionPayload(job *Job) map[string]any {
@@ -172,7 +172,7 @@ func buildCompletionPayload(job *Job) map[string]any {
 	start := job.StartTime
 	end := job.EndTime
 	job.mu.RUnlock()
-	report := viewFor(callerIdentity{Name: caller}).joined(parts)
+	report := viewFor(callerIdentity{Name: caller}).joined(parts, maxAskRunes)
 
 	ask := completionAsk(id, status, reason, title, report)
 	payload := map[string]any{
@@ -184,7 +184,7 @@ func buildCompletionPayload(job *Job) map[string]any {
 		"title":      title,
 		"model":      model,
 		"job_prompt": truncateRunes(sanitizeSecretString(jobPrompt), maxAskRunes),
-		"report":     truncateRunes(sanitizeSecretString(report), maxAskRunes),
+		"report":     report,
 		"session_id": sessionID,
 		"cwd":        cwd,
 
@@ -479,14 +479,17 @@ func completionAgentText(job *Job, eventID string) string {
 	id, status, reason, title, parts := job.ID, job.Status, job.terminationReasonLocked(), job.Title, job.completionReportLocked()
 	caller := job.Caller
 	job.mu.RUnlock()
-	report := viewFor(callerIdentity{Name: caller}).joined(parts)
-	return completionSummary(id, status, reason, title, report, completionAgentReportRunes) +
+	report := viewFor(callerIdentity{Name: caller}).joined(parts, completionAgentReportRunes)
+	return completionSummary(id, status, reason, title, report) +
 		"\n\nThis is completion notice " + eventID + " for a job you launched; result{job_id: \"" + id + "\"} has the full report. " + completionGuidance(reason)
 }
 
 // completionReportLocked is what a completion notice reports, the parts a host had words in marked.
 func (j *Job) completionReportLocked() []hostNote {
-	parts := []hostNote{{Machine: j.ReportFrom, Text: j.shownReportLocked()}}
+	parts := []hostNote{{Machine: j.ReportFrom, Text: j.Report}}
+	if j.Added != "" {
+		parts = append(parts, hostNote{j.ReportFrom, teamAddedLine + "\n" + j.Added})
+	}
 	if j.Sync != nil && j.Sync.Notice.Text != "" {
 		parts = append([]hostNote{j.Sync.Notice}, parts...)
 	}
@@ -496,10 +499,13 @@ func (j *Job) completionReportLocked() []hostNote {
 	return parts
 }
 
-func (v *hostView) joined(parts []hostNote) string {
-	texts := make([]string, len(parts))
-	for i, part := range parts {
-		texts[i] = v.text(part)
+// joined cuts each part on its own, so that a long one never hides the ones after it.
+func (v *hostView) joined(parts []hostNote, limit int) string {
+	texts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if text := v.text(part); text != "" {
+			texts = append(texts, truncateRunes(sanitizeSecretString(text), limit))
+		}
 	}
 	return strings.Join(texts, "\n\n")
 }

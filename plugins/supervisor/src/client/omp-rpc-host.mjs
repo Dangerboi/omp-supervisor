@@ -2231,12 +2231,12 @@ export function runState(jobId, home = os.homedir()) {
     const record = HOST_ID.test(jobId) ? readMarker(runRecord(paths, jobId)) : undefined;
     if (!record?.token)
         return { state: "unknown" };
-    const { token, launch_id, session_id, report, added, added_turn, stop_reason, error, code, forked, exit_code } = record;
+    const { token, launch_id, session_id, prompt_accepted, report, added, added_turn, stop_reason, error, code, forked, exit_code } = record;
     const alive = () => {
         const { owner } = lastOwner(paths, jobId);
         return owner?.token === token && ownerAlive(owner);
     };
-    return { state: record.finished ? "finished" : alive() ? "running" : "stopped", launch_id, session_id, report, added, added_turn, stop_reason, error, code, forked, exit_code };
+    return { state: record.finished ? "finished" : alive() ? "running" : "stopped", launch_id, session_id, prompt_accepted, report, added, added_turn, stop_reason, error, code, forked, exit_code };
 }
 const TEAM_ASIDE = /^\[Team message \S+ from (?!the session that started you)/;
 function assistantText(message) {
@@ -2245,6 +2245,12 @@ function assistantText(message) {
 // Follows omp's frames as they pass and keeps the session id and the last finished turn in the record.
 function frameWatcher(record, save, stopping, finished) {
     let parts = [], size = 0, skipping = false, endChunk = "", report = "", stopReason = "", failure = "", added = "", asked = false, resuming = record.added_turn;
+    // Written before the frame is passed on, so the record never holds less than the hub heard, also
+    // when this launcher is killed before the turn ends.
+    const keep = () => {
+        Object.assign(record, { report, added });
+        save();
+    };
     const note = (message, last) => {
         // One reply to a message of another job or of the hub and to a prompt together is the report. A
         // launch that resumes an added turn goes on with it, whatever its prompt says.
@@ -2252,8 +2258,11 @@ function frameWatcher(record, save, stopping, finished) {
             if (resuming)
                 resuming = false;
             else {
+                const before = record.added_turn;
                 record.added_turn = !asked && TEAM_ASIDE.test(messageText(message.content));
                 asked = !record.added_turn;
+                if (record.added_turn !== before)
+                    keep();
             }
         }
         if (message?.role !== "assistant")
@@ -2267,6 +2276,8 @@ function frameWatcher(record, save, stopping, finished) {
         stopReason = message.stopReason || "";
         failure = stopReason === "error" || stopReason === "aborted"
             ? String(message.errorMessage || `Inference ended with ${stopReason}`).slice(0, WATCH_TEXT_LIMIT) : "";
+        if (text && (report !== (record.report ?? "") || added !== (record.added ?? "")))
+            keep();
     };
     const finish = () => {
         // A turn cut off because the launcher is ending omp did not finish.
@@ -2279,7 +2290,9 @@ function frameWatcher(record, save, stopping, finished) {
     const line = bytes => {
         // The first type is the frame's own; message_update, the bulk of the stream, is skipped unparsed.
         const type = /"type":"([a-z_]+)"/.exec(bytes.toString("latin1", 0, 160))?.[1];
-        if (!WATCHED_FRAMES.has(type) || type === "response" && !bytes.includes('"get_state"'))
+        // Of the other responses only the one to the launch's own prompt is read.
+        if (!WATCHED_FRAMES.has(type) || type === "response" && !bytes.includes('"get_state"')
+            && !(record.prompt_id !== undefined && !record.prompt_accepted && bytes.includes(`"id":${JSON.stringify(record.prompt_id)}`)))
             return;
         let frame;
         try {
@@ -2302,6 +2315,11 @@ function frameWatcher(record, save, stopping, finished) {
             const id = frame.command === "get_state" ? frame.data?.sessionId : "";
             if (typeof id === "string" && id && id !== record.session_id) {
                 record.session_id = id;
+                save();
+            }
+            // Saved before the hub can hear it: one that is killed then does not send the prompt again.
+            if (frame.command === "prompt" && frame.success === true && frame.id === record.prompt_id) {
+                record.prompt_accepted = true;
                 save();
             }
         }
