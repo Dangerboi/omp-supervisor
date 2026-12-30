@@ -14,6 +14,6 @@ jobs:
         with:
           go-version-file: plugins/supervisor/src/go.mod
           cache-dependency-path: plugins/supervisor/src/go.sum
-      - run: go test ./...
+      - run: go test -timeout 30m ./...
       - run: GOOS=windows GOARCH=amd64 go build -o "$RUNNER_TEMP/supervisor.exe" .
       - run: GOOS=darwin GOARCH=arm64 go build -o "$RUNNER_TEMP/supervisor" .

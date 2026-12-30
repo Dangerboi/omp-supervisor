@@ -153,9 +153,7 @@ func newSyncEnv(t *testing.T) *syncEnv {
 	t.Setenv("SUPERVISOR_MACHINE", "hub-test")
 	repo := newTestRepo(t)
 	omp := filepath.Join(t.TempDir(), "omp")
-	if err := os.WriteFile(omp, []byte(syncFakeOmp), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFake(t, omp, syncFakeOmp)
 	host := newSyncTestHost(t, omp)
 	repos := filepath.Join(host.Dir, "repos.json")
 	// Work waits on its branch here, so a test of the way there sees the repository as it was.
@@ -168,9 +166,7 @@ func newSyncEnv(t *testing.T) *syncEnv {
 		t.Fatal(err)
 	}
 	dir, _ := json.Marshal(host.Dir)
-	if err := os.WriteFile(filepath.Join(host.Dir, "ssh"), []byte(strings.Replace(syncCutSSH, "DIR", string(dir), 1)), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFake(t, filepath.Join(host.Dir, "ssh"), strings.Replace(syncCutSSH, "DIR", string(dir), 1))
 
 	base := t.TempDir()
 	store, err := newJobStore(base)
@@ -186,15 +182,15 @@ func newSyncEnv(t *testing.T) *syncEnv {
 		t.Fatal(err)
 	}
 	oldStore, oldSchedules, oldIdempotency := globalStore, globalSchedules, globalIdempotency
-	oldRetry, oldLimit := syncRetryDelay, syncCollectLimit
+	oldRetry, oldLimit, oldReconnect := syncRetryDelay, syncCollectLimit, syncReconnectDelay
 	globalStore, globalSchedules, globalIdempotency = store, schedules, idempotency
-	syncRetryDelay = 20 * time.Millisecond
+	syncRetryDelay, syncReconnectDelay = 20*time.Millisecond, 20*time.Millisecond
 	e := &syncEnv{t: t, host: host, repo: repo, stores: []*JobStore{store}}
 	t.Cleanup(func() {
 		e.drain()
 		e.awaitTasks()
 		globalStore, globalSchedules, globalIdempotency = oldStore, oldSchedules, oldIdempotency
-		syncRetryDelay, syncCollectLimit = oldRetry, oldLimit
+		syncRetryDelay, syncCollectLimit, syncReconnectDelay = oldRetry, oldLimit, oldReconnect
 	})
 	return e
 }

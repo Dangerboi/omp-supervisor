@@ -95,13 +95,11 @@ func (e *placeEnv) script(path, home string, models ...string) {
 	body := strings.Replace(syncFakeOmp, `JSON.stringify({ models: [{ selector: "anthropic/claude-haiku-5-5" }] })`, "JSON.stringify("+string(catalog)+")", 1)
 	// A resumed session stays at work where the host's home says so.
 	body = strings.Replace(body, `if (text.includes("[hold]")) return;`, `if (text.includes("[hold]") || argv.includes("-r") && fs.existsSync(path.join(os.homedir(), "stay"))) return;`, 1)
-	if err := os.WriteFile(omp, []byte(body), 0700); err != nil {
-		e.t.Fatal(err)
-	}
+	writeFake(e.t, omp, body)
 	words := []string{"exec", "env", "-i"}
 	for _, pair := range []string{
 		"HOME=" + home, "OMP_BIN=" + omp, "PATH=" + filepath.Join(home, "bin") + ":" + os.Getenv("PATH"),
-		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "OMP_SUPERVISOR_LOAD_MS=100",
 		"GIT_AUTHOR_NAME=host", "GIT_AUTHOR_EMAIL=host@example.invalid",
 		"GIT_COMMITTER_NAME=host", "GIT_COMMITTER_EMAIL=host@example.invalid",
 	} {

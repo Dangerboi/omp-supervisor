@@ -225,9 +225,7 @@ func newReconnectEnv(t *testing.T) reconnectEnv {
 	e := reconnectEnv{newSyncEnv(t)}
 
 	omp := filepath.Join(t.TempDir(), "omp")
-	if err := os.WriteFile(omp, []byte(reconnectFakeOmp), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFake(t, omp, reconnectFakeOmp)
 	host := filepath.Join(e.host.Dir, "ssh.real")
 	script, err := os.ReadFile(host)
 	if err != nil {
@@ -238,9 +236,7 @@ func newReconnectEnv(t *testing.T) reconnectEnv {
 		t.Fatal(err)
 	}
 	dir, _ := json.Marshal(e.host.Dir)
-	if err := os.WriteFile(filepath.Join(e.host.Dir, "ssh"), []byte(strings.Replace(reconnectSSH, "DIR", string(dir), 1)), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFake(t, filepath.Join(e.host.Dir, "ssh"), strings.Replace(reconnectSSH, "DIR", string(dir), 1))
 	t.Cleanup(func() {
 		for _, op := range []string{"launch", "job_state", "job_stop"} {
 			e.uncut(op)

@@ -17,6 +17,20 @@ import (
 
 type syncTestHost struct{ Alias, Home, Dir string }
 
+// writeFake writes an executable script. A JavaScript fake runs on bun where there is one: it starts
+// several times faster than node, and a test starts dozens of them.
+func writeFake(t *testing.T, path, script string) {
+	t.Helper()
+	if rest, ok := strings.CutPrefix(script, "#!/usr/bin/env node\n"); ok {
+		if bun, err := exec.LookPath("bun"); err == nil {
+			script = "#!" + bun + "\n" + rest
+		}
+	}
+	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // installFakeSSH puts a shell script named ssh first on PATH.
 func installFakeSSH(t *testing.T, dir, script string) {
 	t.Helper()
@@ -45,7 +59,7 @@ func newSyncTestHost(t *testing.T, omp string) *syncTestHost {
 	words := []string{"exec", "env", "-i"}
 	for _, pair := range []string{
 		"HOME=" + host.Home, "OMP_BIN=" + omp, "PATH=" + os.Getenv("PATH"),
-		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "OMP_SUPERVISOR_LOAD_MS=100",
 		"GIT_AUTHOR_NAME=host", "GIT_AUTHOR_EMAIL=host@example.invalid",
 		"GIT_COMMITTER_NAME=host", "GIT_COMMITTER_EMAIL=host@example.invalid",
 	} {

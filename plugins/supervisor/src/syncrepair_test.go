@@ -32,9 +32,7 @@ func newRepairEnv(t *testing.T) *syncEnv {
 	e := newLandEnv(t)
 	omp := filepath.Join(t.TempDir(), "omp")
 	fake := strings.Replace(syncFakeOmp, "streaming = true;", repairHook, 1)
-	if err := os.WriteFile(omp, []byte(fake), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFake(t, omp, fake)
 	host := filepath.Join(e.host.Dir, "ssh.real")
 	script, err := os.ReadFile(host)
 	if err != nil {

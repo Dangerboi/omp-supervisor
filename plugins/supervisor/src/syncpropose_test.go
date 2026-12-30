@@ -32,9 +32,7 @@ func newProposeEnv(t *testing.T) *syncEnv {
 	t.Helper()
 	e := newLandEnv(t)
 	omp := filepath.Join(t.TempDir(), "omp")
-	if err := os.WriteFile(omp, []byte(strings.Replace(syncFakeOmp, "streaming = true;", proposeHook, 1)), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFake(t, omp, strings.Replace(syncFakeOmp, "streaming = true;", proposeHook, 1))
 	host := filepath.Join(e.host.Dir, "ssh.real")
 	script, err := os.ReadFile(host)
 	if err != nil {

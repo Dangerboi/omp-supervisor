@@ -49,9 +49,7 @@ func newCleanupEnv(t *testing.T) *syncEnv {
 		t.Fatal(err)
 	}
 	dir, _ := json.Marshal(e.host.Dir)
-	if err := os.WriteFile(ssh, []byte(strings.Replace(gateSSH, "DIR", string(dir), 1)), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFake(t, ssh, strings.Replace(gateSSH, "DIR", string(dir), 1))
 	return e
 }
 

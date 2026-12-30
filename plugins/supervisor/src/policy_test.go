@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMain(m *testing.M) {
@@ -19,6 +20,8 @@ func TestMain(m *testing.M) {
 		"GEMINI_AGENTS_API_KEY", "GEMINI_AGENTS_API_KEY_FILE", "GEMINI_API_KEY", "GEMINI_API_KEY_FILE", "ANTIGRAVITY_ACCESS_TOKEN", "ANTIGRAVITY_ACCESS_TOKEN_FILE"} {
 		os.Unsetenv(env)
 	}
+	// Every turn ends by waiting one of these; the fake omps answer at once.
+	rpcPollInterval = 25 * time.Millisecond
 	os.Exit(m.Run())
 }
 

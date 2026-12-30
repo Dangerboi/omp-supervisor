@@ -15,6 +15,9 @@ func TestReapAfterStdinEOFKillsHungChild(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	wait := reapKillWait
+	reapKillWait = 100 * time.Millisecond
+	t.Cleanup(func() { reapKillWait = wait })
 	stdinClosed := make(chan struct{})
 	exited := make(chan struct{})
 	waitErr := make(chan error, 1)

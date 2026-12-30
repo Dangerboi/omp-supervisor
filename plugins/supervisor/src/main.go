@@ -2154,6 +2154,9 @@ func startJob(spec jobSpec) (*Job, error) {
 
 const defaultRPCExitGrace = 60 * time.Second
 
+// reapKillWait is how long a child has to end after SIGTERM before it is killed.
+var reapKillWait = 5 * time.Second
+
 func rpcExitGrace() time.Duration {
 	raw := strings.TrimSpace(os.Getenv("SUPERVISOR_RPC_EXIT_GRACE_SECONDS"))
 	if raw == "" {
@@ -2182,7 +2185,7 @@ func reapAfterStdinEOF(jobID string, pid int, stdinClosed <-chan struct{}, exite
 	select {
 	case <-exited:
 		return
-	case <-time.After(5 * time.Second):
+	case <-time.After(reapKillWait):
 	}
 	log.Printf("job %s: RPC child ignored SIGTERM; sending SIGKILL", jobID)
 	killProcessGroup(pid)

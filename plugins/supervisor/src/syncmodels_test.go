@@ -125,9 +125,7 @@ func newAccessEnv(t *testing.T, env *syncEnv, fake string, roles map[string]stri
 	record, _ := json.Marshal(filepath.Join(e.host.Dir, "launches.jsonl"))
 	head := strings.Replace(accessFakeOmpHead, "RECORD", string(record), 1)
 	omp := filepath.Join(t.TempDir(), "omp")
-	if err := os.WriteFile(omp, []byte(head+strings.TrimPrefix(fake, "#!/usr/bin/env node\n")), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFake(t, omp, head+strings.TrimPrefix(fake, "#!/usr/bin/env node\n"))
 	host := filepath.Join(e.host.Dir, "ssh.real")
 	script, err := os.ReadFile(host)
 	if err != nil {
@@ -141,9 +139,7 @@ func newAccessEnv(t *testing.T, env *syncEnv, fake string, roles map[string]stri
 		t.Fatal(err)
 	}
 	dir, _ := json.Marshal(e.host.Dir)
-	if err := os.WriteFile(filepath.Join(e.host.Dir, "ssh"), []byte(strings.Replace(accessSSH, "DIR", string(dir), 1)), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFake(t, filepath.Join(e.host.Dir, "ssh"), strings.Replace(accessSSH, "DIR", string(dir), 1))
 	listed, _ := json.Marshal(append([]string{}, hostModels...))
 	if err := os.WriteFile(filepath.Join(e.host.Home, "host-models"), listed, 0600); err != nil {
 		t.Fatal(err)

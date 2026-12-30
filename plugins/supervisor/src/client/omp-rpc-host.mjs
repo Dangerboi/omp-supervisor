@@ -1260,7 +1260,7 @@ function cpuTimes() {
 const SYNC_OPS = {
     async host_load() {
         const before = cpuTimes();
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        await new Promise(resolve => setTimeout(resolve, Number(process.env.OMP_SUPERVISOR_LOAD_MS) || 1000));
         const after = cpuTimes(), total = after.total - before.total;
         const [available, installed] = memoryMB();
         if (!Number.isFinite(available) || !Number.isFinite(installed))

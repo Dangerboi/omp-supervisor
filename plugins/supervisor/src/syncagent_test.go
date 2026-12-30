@@ -69,9 +69,7 @@ func runAgentOmp(t *testing.T, env *syncEnv, fake string) func() []agentOmp {
 	// get_state of the real omp answers with its system prompt.
 	fake = strings.Replace(fake, "queuedMessageCount: 0 };", "queuedMessageCount: 0, systemPrompt: [\"base\", globalThis.appended] };", 1)
 	omp := filepath.Join(t.TempDir(), "omp")
-	if err := os.WriteFile(omp, []byte(strings.Replace(agentFakeHead, "RECORD", string(record), 1)+strings.TrimPrefix(fake, "#!/usr/bin/env node\n")), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFake(t, omp, strings.Replace(agentFakeHead, "RECORD", string(record), 1)+strings.TrimPrefix(fake, "#!/usr/bin/env node\n"))
 	onHost(t, env, `'OMP_BIN=[^']*'`, shellQuote("OMP_BIN="+omp))
 	return func() []agentOmp { return jsonLines[agentOmp](t, recorded) }
 }
@@ -393,8 +391,13 @@ func TestAgentNeedsALauncherThatStoresItsPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The same launcher, saying it has every feature but this one.
+	without := regexp.MustCompile(`(features: \[[^\]]*)"agent",? *`)
+	if !without.Match(launcher) {
+		t.Fatal("the launcher's hello no longer lists the agent feature")
+	}
 	old := filepath.Join(t.TempDir(), "omp-rpc-host.mjs")
-	if err := os.WriteFile(old, bytes.Replace(launcher, []byte(`["sync", "agent", "launch_id"]`), []byte(`["sync", "launch_id"]`), 1), 0700); err != nil {
+	if err := os.WriteFile(old, without.ReplaceAll(launcher, []byte("$1")), 0700); err != nil {
 		t.Fatal(err)
 	}
 	onHost(t, e, `'[^']*/omp-rpc-host\.mjs'`, shellQuote(old))
