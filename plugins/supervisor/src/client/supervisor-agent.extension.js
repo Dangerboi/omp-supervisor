@@ -986,6 +986,8 @@ function createJobTracker(pi) {
             pi.appendEntry(JOB_ENTRY_TYPE, { state, jobId: job.jobId, name: job.name, machine: job.machine, startedAt: job.startedAt, ...(job.wave ? { wave: job.wave } : {}), ...(job.offload ? { offload: job.offload } : {}), ...extra });
         } catch { }
     };
+    // The job an entry that append wrote stands for.
+    const restoredJob = data => ({ jobId: data.jobId, name: data.name, machine: data.machine, startedAt: Number(data.startedAt) || Date.now(), ...(typeof data.wave === "string" && data.wave ? { wave: data.wave } : {}), ...(data.offload ? { offload: data.offload } : {}) });
 
     const progressLine = job => {
         const feed = feeds.get(job.jobId);
@@ -1385,11 +1387,11 @@ function createJobTracker(pi) {
                 else if (data.state === "settled") {
                     pending.delete(data.jobId);
                     settled.add(data.jobId);
-                    known.set(data.jobId, { jobId: data.jobId, name: data.name, machine: data.machine, startedAt: Number(data.startedAt) || Date.now(), finalStatus: data.status, ...(data.offload ? { offload: data.offload } : {}) });
+                    known.set(data.jobId, { ...restoredJob(data), finalStatus: data.status });
                 }
             }
             for (const data of pending.values()) {
-                follow({ jobId: data.jobId, name: data.name, machine: data.machine, startedAt: Number(data.startedAt) || Date.now(), ...(typeof data.wave === "string" && data.wave ? { wave: data.wave } : {}), ...(data.offload ? { offload: data.offload } : {}) });
+                follow(restoredJob(data));
             }
         },
         async release() {
