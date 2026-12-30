@@ -206,9 +206,10 @@ You need:
 /supervisor repo on
 /supervisor repo show
 /supervisor repo off
+/supervisor repo offload when_full|remote_first|on_request
 ```
 
-Each command also takes a folder, for example `/supervisor repo on ~/code/app`. `repo on` adds the repo to your private file `~/.omp/supervisor/repos.json`. Linked worktrees share the entry of their repo. `repo show` prints whether `sync` is on, the setup and check commands, and the file each comes from.
+Each command also takes a folder, for example `/supervisor repo on ~/code/app`. `repo on` adds the repo to your private file `~/.omp/supervisor/repos.json`. Linked worktrees share the entry of their repo. `repo show` prints whether `sync` is on, the [offload](#subagents-on-other-hosts) mode, the setup and check commands, and the file each comes from. Turning a repo on also lets `task` move subagents to other hosts when this machine is full.
 
 #### First job
 
@@ -232,6 +233,7 @@ Its work waits on supervisor/<job id> because <reason>; see it with `git diff <b
 | --- | --- |
 | `{"from": "commit"}` | Sends your current commit without uncommitted changes. |
 | `{"land": "branch"}` | Never lands; the work waits on its branch. The default is `"auto"`. |
+| `{"land": "apply"}` | Writes the change into the folder at `cwd` as [uncommitted edits](#how-the-work-comes-back-into-the-folder) instead of committing it. |
 | `{"allow_large": true}` | Skips the [size limit](#secret-scan-and-size-limit) for this launch. |
 | `{"needs": ["gpu"]}` | With `machine: "auto"` only: what the [chosen host](#let-the-hub-choose-the-host) must have, besides the repo's `needs`. |
 
@@ -297,6 +299,47 @@ To change the limits, add to a host's entry in `machines.json`:
 
 A mistake in these settings refuses launches with `auto` only. `remote` op `machines` shows a `placement` row per machine once any of them is set or `auto` has been used: agents in use, the limit, the group, the tags, why it is full, and the latest load while the hub is measuring.
 
+#### Subagents on other hosts
+
+With `sync` on for a repo, a `task` call in a session on the hub's own machine needs no change: when this machine is full, the new subagents run on SSH hosts instead, and their edits come back into your folder. Each spawn of a batch is placed on its own.
+
+Set the mode per repo with `/supervisor repo offload <mode>` or `offload` in the private entry:
+
+| Mode | Effect |
+| --- | --- |
+| `when_full` (default) | A spawn moves when this machine has no room for it. |
+| `remote_first` | Every spawn that a host can take moves. |
+| `on_request` | `task` is left alone. Ask for a remote subagent with `remote` op `spawn` and `sync`. |
+
+This machine is full by the same rules as a host: its agent limit or its group's limit (`local` in `repos.json`, 32 agents by default), less than 4096 MB of available memory, or CPU above 80% for the last 30 seconds. The count takes in the jobs this hub runs here, the subagents your session runs, and those other registered sessions on this machine report. The plugin asks the hub before the call runs; a hub that does not answer within 3 seconds, or does not exist, leaves the call as it is.
+
+A moved subagent is listed like a local one, under the name you gave it and with its host: `wait`, `history://<id>`, `agent://<id>` after it ends, and cancel work as usual. It gets the agent's system prompt, tools, model and thinking, and the batch `context` before its task. The call returns when the hosts have accepted the jobs, at most 60 seconds later and never past `extensionHandlers.toolCallTimeoutMs` less 3 seconds (30 seconds by default), since `omp` blocks a call whose handler takes longer. A launch that is not accepted in time runs here, and the job is cancelled if the hub starts it after all.
+
+- **A batch that keeps a spawn** runs as a shorter call, and its result names each moved one with its host. The call in the transcript no longer lists the moved ones.
+- **A call whose spawns all moved** is answered with an error-styled text that begins `Started on other hosts:` and names them. The same call again within 10 minutes is answered the same way and starts nothing.
+- **A job that ends before its agent ran** says so in its result. Start the same spawn again, and it runs here.
+
+These spawns always stay on this machine:
+
+- `isolated` spawns, and spawns with `tools`, `outputSchema`, `schemaMode`, `effort` or `model`, or `steps` instead of `task`;
+- agents that declare `blocking` or an output schema, or need MCP servers, preloaded skills or a skill allowlist;
+- calls in plan mode, and calls `omp` would ask you to approve;
+- calls made by a subagent, and by the agent of a Supervisor job;
+- everything when `land` is `branch`, when no host fits, or when the launch fails.
+
+##### How the work comes back into the folder
+
+A job with `sync.land: "apply"` (which moved subagents use) merges its change onto a new snapshot of the folder, with your uncommitted edits in it, and writes the result into the folder as uncommitted edits. Nothing is committed and your index stays as it is, so **no check command and no hook runs**. The job's `setup` still runs on the host, and what it changes is not part of the work. All or nothing:
+
+- A conflict writes nothing, and no conflict markers. The job's agent [repairs](#repair) it on a copy of the folder as it is now. After its tries the result says what conflicts and names the branch `supervisor/<job id>`.
+- An ignored file at a path the change writes keeps the whole change out. So does a merge or rebase in progress.
+- A file of the change that you edit between the snapshot and the write starts the merge over.
+- The results of several subagents are applied one after the other.
+
+A moved subagent's work is applied only while the session that started it is running. If the session ended first, nothing is written, and the resumed session reports the branch. A cancel during the write is too late.
+
+If the hub stops while it writes, the next start looks at the files: all written means applied, none written means it applies again. Anything between is left as it is, and the reason lists the files and two commands, one to finish and one to undo.
+
 #### When a host does not answer
 
 A synced launch that cannot reach a host asks you once per host and session, with `omp`'s own dialog: **Retry** or **Skip for this session**. The question names the hosts it is reached through: `via` in its `machines.json` entry, else the `ProxyJump` of your ssh config. It does not hold up other work. It closes after 10 minutes, and then nothing changes.
@@ -342,6 +385,7 @@ Settings come from two files. Both are read again at every launch.
 | `secret_scan` | Yes | No | `true` | `false` turns the secret scan off. |
 | `host_copies` | Yes | No | None | The host's own copy of the repo, per machine. See [Faster checkouts with ovnfs](#faster-checkouts-with-ovnfs). |
 | `check` | Yes | Yes | None | Command in the same form as `setup`, run before the work [lands](#landing). |
+| `offload` | Yes | No | `when_full` | When `task` [moves subagents](#subagents-on-other-hosts): `when_full`, `remote_first` or `on_request`. |
 | `land` | Yes | `branch` only | `auto` | `branch` keeps the work from landing. A private `auto` overrides a committed `branch`; `sync.land: "branch"` in the call always applies. |
 | `repair_tries` | Yes | No | `2` | How often the job's agent may [repair](#repair) a failed landing, from `0` to `10`. |
 | `needs` | Yes | Yes | None | What a host must have when [the hub chooses it](#let-the-hub-choose-the-host). Ignored for a named `machine`. |

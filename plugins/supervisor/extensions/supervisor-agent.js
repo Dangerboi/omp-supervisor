@@ -268,6 +268,8 @@ async function remoteAgentDefinition(pi, ctx, name, params) {
             omp_version: pi.pi.VERSION,
         },
         warnings: dropped.length ? [`agent ${name}: not carried to the remote job: ${dropped.join(", ")}`] : [],
+        blocking: agent.blocking === true,
+        structured: agent.output !== undefined || Boolean(agent.structured),
     };
 }
 
@@ -823,7 +825,7 @@ function createJobFeed(jobId) {
     };
     const pumpPages = async signal => {
         for (let pages = 0; pages < PUMP_MAX_PAGES; pages++) {
-            const res = await callSupervisorTool(resolveEndpoint(), "events", { job_id: jobId, after: feed.cursor, limit: EVENTS_PAGE_LIMIT }, { signal, timeoutMs: 30000 });
+            const res = await callSupervisorTool(resolveEndpoint(), "events", { job_id: jobId, after: feed.cursor, limit: EVENTS_PAGE_LIMIT, ...(feed.watch ? { watcher_session_id: feed.watch } : {}) }, { signal, timeoutMs: 30000 });
             if (!res.ok) {
                 if (/not found|unknown job|no such job/i.test(res.error)) feed.missing = res.error;
                 else if (/no RPC event log/i.test(res.error)) feed.noLog = true;
@@ -878,6 +880,7 @@ function syncLine(sync, jobId) {
     const extras = sync.extras > 0 ? sync.extras : 0;
     const kept = where => `${extras} ${extras === 1 ? "commit or stash of the agent is" : "commits or stashes of the agent are"} kept ${where}as refs/omp-supervisor/${jobId}/extra/<n>`;
     const beside = extras ? ` ${kept("beside it ")}.` : "";
+    if (sync.landed && landing?.apply) return `Its edits are in your folder, uncommitted.${beside}`;
     if (sync.landed && landing?.commit) return `Its work landed as ${String(landing.commit).slice(0, 8)} on ${landing.branch} (${landing.verified ? landing.hooks_changed ? "checks passed, before the hooks changed files" : "checks passed" : "unverified: no check command"}).${beside}`;
     if (!sync.branch) {
         if (extras) return `There is no branch, but ${kept("")}.`;
@@ -886,6 +889,10 @@ function syncLine(sync, jobId) {
     // Two dots: what differs from the snapshot, also where the agent went below it.
     const since = landing?.since || sync.base;
     const diff = since ? `; see it with \`git diff ${since}..${sync.branch}\`` : "";
+    if (landing?.apply && landing.state === "waiting" && landing.reason) {
+        const yours = landing.handed ? " This is yours to solve now: bring what you need from that branch into your folder; if you cannot, ask the user." : "";
+        return `Nothing was changed in your folder, because ${oneLine(landing.reason, 1500)}. Its work is on ${sync.branch}${diff}.${beside}${yours}`;
+    }
     if (landing?.state === "waiting" && landing.reason) {
         const yours = landing.handed && since
             ? ` This is yours to solve now: \`git merge-tree --write-tree --merge-base=${since} ${landing.branch} ${sync.branch}\` shows how the change merges. Fix it and merge it into ${landing.branch}; if you cannot, ask the user.`
@@ -938,7 +945,7 @@ function createHostQuestions(pi) {
     };
 }
 
-function createJobTracker(pi) {
+function createJobTracker(pi, onUnstarted = () => {}) {
     let ctx;
     let timer;
     let pumping = false;
@@ -965,7 +972,7 @@ function createJobTracker(pi) {
 
     const append = (state, job, extra = {}) => {
         try {
-            pi.appendEntry(JOB_ENTRY_TYPE, { state, jobId: job.jobId, name: job.name, machine: job.machine, startedAt: job.startedAt, ...(job.wave ? { wave: job.wave } : {}), ...extra });
+            pi.appendEntry(JOB_ENTRY_TYPE, { state, jobId: job.jobId, name: job.name, machine: job.machine, startedAt: job.startedAt, ...(job.wave ? { wave: job.wave } : {}), ...(job.offload ? { offload: job.offload, agent: job.agent, assignment: job.assignment } : {}), ...extra });
         } catch { }
     };
 
@@ -1062,6 +1069,10 @@ function createJobTracker(pi) {
         const head = `Remote job ${jobLabel(job)} ended: ${finalStatus}${machine ? ` on ${machine}` : ""}${model ? `, model ${model}` : ""}.`;
         if (!res.ok) return { status: finalStatus, text: `${head}\nThe result could not be read (${res.error}); use remote op result with to ${job.jobId}.${note}` };
         const work = syncLine(payload?.sync, job.jobId);
+        if (job.offload && payload?.sync?.unstarted && finalStatus === "error") {
+            onUnstarted(job);
+            note += `\n\nIts agent never ran. Start it again with task, under the name ${job.name} and with the same assignment: it will run on this machine.`;
+        }
         const warnings = Array.isArray(payload?.sync?.warnings) ? payload.sync.warnings : [];
         const caution = warnings.length ? `\n\nWarnings:\n${warnings.map(warning => `- ${oneLine(warning, 1500)}`).join("\n")}` : "";
         const report = typeof payload?.report === "string" && payload.report.trim() ? payload.report.trim() : res.text.trim() || "(no report)";
@@ -1250,13 +1261,19 @@ function createJobTracker(pi) {
         renderWidget();
     };
 
+    // The hub applies an offloaded job's work only while the session that started it reads its events.
+    const watch = job => {
+        if (job.offload) feedFor(job.jobId).watch = job.offload;
+    };
+
     const agentSpec = first => {
         let job = first;
         const relay = ({ from, text, operator }) => (operator ? text : `${from}: ${text}`);
         const spec = {
             name: first.name || first.jobId,
-            agent: "supervisor",
-            description: `Remote job ${first.jobId}${first.machine ? ` on ${first.machine}` : ""}`,
+            agent: first.offload ? first.agent : "supervisor",
+            description: first.offload ? `task on ${first.machine}` : `Remote job ${first.jobId}${first.machine ? ` on ${first.machine}` : ""}`,
+            ...(first.offload ? { task: first.assignment } : {}),
             recordOperatorMessages: false,
             onMessage: async message => {
                 if (settled.has(job.jobId)) throw new Error(`Remote job ${jobLabel(job)} has ended; message it again once this turn ends to continue its session.`);
@@ -1266,7 +1283,8 @@ function createJobTracker(pi) {
                 const receipt = await steerJob(job, relay(message), "follow_up");
                 const nextId = typeof receipt.job_id === "string" ? receipt.job_id : "";
                 if (!nextId.startsWith("sub_") || nextId === job.jobId) throw new Error(`The Supervisor did not continue ${jobLabel(job)}: ${JSON.stringify(receipt)}`);
-                job = { jobId: nextId, name: first.name, machine: first.machine, model: first.model, thinking: first.thinking, startedAt: Date.now(), agentId: first.agentId, tracking: "agent" };
+                job = { jobId: nextId, name: first.name, machine: first.machine, model: first.model, thinking: first.thinking, startedAt: Date.now(), agentId: first.agentId, tracking: "agent", ...(first.offload ? { offload: first.offload, agent: first.agent, assignment: first.assignment } : {}) };
+                watch(job);
                 known.set(job.jobId, job);
                 jobs.set(job.jobId, job);
                 append("spawned", job);
@@ -1289,6 +1307,7 @@ function createJobTracker(pi) {
         if (!ctx || settled.has(job.jobId) || jobs.has(job.jobId)) return;
         known.set(job.jobId, job);
         jobs.set(job.jobId, job);
+        watch(job);
         if (job.phase) feedFor(job.jobId).sync = { phase: job.phase };
         const how = mode();
         if (how === "agent") {
@@ -1357,8 +1376,13 @@ function createJobTracker(pi) {
                 }
             }
             for (const data of pending.values()) {
-                follow({ jobId: data.jobId, name: data.name, machine: data.machine, startedAt: Number(data.startedAt) || Date.now(), ...(typeof data.wave === "string" && data.wave ? { wave: data.wave } : {}), });
+                follow({ jobId: data.jobId, name: data.name, machine: data.machine, startedAt: Number(data.startedAt) || Date.now(), ...(typeof data.wave === "string" && data.wave ? { wave: data.wave } : {}), ...(data.offload ? { offload: data.offload, agent: data.agent, assignment: data.assignment } : {}) });
             }
+        },
+        // Says of every offloaded job still running that its session is ending.
+        async release() {
+            await Promise.all([...jobs.values()].filter(job => job.offload).map(job => callSupervisorTool(resolveEndpoint(), "events",
+                { job_id: job.jobId, limit: 1, watcher_session_id: job.offload, watcher_gone: true }, { timeoutMs: 2000 })));
         },
         stop() {
             if (timer !== undefined) ctx?.clearTimer?.(timer);
@@ -1493,6 +1517,194 @@ const TRACKED_REPLY_MAX_WAIT_SECONDS = 300;
 function onHubMachine(endpoint) {
     if (endpoint.mode !== "hub-local") return false;
     return sameOrigin(endpoint.mcpUrl, endpoint.url) || (URL.canParse(endpoint.mcpUrl) && isLoopbackHost(new URL(endpoint.mcpUrl).hostname));
+}
+
+const OFFLOAD_WINDOW_MS = 10 * 60 * 1000;
+const PLACE_TIMEOUT_MS = 3000;
+const OFFLOAD_LAUNCH_MS = 60000;
+// omp's own limit for a tool_call handler, past which it blocks the call.
+const TOOL_CALL_HANDLER_MS = 30000;
+const TOOL_CALL_MARGIN_MS = 3000;
+
+function toolCallBudget(pi) {
+    for (const name of ["getProjectSettings", "getGlobalSettings"]) {
+        try {
+            const value = readLayerSetting(pi.pi.settings[name](), "extensionHandlers.toolCallTimeoutMs");
+            if (Number.isFinite(value) && value > 0) return value - TOOL_CALL_MARGIN_MS;
+        } catch { }
+    }
+    return TOOL_CALL_HANDLER_MS - TOOL_CALL_MARGIN_MS;
+}
+
+const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
+    : isRecord(value) ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`
+    : JSON.stringify(value) ?? "null";
+
+// The spawns of a task call, or null for a call omp would refuse, which it has to say itself.
+function taskSpawns(input) {
+    const text = value => typeof value === "string" && value.trim() !== "";
+    const spawn = item => isRecord(item) && text(item.task) && item.steps === undefined;
+    if (input.tasks === undefined) return spawn(input) ? [input] : null;
+    if (!Array.isArray(input.tasks) || !input.tasks.length || !text(input.context) || input.agent !== undefined || input.model !== undefined
+        || input.task !== undefined || input.steps !== undefined || !input.tasks.every(spawn)) return null;
+    const names = input.tasks.map(item => item.name?.trim().toLowerCase()).filter(Boolean);
+    return new Set(names).size === names.length ? input.tasks : null;
+}
+
+// What a job on another host cannot have keeps a spawn here.
+const needsThisMachine = item => item.isolated === true || item.tools?.length > 0 || item.outputSchema !== undefined
+    || item.schemaMode !== undefined || item.effort !== undefined || item.model !== undefined;
+
+// The repo's private entry, when offloading may happen there at all; nothing is asked of the hub for it.
+async function offloadEntry(cwd) {
+    const file = process.env.SUPERVISOR_REPOS_FILE || path.join(supervisorHome(), "repos.json");
+    try {
+        const entries = readJsonObject(file);
+        if (!entries || !Object.values(entries).some(entry => entry?.enabled === true)) return undefined;
+        const { keys } = await repoKeys(cwd, entries);
+        const entry = keys.length === 1 ? entries[keys[0]] : undefined;
+        return entry?.enabled === true && entry.offload !== "on_request" && entry.land !== "branch" ? entry : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+// omp asks for approval after the tool_call handlers, so nothing may start before a call it would ask about.
+async function taskNeedsApproval(pi, ctx, input) {
+    const [approval, settingsModule] = await Promise.all([
+        import("@oh-my-pi/pi-coding-agent/tools/approval"),
+        import("@oh-my-pi/pi-coding-agent/tools/settings"),
+    ]);
+    const settings = pi.pi.Settings.instance;
+    const resolved = approval.resolveApproval({ name: "task", approval: "exec" }, input,
+        settingsModule.cfgToolsApprovalMode.get(settings), settingsModule.cfgToolsApproval.get(settings), undefined,
+        approval.approvalRestrictions(settings, ctx.cwd || process.cwd()));
+    return resolved.policy !== "allow";
+}
+
+async function runningSubagents() {
+    try {
+        const { AgentRegistry } = await import("@oh-my-pi/pi-coding-agent/registry/agent-registry");
+        return AgentRegistry.global().list().filter(ref => ref.kind === "sub" && ref.status === "running" && !ref.runsElsewhere).length;
+    } catch {
+        return 0;
+    }
+}
+
+// Moves the spawns of a `task` call that this machine has no room for to synced jobs, whose work is
+// applied to this folder. Any failure leaves a spawn in the call.
+function createTaskOffload(pi, tracker, pluginTracks) {
+    // Calls whose spawns all moved, so that a repeat starts nothing again.
+    const moved = new Map();
+    // The result lines of calls that kept a spawn.
+    const lines = new Map();
+    const keptHere = new Set();
+    const spawnKey = (agent, task) => `${agent || "task"}\0${task}`;
+
+    const place = async (ctx, eligible, sessionId) => {
+        const res = await callSupervisorTool(resolveEndpoint(), "place", {
+            cwd: path.resolve(ctx.cwd || process.cwd()), running: await runningSubagents(), caller_root_session_id: sessionId,
+            spawns: eligible.map(({ definition }) => ({ model: definition.model, ...(definition.thinking ? { thinking: definition.thinking } : {}) })),
+        }, { timeoutMs: PLACE_TIMEOUT_MS });
+        const answer = res.ok ? parseRecord(res.text) : undefined;
+        return Array.isArray(answer?.spawns) && answer.spawns.length === eligible.length ? answer.spawns : [];
+    };
+
+    const launch = async (ctx, event, { item, definition }, target, context, sessionId, deadline, wave) => {
+        const task = [context, item.task].filter(Boolean).join("\n\n");
+        const name = supervisorAgentName(item.name, item.task);
+        const answered = callSupervisorTool(resolveEndpoint(), "run", {
+            prompt: task, steerable: true, max_time: REMOTE_JOB_DEFAULT_MAX_TIME, title: name, machine: target.machine,
+            cwd: path.resolve(ctx.cwd || process.cwd()), sync: { land: "apply", attached: true, slot: target.slot, agent: definition },
+            parent_session_id: sessionId, root_session_id: sessionId, parent_agent_id: ctx.agent?.id || "Main", parent_tool_call_id: event.toolCallId,
+            caller_model_policy: ompCallerModelPolicy(ctx),
+        }, { timeoutMs: SYNC_SPAWN_TIMEOUT_MS });
+        const receiptOf = res => {
+            const receipt = res?.ok ? parseRecord(res.text) : undefined;
+            return String(receipt?.job_id || "").startsWith("sub_") ? receipt : undefined;
+        };
+        let timer;
+        const res = await Promise.race([answered, new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now())); })]);
+        clearTimeout(timer);
+        if (!res) {
+            // The spawn runs here, so a job the hub still starts is stopped again.
+            void answered.then(late => {
+                const receipt = receiptOf(late);
+                if (receipt) return callSupervisorTool(resolveEndpoint(), "cancel", { job_id: receipt.job_id, caller_session_id: sessionId, caller_root_session_id: sessionId });
+            });
+            return undefined;
+        }
+        const receipt = receiptOf(res);
+        if (!receipt) return undefined;
+        const job = await tracker.adopt({
+            jobId: receipt.job_id, name, machine: receipt.machine || target.machine, model: receipt.model_resolved || receipt.model,
+            thinking: receipt.thinking, startedAt: Date.now(), offload: sessionId, agent: item.agent || "task", assignment: item.task,
+            phase: phaseName(receipt.sync), ...(wave ? { wave } : {}),
+        }, ctx);
+        return { item, jobId: job.jobId, id: job.agentId || job.jobId, machine: job.machine };
+    };
+
+    const offload = async (event, ctx) => {
+        const input = event.input;
+        if (ctx.agent?.kind === "sub" || process.env.OMP_SUPERVISOR_CHILD || !pluginTracks() || typeof ctx.startAgent !== "function") return;
+        if (!(await offloadEntry(ctx.cwd || process.cwd()))) return;
+        const endpoint = resolveEndpoint();
+        if (!onHubMachine(endpoint) || !endpoint.mcpToken) return;
+        const key = canonical(input);
+        const earlier = moved.get(key);
+        if (earlier && Date.now() - earlier.at < OFFLOAD_WINDOW_MS) return { block: true, reason: earlier.reason };
+        if (ctx.sessionModes?.getState?.()?.plan?.status === "active") return;
+        const spawns = taskSpawns(input);
+        if (!spawns) return;
+        const deadline = Date.now() + Math.min(OFFLOAD_LAUNCH_MS, toolCallBudget(pi));
+        if (await taskNeedsApproval(pi, ctx, input)) return;
+        const eligible = [];
+        for (const item of spawns) {
+            if (needsThisMachine(item) || keptHere.has(spawnKey(item.agent, item.task))) continue;
+            const found = await remoteAgentDefinition(pi, ctx, item.agent || "task", {});
+            if (!found.error && !found.blocking && !found.structured) eligible.push({ item, ...found });
+        }
+        if (!eligible.length) return;
+        const sessionId = ctx.sessionManager?.getSessionId?.() || "";
+        if (!sessionId) return;
+        try {
+            await ctx.sessionManager.ensureOnDisk?.();
+        } catch { }
+        const places = await place(ctx, eligible, sessionId);
+        const context = input.context || "";
+        const started = (await Promise.all(places.map((target, i) => target?.machine && target.slot
+            ? launch(ctx, event, eligible[i], target, context, sessionId, deadline, (eligible[i].item.wake ?? input.wake) === "all" ? event.toolCallId : "").catch(() => undefined)
+            : undefined))).filter(Boolean);
+        if (!started.length) return;
+        const where = started.map(job => `${job.id} on ${job.machine}`).join(", ");
+        if (started.length === spawns.length) {
+            const reason = `Started on other hosts: ${where}. These agents are running now; do not start them again. Read one with history://<id>, stop it like any subagent; its result arrives on its own, so end your turn or call \`wait\` once nothing else is left. Its edits are applied to your folder as uncommitted changes when it finishes.`;
+            moved.set(key, { at: Date.now(), reason, jobs: started.map(job => job.jobId) });
+            return { block: true, reason };
+        }
+        lines.set(event.toolCallId, started.map(job => `Started on another host: ${job.id} on ${job.machine}.`).join("\n"));
+        const left = new Set(started.map(job => job.item));
+        return { input: { ...input, tasks: spawns.filter(item => !left.has(item)) } };
+    };
+
+    return {
+        // A failing handler would block the call, so every failure leaves it as it is.
+        call: (event, ctx) => offload(event, ctx).catch(error => {
+            pi.logger?.warn?.("Supervisor offload failed; the task call runs as it is", { error: errorMessage(error) });
+            return undefined;
+        }),
+        result(event) {
+            const text = lines.get(event.toolCallId);
+            if (!text) return undefined;
+            lines.delete(event.toolCallId);
+            return { content: [...(event.content || []), { type: "text", text }] };
+        },
+        // A job that ended before its agent ran: the same spawn stays here from now on.
+        unstarted(job) {
+            keptHere.add(spawnKey(job.agent, job.assignment));
+            for (const [key, entry] of moved) if (entry.jobs.includes(job.jobId)) moved.delete(key);
+        },
+    };
 }
 
 function createRemoteTool(pi, tracker, identity, hostQuestions) {
@@ -2282,18 +2494,33 @@ async function lockFile(lock) {
 }
 
 // The hub finds a repository's entry the same way (syncconfig.go), so linked worktrees share one.
+async function repoKeys(dir, entries) {
+    const commonDir = path.resolve(await gitPath(dir, "--path-format=absolute", "--git-common-dir"));
+    const folder = resolvedPath(path.basename(commonDir) === ".git" ? path.dirname(commonDir) : commonDir);
+    const keys = Object.keys(entries).filter(key => {
+        const named = key.startsWith("~/") ? path.join(os.homedir(), key.slice(2)) : key;
+        return path.isAbsolute(named) && resolvedPath(named) === folder;
+    });
+    return { folder, keys };
+}
+
+const OFFLOAD_MODES = ["when_full", "remote_first", "on_request"];
+
 async function repoCommand(rest, ctx) {
-    const [, verb, given] = /^\s*(\S*)\s*(.*?)\s*$/s.exec(rest);
-    if (!["on", "off", "show"].includes(verb)) return undefined;
+    let [, verb, given] = /^\s*(\S*)\s*(.*?)\s*$/s.exec(rest);
+    if (!["on", "off", "show", "offload"].includes(verb)) return undefined;
+    let mode;
+    if (verb === "offload") {
+        [, mode, given] = /^(\S*)\s*(.*)$/s.exec(given);
+        if (!OFFLOAD_MODES.includes(mode)) return `Usage: /supervisor repo offload ${OFFLOAD_MODES.join("|")} [folder]`;
+    }
     const endpoint = resolveEndpoint();
     if (!onHubMachine(endpoint)) return `/supervisor repo needs a session on the hub's own machine, because the hub reads its repo config there. This session calls the hub at ${endpoint.mcpUrl} as a client. Run it from a session on the hub machine that uses the local hub; nothing was changed.`;
     const dir = path.resolve(ctx.cwd || process.cwd(), given.replace(/^(["'])(.*)\1$/, "$2").replace(/^~(?=$|[\\/])/, () => os.homedir()));
-    const commonDir = path.resolve(await gitPath(dir, "--path-format=absolute", "--git-common-dir"));
-    const folder = resolvedPath(path.basename(commonDir) === ".git" ? path.dirname(commonDir) : commonDir);
     const file = process.env.SUPERVISOR_REPOS_FILE || path.join(supervisorHome(), "repos.json");
     // The hub rewrites the file too, when it saves commands it worked out.
     const release = verb === "show" ? () => {} : await lockFile(`${file}.lock`);
-    let keys, entry;
+    let keys, entry, folder;
     try {
         let entries;
         try {
@@ -2301,14 +2528,16 @@ async function repoCommand(rest, ctx) {
         } catch (error) {
             return `Cannot read the repo config ${file}: ${errorMessage(error)}. It was left as it is.`;
         }
-        keys = Object.keys(entries).filter(key => {
-            const named = key.startsWith("~/") ? path.join(os.homedir(), key.slice(2)) : key;
-            return path.isAbsolute(named) && resolvedPath(named) === folder;
-        });
+        ({ folder, keys } = await repoKeys(dir, entries));
         if (keys.length > 1) return `${file}: ${keys.map(key => JSON.stringify(key)).join(" and ")} both name ${folder}; keep one. It was left as it is.`;
         const key = keys[0] ?? folder;
         entry = keys.length ? entries[key] : {};
         if (!isRecord(entry)) return `${file}: ${JSON.stringify(key)} is not a JSON object. It was left as it is.`;
+        if (verb === "offload") {
+            entries[key] = { ...entry, offload: mode };
+            writeJsonFile(file, entries);
+            return `offload is ${mode} for ${folder} (entry ${JSON.stringify(key)} in ${file}).${entry.enabled === true ? "" : " sync is off there: /supervisor repo on turns it on."}`;
+        }
         if (verb !== "show") {
             entries[key] = { ...entry, enabled: verb === "on" };
             writeJsonFile(file, entries);
@@ -2321,6 +2550,7 @@ async function repoCommand(rest, ctx) {
     const out = [
         `sync is ${entry.enabled === true ? "on" : "off"} for ${folder}`,
         keys.length ? `entry ${JSON.stringify(key)} in ${file}` : `no entry in ${file}; /supervisor repo on adds one`,
+        `offload: ${entry.offload ?? "when_full"}`,
     ];
     let committedFile = "", committed = {};
     // A bare repository has no working tree to hold the file.
@@ -2486,7 +2716,8 @@ export default function supervisorAgent(pi) {
     }
     ompSupervisorMcpUrl = () => readOmpSupervisorMcpUrl(pi);
     ompCallerModelPolicy = ctx => readCallerModelPolicy(pi, ctx);
-    const tracker = createJobTracker(pi);
+    let offload;
+    const tracker = createJobTracker(pi, job => offload.unstarted(job));
     const hostQuestions = createHostQuestions(pi);
     let cronOwner = "not registered yet";
     const registerCronTool = () => {
@@ -2521,12 +2752,13 @@ export default function supervisorAgent(pi) {
         remoteOwner = "plugin";
     };
     const pluginTracks = () => remoteOwner === "plugin";
+    offload = createTaskOffload(pi, tracker, pluginTracks);
     const trackingLabel = () => remoteOwner === "native"
         ? "native omp tracker (plugin tracker off)"
         : `${tracker.mechanism()}, ${tracker.count()} tracked`;
     pi.registerCommand("supervisor", {
-        description: "Supervisor plugin: status | jobs | transcript <job> | cron add|list|show|history|pause|resume|run|rm | hub [listenHost] | target add|list|remove | repo on|off|show [folder] | checkouts [rm <job>]",
-        getArgumentCompletions: prefix => ["status", "jobs", "transcript", "cron add", "cron list", "cron show", "cron history", "cron pause", "cron resume", "cron run", "cron rm", "hub", "target add", "target list", "target remove", "repo on", "repo off", "repo show", "checkouts", "checkouts rm"].filter(item => item.startsWith(prefix.trim())).map(value => ({ value, label: value })),
+        description: "Supervisor plugin: status | jobs | transcript <job> | cron add|list|show|history|pause|resume|run|rm | hub [listenHost] | target add|list|remove | repo on|off|show [folder] | repo offload <mode> [folder] | checkouts [rm <job>]",
+        getArgumentCompletions: prefix => ["status", "jobs", "transcript", "cron add", "cron list", "cron show", "cron history", "cron pause", "cron resume", "cron run", "cron rm", "hub", "target add", "target list", "target remove", "repo on", "repo off", "repo show", "repo offload", "checkouts", "checkouts rm"].filter(item => item.startsWith(prefix.trim())).map(value => ({ value, label: value })),
         handler: async (args, ctx) => {
             const tokens = String(args || "").trim().split(/\s+/).filter(Boolean);
             const sub = tokens[0] || "status";
@@ -2544,7 +2776,7 @@ export default function supervisorAgent(pi) {
                         : tokens[1] === "list" ? targetList()
                         : tokens[1] === "remove" ? targetRemove(tokens[2])
                         : undefined);
-                if (text === undefined && !["status", "jobs", "transcript"].includes(sub)) text = "Usage: /supervisor status | /supervisor jobs | /supervisor transcript <job> | /supervisor cron add <schedule> [--to target] -- <prompt> | /supervisor cron list|show|history|pause|resume|run|rm <id> | /supervisor hub [listenHost] | /supervisor target add <name> <sshHost> [--os linux|darwin|windows] | /supervisor target list | /supervisor target remove <name> | /supervisor repo on|off|show [folder] | /supervisor checkouts [rm <job>]";
+                if (text === undefined && !["status", "jobs", "transcript"].includes(sub)) text = "Usage: /supervisor status | /supervisor jobs | /supervisor transcript <job> | /supervisor cron add <schedule> [--to target] -- <prompt> | /supervisor cron list|show|history|pause|resume|run|rm <id> | /supervisor hub [listenHost] | /supervisor target add <name> <sshHost> [--os linux|darwin|windows] | /supervisor target list | /supervisor target remove <name> | /supervisor repo on|off|show [folder] | /supervisor repo offload when_full|remote_first|on_request [folder] | /supervisor checkouts [rm <job>]";
             } catch (error) {
                 text = `/supervisor ${sub} failed: ${errorMessage(error)}`;
             }
@@ -2564,6 +2796,7 @@ export default function supervisorAgent(pi) {
         const input = event?.input;
         if (!input || typeof input !== "object")
             return;
+        if (toolName === "task") return offload.call(event, ctx);
         const { agentId, sessionId: registeredSession } = selfIdentity();
         const sessionId = registeredSession || ctx?.sessionManager?.getSessionId?.() || "";
         if (GATEWAY_CODE_TOOL.test(toolName)) {
@@ -2581,7 +2814,8 @@ export default function supervisorAgent(pi) {
         if (sessionId && input.sender_session_id !== sessionId)
             return { input: { ...input, sender_session_id: sessionId } };
     });
-    pi.on("session_shutdown", async () => { generation++; tracker.stop(); await stopCurrent(); });
+    pi.on("tool_result", event => (event?.toolName === "task" ? offload.result(event) : undefined));
+    pi.on("session_shutdown", async () => { generation++; const released = tracker.release(); tracker.stop(); await Promise.all([released, stopCurrent()]); });
     pi.on("session_start", async (_event, ctx) => {
         const currentGeneration = ++generation;
         await stopCurrent();

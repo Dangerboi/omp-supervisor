@@ -75,7 +75,7 @@ test("on writes a private entry for the repository of the session's folder, off 
   if (process.platform !== "win32") expect(statSync(reposFile).mode & 0o777).toBe(0o600);
   expect(await run("repo off")).toContain(`sync is off for ${repo}`);
   expect(readRepos()).toEqual({ [repo]: { enabled: false } });
-  expect(command().getArgumentCompletions("repo ").map(item => item.value)).toEqual(["repo on", "repo off", "repo show"]);
+  expect(command().getArgumentCompletions("repo ").map(item => item.value)).toEqual(["repo on", "repo off", "repo show", "repo offload"]);
 });
 
 test("a linked worktree and a symlinked folder share the repository's entry", async () => {

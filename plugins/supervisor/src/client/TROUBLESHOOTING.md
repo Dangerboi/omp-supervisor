@@ -109,6 +109,27 @@ To run on a host regardless, name it as `machine`.
 - **`over the limit of 256 KB`**: shorten the agent's system prompt.
 - **`agent needs omp's own agent discovery`**: update `omp` on the hub machine.
 
+### `task` subagents do not move to another host
+
+The plugin moves a spawn only when all of these hold. It says nothing otherwise.
+
+- The session is on the hub's own machine, the repo is turned on (`/supervisor repo show`), `offload` is not `on_request` and `land` is not `branch`.
+- This machine is full (`offload: when_full`), or `offload` is `remote_first`. `remote` op `machines` shows each machine's count and limits.
+- An SSH `omp` host fits: it answered within a few seconds, has room and a login or gateway access for the model, and has what the repo `needs`. A first call after a quiet time can miss a slow host; the next one has its answer.
+- The spawn is one that [can move](../../../../README.md#subagents-on-other-hosts): for example no `isolated`, `tools`, `outputSchema`, `effort` or `model`, and the call is not in plan mode and needs no approval.
+- The launch is accepted before `omp`'s handler limit. A large repo can take longer than 27 seconds for its snapshot and secret scan; raise `extensionHandlers.toolCallTimeoutMs` (the plugin then waits up to 60 seconds).
+
+A launch that fails is tried nowhere else, and the spawn runs here. The hub's log says why `place` found no host.
+
+### A moved subagent's work is not in the folder
+
+The result says why. Its work is on `supervisor/<job id>`; see it with `git diff <base>..supervisor/<job id>`.
+
+- `the session that started the job ended`: nothing is written into a folder whose session is gone. Bring in what you need by hand.
+- `ignored files are in the way`: move the named files, then take the work from the branch.
+- A conflict the job's agent could not solve: merge the named files by hand.
+- `holds part of the change`: the hub or its machine stopped while git wrote. Save edits of your own in the listed files, then run the finish or the undo command from the reason. Both are `sh` commands.
+
 ### The job ends as an error
 
 **Before the agent ran**
