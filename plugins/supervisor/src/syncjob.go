@@ -954,22 +954,18 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 	}
 	// The first end is that of the author's turn: a later cancel does not undo a finished repair.
 	if r := st.Repair; r != nil {
-		turn := *r
-		// What the turn said answers the repair and is read now, once: a follow-up's too. Then what
-		// the job said before its repair comes back where nothing replaced it.
-		var kept []string
-		if end.Status == "done" {
-			kept = turn.keptAsGiven(j.shownReportLocked())
+		turn, good := *r, end.Status == "done"
+		// What the turn said answers the repair and is read now, once: a follow-up's too, and also
+		// when the repair was collected before or never reached the checkout.
+		if good {
+			turn.confirm(turn.keptAsGiven(j.shownReportLocked()))
 		}
 		if turn.Open {
-			turn.Done = end.Status == "done"
-			turn.Keep = append(slices.Clone(turn.Keep), kept...)
-			if turn.Done && turn.Job == j.ID {
+			turn.Done = good
+			// What the job said before its repair comes back where nothing replaced it.
+			if good && turn.Job == j.ID {
 				j.Report, j.Added = turn.saidOr(j.Report, j.Added)
 			}
-		} else {
-			// The repair was collected, and its files wait for this decision.
-			turn.confirm(kept)
 		}
 		st.Repair = &turn
 	}

@@ -66,8 +66,6 @@ type repairRecord struct {
 	// Report and Added are the job's from before the repair.
 	Report string `json:"report,omitempty"`
 	Added  string `json:"added,omitempty"`
-	// Keep are the undecided files the author said are right as given, read when its turn ended.
-	Keep []string `json:"keep,omitempty"`
 	// Try counts the repairs the author was resumed for.
 	Try int `json:"try,omitempty"`
 	// Failed is the conflict or failed check the author was last asked to fix, and Detail what it
@@ -150,7 +148,6 @@ func (j *Job) closeRepairLocked(built bool) bool {
 	next := *r
 	next.Open = false
 	if built {
-		next.confirm(next.Keep)
 		next.Based = true
 		next.Before = &undecidedFiles{next.Commit, next.Undecided}
 		j.Sync.FrameBase = next.Frame

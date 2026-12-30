@@ -113,19 +113,24 @@ func TestAConfirmationCountsWhenItsRepairIsCollectedLate(t *testing.T) {
 	}
 }
 
-// A follow-up's own report confirms the files of the repair before it, whether that failed or was
-// collected without a decision.
+// A follow-up's own report confirms the files of the repair before it: one that failed, one that was
+// collected without a decision, and one the checkout was never set to.
 func TestAFollowUpOfARepairConfirms(t *testing.T) {
+	silent := `echo x >> notes.txt; exit 6`
 	for name, c := range map[string]struct {
-		script, why string
-		tries       int
+		script func(*syncEnv) string
+		why    string
+		tries  int
 	}{
-		"failed":    {`exit 7`, "the model broke", 1},
-		"collected": {`echo x >> notes.txt; exit 6`, "data.bin", 2},
+		"failed":    {func(*syncEnv) string { return `exit 7` }, "the model broke", 1},
+		"collected": {func(*syncEnv) string { return silent }, "data.bin", 2},
+		"never set": {func(e *syncEnv) string {
+			return "printf %s " + shellQuote(hostRefusal("sync_set", "cannot_set")) + " > " + shellQuote(e.host.Dir+"/say-sync_set") + "; " + silent
+		}, "could not be prepared for a repair", 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newRepairEnv(t)
-			e.onRepair(c.script)
+			e.onRepair(c.script(e))
 			job, _ := e.binaryAndText()
 			e.handed(job, c.tries, c.why)
 			res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[keep]"})

@@ -407,7 +407,7 @@ func TestRepairWhoseFilesMayNotBeSentGoesToTheParent(t *testing.T) {
 	e := newRepairEnv(t)
 	writeRepoFile(t, e.repo, "shared.txt", "one\n")
 	commitAll(t, e.repo, "start")
-	writePrivateRepos(t, map[string]any{e.repo: map[string]any{"enabled": true, "secret_scan": true}})
+	writePrivateRepos(t, map[string]any{e.repo: map[string]any{"enabled": true, "secret_scan": true, "check": ""}})
 	job := e.heldJob("[write shared.txt]")
 	writeRepoFile(t, e.repo, "key", secretLine())
 	writeRepoFile(t, e.repo, "shared.txt", "theirs\n")
