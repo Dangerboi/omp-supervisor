@@ -579,6 +579,7 @@ func TestTeamARecordReadBackKeepsTheReport(t *testing.T) {
 	}
 	failedRepair := `{"status":"error","report":%q,"added":"the provider fell over","turn_added":true,"sync":{"pending":{"status":"error","exit_code":%d},"landing":{"state":"repairing"},"repair":{"open":true}}}`
 	taskReport := strings.Repeat("task report ", 100)
+	title := strings.Repeat("t", 3*completionAgentReportRunes)
 	newTestStores(t)
 	n := 0
 	for name, row := range map[string]struct {
@@ -591,6 +592,12 @@ func TestTeamARecordReadBackKeepsTheReport(t *testing.T) {
 		// long says the report is longer than the result tool ever shows.
 		long bool
 	}{
+		// A job without a report has its title in the notice, cut like a report.
+		"a long title and no report": {job: `{"title":"` + title + `"}`, end: func(t *testing.T, job *Job) {
+			if text := completionAgentText(job, "e1"); strings.Count(text, "t") > len(title)+completionAgentReportRunes+200 {
+				t.Errorf("a notice of %d characters", len(text))
+			}
+		}},
 		"added turn":                {job: `{"report":"task report","turn_added":true}`, records: []string{`{"added":"finished","added_turn":true}`}, want: below("task report", "finished")},
 		"same run":                  {job: `{"report":"task report","added":"x","turn_added":true}`, records: []string{`{"report":"task report","added":"x","added_turn":true}`}, want: below("task report", "x")},
 		"cost cap in an added turn": {job: `{"report":"task report","turn_added":true}`, records: []string{`{"added":"Nothing was left.","added_turn":true,"code":"cost_cap","error":"the cost limit"}`}, want: below("task report", "Nothing was left.")},
@@ -672,14 +679,6 @@ func TestTeamARecordReadBackKeepsTheReport(t *testing.T) {
 	}}
 	if err := globalStore.readProposal(context.Background(), job); err == nil || !strings.Contains(err.Error(), "the provider fell over") {
 		t.Errorf("proposal: %v", err)
-	}
-}
-
-// A job without a report has its title in the notice, cut like a report.
-func TestTeamACompletionNoticeCutsATitleInPlaceOfTheReport(t *testing.T) {
-	title := strings.Repeat("t", 3*completionAgentReportRunes)
-	if text := completionAgentText(&Job{ID: "sub_t", Status: "done", Title: title}, "e1"); strings.Count(text, "t") > len(title)+completionAgentReportRunes+200 {
-		t.Fatalf("%d characters", len(text))
 	}
 }
 
