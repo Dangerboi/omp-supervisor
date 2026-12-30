@@ -48,6 +48,10 @@ func continueFinishedJob(jobID, mode, text string, source *PromptSource, caller 
 		return nil, fmt.Errorf("job %s is %s and has no resumable OMP session (it ended before its session was created); start a fresh run instead", tailID, status)
 	}
 	spec := tail.continuationSpecLocked()
+	// Attached work is applied while its session reads it, so the continuation stays that session's.
+	if tail.Sync != nil && tail.Sync.Attached {
+		spec.ParentSessionID, spec.RootSessionID, spec.ParentAgentID = tail.ParentSessionID, tail.RootSessionID, tail.ParentAgentID
+	}
 	tail.mu.RUnlock()
 	spec.Prompt, spec.Source, spec.Caller = text, source, caller
 	child, err := launchContinuation(tail, spec)

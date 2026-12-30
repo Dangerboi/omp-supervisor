@@ -180,3 +180,32 @@ func TestAMessageSentBeforeOmpIsReadyFollowsTheJobsPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAFollowUpOfAnAttachedJobIsAppliedForTheSameSession(t *testing.T) {
+	old := applyWatchWait
+	t.Cleanup(func() { applyWatchWait = old })
+	applyWatchWait = 2 * time.Second
+	e := newLandEnv(t)
+	args := e.args("[write first.txt]")
+	args["sync"] = map[string]any{"land": "apply", "attached": true}
+	args["root_session_id"], args["parent_session_id"] = "parent", "parent"
+	job := e.applying(args)
+	read := func(job *Job) {
+		e.until("job "+job.ID+" to end", func() bool {
+			callTool(t, handleEvents, map[string]any{"job_id": job.ID, "watcher_session_id": "parent"})
+			status, _ := syncState(job)
+			return status != "running"
+		})
+	}
+	read(job)
+	res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[write second.txt]", "mode": "follow_up"})
+	if res.IsError {
+		t.Fatalf("steer: %v", out)
+	}
+	next := e.job(out)
+	read(next)
+	e.lands(next)
+	if e.read("second.txt") != "second.txt\n" {
+		t.Fatalf("second.txt %q", e.read("second.txt"))
+	}
+}
