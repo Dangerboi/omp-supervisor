@@ -32,23 +32,113 @@ network/server errors retry with capped exponential backoff and jitter; HTTP
 Retry-After is honored. Authentication/configuration rejections stop automated
 retries and require correction by an authorized operator, followed by resume.
 
-## A synced launch says the launcher is too old
+## Synced jobs
 
-The hub refuses a `sync` launch before sending anything when the host's launcher cannot do it. Updating the hub does not update the hosts. Run the `/supervisor target add ...` command from the error on the hub host, then launch again.
+These are the errors of jobs started with `sync`. The README section "Running a job on a copy of your files" explains the feature and its settings. "Hub machine" is the machine the Supervisor runs on.
 
-## A synced job's work is still on the host
+### The launch is refused
 
-The job's `sync.error` names the host and the checkout when the work could not be collected, or when you cancelled a second time. Nothing removes that folder.
+Nothing of your repo was sent and no job was started, unless the entry says otherwise.
 
-If the cause is fixed, `steer` the finished job. It continues in the same checkout, and its result includes the earlier work.
+**The hub or the host**
 
-To fetch the work by hand, commit anything left in the checkout on the host (`git status`, `git add -A`, `git commit`). Then run this in your repo, for a Linux or macOS host:
+- **`sync needs a session on the hub's own machine`** (also `/supervisor repo needs ...`): the hub reads your files, and this session uses a hub elsewhere. Start the job from a session on the hub machine that uses the local hub.
+- **`sync needs a Supervisor hub newer than 0.13.0`** or **`did not confirm sync.agent`**: update the hub.
+- **`the launcher on "<name>" is too old for sync`**: run the `/supervisor target add ...` command from the error on the hub machine, then launch again. Updating the hub does not update the hosts. The command drops the entry's `policy` from `machines.json`; copy it first and put it back.
+- **`this launch targets the Supervisor host`** or **`sync needs an SSH host`**: set `machine` to an SSH `omp` host.
+- **`no answer from the host to hello`**: ssh failed or the host is off. Check `ssh -o BatchMode=yes <sshHost> echo ok` on the hub machine.
+- **`sync reads and writes a repository on the Supervisor host`**, followed by a policy error: the access policy does not let this caller use the hub's own machine. An administrator has to allow it.
+- **`schedule does not support sync`**, **`cron does not support sync`** or **`which schedule cannot follow`**: use `spawn` for a synced job. For a follow-up, wait until the job is final and use `steer`.
+- **`Supervisor run timed out`**: the plugin stopped waiting after 60 seconds, but the launch may still go through. Look at `remote` op `jobs` before you try again. An `idempotencyKey` makes a retry safe.
+
+**The repo**
+
+- **`sync is not turned on for <folder>`**: run `/supervisor repo on` in the repo. A committed `.omp-supervisor.json` never turns it on.
+- **An error that names `repos.json` or `.omp-supervisor.json`** (`unknown key`, `must be ...`, `is not valid JSON`): fix the key it names. In `repos.json` a mistake in any entry stops every synced launch.
+- **`cannot be set by a committed file`**: move `enabled`, `secret_scan` or `host_copies` to the private `repos.json`.
+- **`both name <folder>; keep one`**: `repos.json` has two entries for the same repo. Delete one.
+- **`it must be inside a git repository`**, **`it is a bare repository`** or **`it is not inside a working tree`**: set `cwd` to a folder of a normal checkout.
+- **`this repo is a shallow clone`**: run `git fetch --unshallow`.
+- **`cannot snapshot: ... is in progress`** or **`the index has unresolved conflicts`**: finish or abort the merge, rebase, cherry-pick or revert. Or use `"sync": {"from": "commit"}`, which sends only your current commit.
+- **`snapshot of "<folder>" failed`**: git could not read a file. The message names it; make it readable, or ignore it.
+
+**The secret scan and the size limit**
+
+- **`gitleaks is not installed`**: install it on the hub machine, or set `SUPERVISOR_GITLEAKS` to its path for the Supervisor service. To send files unscanned, set `"secret_scan": false` in the repo's entry of `repos.json`.
+- **`gitleaks found secrets`**: remove each secret. For one in an earlier commit, rewrite that commit. If it is not a secret, add `path:rule:line` to `.gitleaksignore` with the values from the error.
+- **`the secret scan failed`**: run `gitleaks git` in the repo to see why. git older than 2.36 causes this too. `gitleaks did not finish within 3m0s` means that there is too much to scan: push your commits first, since commits on a remote are not scanned again.
+- **`over the limit of <n> MB (max_new_mb)`**: ignore or remove the files it names. If they belong in the snapshot, raise `max_new_mb`, or launch once with `"sync": {"allow_large": true}`.
+
+**Models**
+
+- **`has no login for <model> and this machine has none it can pass on`**: run `omp login <provider>` on the host or on the hub machine. On the hub machine, an API key that is only in the environment does not count.
+- **`this machine's model gateway could not start`**: the rest of the message has the cause.
+  - `is too old for omp auth-gateway serve --clients`: run `omp update` on the hub machine.
+  - `the configured auth broker at <url> does not answer`: start it with `omp auth-broker serve`, or remove the setting that names it.
+- **`cannot tell which models <host> has a login for`**: run `omp models --json` on the host and fix what it reports.
+
+**Agents**
+
+- **`No agent is named "<name>"`** or **`is disabled by task.disabledAgents`**: use one of the names in the error.
+- **`needs what a remote job cannot have`**: the agent uses MCP servers, preloaded skills or a skill allowlist. Run it with `task`, or remove that from its definition.
+- **`would get no tool`**: the agent's tools, the `tools` of the call and the policy have none in common. Change one of them.
+- **`over the limit of 256 KB`**: shorten the agent's system prompt.
+- **`agent needs omp's own agent discovery`**: update `omp` on the hub machine.
+
+### The job ends as an error
+
+**Before the agent ran**
+
+- **`The synced job could not start on <host>`**: the rest of the message has the cause.
+  - `is not a folder in the snapshot`: a file has the name of the folder the job should start in. Use another `cwd`.
+  - `invalid path`: the repo has a file name that Windows does not allow. Rename it, or use another host.
+  - `refused the port forward the model gateway needs`: set `AllowTcpForwarding yes` in the host's `sshd_config` and reload `sshd`, or log in to the provider on the host.
+- **`Setup on <host> could not run`**, **`failed with exit code <n>`** or **`did not finish within 30m0s`**: the report ends with the last output. If a tool is not found, use its full path: the command does not run in a login shell. Fix the cause, then start a new run. Two causes of `could not run` come from `env_file`:
+  - `The env file ... does not exist on this host`: create it on the host, or fix `env_file`.
+  - `Line <n> of the env file ... is not KEY=VALUE`: fix that line on the host.
+- **`The Supervisor restarted while this job was preparing`** or **`during setup`**: start a new run.
+
+**While the agent started or worked**
+
+- **`Unknown tools in --tools`**: the host's `omp` has no tool of that name. Remove it from the call's `tools`, the agent or the policy. `generate_image` and `tts` are gone in `omp` 19.9.0.
+- **`The model gateway extension did not route omp on this host`**: no request was sent. Update `omp` on the host. If that does not help, log in to the provider there.
+- **`the request does not go through the Supervisor's model gateway`**: the agent or a subagent asked for a provider this job has no access to. Name a model of a listed provider, or log in on the host.
+- **`Windows cannot start a process in a folder with a path of <n> characters`**: start the job from a folder higher up in the repo.
+- **Exit code `3` and `cost_cap`**: the job reached `maxCost`. Its work was collected. Start a new run with a higher limit; a continued job counts what the session already spent.
+- **`did not come back within 30m0s`**: the host was away too long. Steer the job once the host is back. `SUPERVISOR_SYNC_RECONNECT_MINUTES` raises the limit.
+- **`was lost again after 3 resumes in a row`**: the connection drops each time before the agent finishes a step. Fix the connection, then steer the job.
+- **`Another omp on <host> holds the session`**: someone opened the job's session on the host. Close that `omp`, then steer the job.
+- **`omp forked the session`**: another process wrote to the session, so `omp` moved to a new one and the job was stopped. Its work was collected. Start a new run.
+- **`no OMP session was ever seen`**: the host's `omp` is older than 19.4.2 and the connection dropped early. Update `omp` there and start a new run.
+
+### The job's work is still on the host
+
+`sync.error` names the host and the folder when the work could not be collected, or when you cancelled a second time.
+
+Once the cause is fixed, do one of these:
+
+- **Go on with the job:** `steer` it. The new job uses the same checkout, and its result includes the earlier work.
+- **Only fetch the work:** run `/supervisor checkouts rm <job id>`. It collects the work once more and removes the checkout only if all of it is in your repo. The branch is then in `status`. The job cannot be continued after that.
+
+To fetch the work by hand, commit what is left in the folder on the host (`git status`, `git add -A`, `git commit`). Then run this in your repo, for a Linux or macOS host:
 
 ```sh
-git fetch <sshHost>:.omp/supervisor-host/checkouts/<id> HEAD:refs/heads/recovered
+git fetch <sshHost>:<folder> HEAD:refs/heads/recovered
 ```
 
-Take `<id>` from the path in `sync.error`. A follow-up job keeps the first job's folder.
+### Messages, warnings and checkouts
+
+- **`is still preparing its checkout`**, **`is still running setup`**, **`is reconnecting`** or **`its work is being collected`** as the answer to `steer`: send the message again when `sync.phase` is `working`, or when the job is final.
+- **`the checkout of job <id> ... was removed`**: the job cannot be continued. The error names the branch that holds its work. Start a new run.
+- **`caller session is not a parent of this job`**: the `remote` tool only removes checkouts of its own session's jobs. Use `/supervisor checkouts rm <job id>`.
+- **`the job ended before a checkout was made on the host`**: there is nothing to continue. Start a new run.
+- **`ovnfs was not used, the job runs in a git checkout`**: the job works, but without the host's build folders. The warning has the reason. `ovnfs` must be 0.13.6 or newer and on the host's `PATH`, in `~/.local/bin` or in `~/go/bin`. The folder in `host_copies` must be the top of a git checkout of the same repo.
+- **`has ignored files of the host's own copy`**: the agent can read the named files. Move secrets out of that folder, or remove `host_copies`.
+- **`The agent left an unfinished ...`**: the files were committed as they were. Look for conflict markers before you use the branch.
+- **`Commits or stashes of the agent that the result does not reach`**: look at each with `git show refs/omp-supervisor/<job id>/extra/<n>`, and take what you need with `git cherry-pick`. For a stash, use `git stash apply <commit id>`.
+- **`This host cannot create symlinks`**: turn on Developer Mode on the Windows host.
+- **A checkout is listed as `stays: ...`**: the reason follows. If it holds work that cannot be brought back, copy what you need from the host. Then delete `~/.omp/supervisor-host/checkouts/<id>` and `~/.omp/supervisor-host/jobs/<id>.json` there. For an `ovnfs` checkout, run `ovnfs rm <name>` in place of the first.
+- **`this hub cannot list or remove checkouts yet`**: update the hub to a release newer than 0.13.0.
 
 ## Delivery is not proof of completed work
 
