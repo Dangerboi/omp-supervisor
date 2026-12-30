@@ -28,6 +28,8 @@ type workerAttach struct {
 	logPath string
 	// reconnect marks the worker that resumes a synced job after its connection was lost.
 	reconnect bool
+	// unsaved marks a resume of a session the host has no file of yet.
+	unsaved bool
 }
 
 func frameQuotaResetAt(frame rpcFrame, now time.Time) time.Time {

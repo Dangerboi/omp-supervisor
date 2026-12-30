@@ -94,8 +94,10 @@ type jobSync struct {
 	LastError string `json:"last_error,omitempty"`
 	// Resumes counts the resumes since the agent last finished a tool step.
 	Resumes int `json:"resumes,omitempty"`
-	// Resume is the session a resumed omp was asked for, until its state names it.
+	// Resume is the session the current omp was asked for; another id in its state means it forked.
 	Resume string `json:"resume,omitempty"`
+	// PickID marks a host whose omp takes a session id the hub picks.
+	PickID bool `json:"pick_id,omitempty"`
 	// Unsent is the prompt of the current launch until omp acknowledges it.
 	Unsent string `json:"unsent,omitempty"`
 	// HostLive marks that the host may still run this job's omp: it is stopped before collecting.
@@ -156,7 +158,7 @@ func (s *jobSync) next() *jobSync {
 	return &jobSync{
 		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
 		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind,
-		Setup: s.Setup, Check: s.Check, EnvFile: s.EnvFile, Access: s.Access,
+		Setup: s.Setup, Check: s.Check, EnvFile: s.EnvFile, Access: s.Access, PickID: s.PickID,
 	}
 }
 
@@ -318,6 +320,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		Setup: config.Setup, Check: config.Check, EnvFile: config.EnvFile,
 		Warnings: append(snap.Warnings, modelWarnings...),
 		Access:   access,
+		PickID:   ompTakesSessionID(hello.Omp),
 		cancel:   cancel, launched: launched,
 	}
 	job.reportAccessModel(access)

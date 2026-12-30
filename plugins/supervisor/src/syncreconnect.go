@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,7 +20,47 @@ const (
 	maxSyncResumes = 3
 
 	syncResumePrompt = "The connection to this machine was lost while you were working, and you have been resumed in the same session. The last command may have half run, so check what took effect before you run it again. Send a message to any subagent that was interrupted so that it continues. Do not redo work that is already finished."
+
+	syncUnsavedPrompt = "Nothing of this session may have been saved. If you see no earlier work in it, this is your task:"
+
+	// costCapReason is omp's error code, and the job's termination reason, for a reached cost limit.
+	costCapReason = "cost_cap"
+	costCapExit   = 3
 )
+
+// newSessionID returns a random UUID, the form omp's --session-id takes.
+func newSessionID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+// ompTakesSessionID reports whether a host's `omp --version` line names 19.4.2 or newer, the first
+// with --session-id. The launcher decides the same way.
+func ompTakesSessionID(version string) bool {
+	var major, minor, patch int
+	if _, err := fmt.Sscanf(strings.TrimPrefix(version, "omp/"), "%d.%d.%d", &major, &minor, &patch); err != nil {
+		return false
+	}
+	return slices.Compare([]int{major, minor, patch}, []int{19, 4, 2}) >= 0
+}
+
+// endCostCapLocked ends a synced job omp refuses to spend more on. omp itself keeps running.
+func (s *JobStore) endCostCapLocked(j *Job, message string) {
+	if j.Status != "running" || j.Sync.Pending != nil {
+		return
+	}
+	if j.Report == "" {
+		j.Report = message
+	}
+	log.Printf("job %s: %s", j.ID, message)
+	s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: costCapExit, TerminationReason: costCapReason})
+}
+
+func (s *JobStore) endForkedLocked(j *Job, what string) {
+	s.endReconnectLocked(j, fmt.Sprintf("omp forked the session %s, so it was stopped. The work so far is collected. %s", j.Sync.Resume, what))
+}
 
 var (
 	syncReconnectDelay    = 2 * time.Second
@@ -75,7 +117,7 @@ func (s *JobStore) loseConnectionLocked(j *Job, cause string) {
 // ctx ends when the job does.
 func (s *JobStore) reconnect(ctx context.Context, j *Job) {
 	j.mu.RLock()
-	machine, checkoutID := j.Machine, j.Sync.CheckoutID
+	machine, checkoutID, sessionID := j.Machine, j.Sync.CheckoutID, j.SessionID
 	j.mu.RUnlock()
 	limit := reconnectLimit()
 	giveUp := time.Now().Add(limit)
@@ -94,7 +136,7 @@ func (s *JobStore) reconnect(ctx context.Context, j *Job) {
 		j.Sync.Attempts++
 		j.mu.Unlock()
 
-		state, err := askHost(ctx, machine, checkoutID)
+		state, err := askHost(ctx, machine, checkoutID, sessionID)
 		if ctx.Err() != nil {
 			return
 		}
@@ -139,7 +181,7 @@ func (s *JobStore) endReconnectLocked(j *Job, report string) {
 
 // askHost returns the host's record of the run once nothing of it is running any more, or a finished
 // turn, whose processes the collection stops.
-func askHost(ctx context.Context, machine, checkoutID string) (hostRun, error) {
+func askHost(ctx context.Context, machine, checkoutID, sessionID string) (hostRun, error) {
 	target, err := resolveRemoteMachine(machine)
 	if err != nil {
 		return hostRun{}, err
@@ -149,14 +191,14 @@ func askHost(ctx context.Context, machine, checkoutID string) (hostRun, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, syncHostCallLimit)
 	defer cancel()
-	state, err := hostJobState(ctx, target, checkoutID)
+	state, err := hostJobState(ctx, target, checkoutID, sessionID)
 	if err != nil || state.State != "running" {
 		return state, err
 	}
 	if err := stopHostAgent(ctx, target, checkoutID); err != nil {
 		return state, err
 	}
-	state, err = hostJobState(ctx, target, checkoutID)
+	state, err = hostJobState(ctx, target, checkoutID, sessionID)
 	if err == nil && state.State == "running" {
 		err = &hostUnreachable{Op: "job_state", Err: errors.New("the agent's omp on the host is still running")}
 	}
@@ -183,13 +225,18 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 	if j.SessionID == "" && validSessionID(state.SessionID) {
 		j.SessionID = state.SessionID
 	}
-	// A finished turn while this launch's prompt never arrived is an earlier launch's.
-	if state.State == "finished" && st.Unsent == "" {
+	// A finished turn while this launch's prompt never arrived is an earlier launch's. A refused prompt
+	// is never acknowledged, and another one would be refused too.
+	if state.State == "finished" && st.Unsent == "" || state.Code == costCapReason {
 		s.finishFromRecordLocked(j, state)
 		j.mu.Unlock()
 		return nil
 	}
 	switch {
+	case state.Forked != "":
+		s.endForkedLocked(j, sanitizeSecretString(state.Forked))
+	case state.Held:
+		s.endReconnectLocked(j, fmt.Sprintf("Another omp on %s holds the session %s, so it was not resumed: a second one would fork it. Its work is collected; end that omp and steer the job to continue it.", j.Machine, j.SessionID))
 	case j.SessionID == "":
 		s.endReconnectLocked(j, fmt.Sprintf("The connection to %s closed before the agent finished, and no OMP session was ever seen, so it cannot be resumed. Its work is collected; start a new run.", j.Machine))
 	case st.Resumes >= maxSyncResumes:
@@ -199,11 +246,14 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 		st.Resume = j.SessionID
 		spec := j.continuationSpecLocked()
 		spec.Prompt = syncResumePrompt
+		unsaved := st.PickID && state.Saved != nil && !*state.Saved
 		if st.Unsent != "" {
 			spec.Prompt, spec.Source = strings.TrimPrefix(st.Unsent, syncPromptPrefix+"\n\n"), j.Source
+		} else if unsaved {
+			spec.Prompt += "\n\n" + syncUnsavedPrompt + "\n\n" + j.Prompt
 		}
 		spec.Caller = callerIdentity{Name: j.Caller}
-		spec.attach = &workerAttach{job: j, logPath: j.LogPath, reconnect: true}
+		spec.attach = &workerAttach{job: j, logPath: j.LogPath, reconnect: true, unsaved: unsaved}
 		spec.ctx = ctx
 		j.mu.Unlock()
 		s.save(j)
@@ -231,6 +281,17 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 
 // finishFromRecordLocked ends a job whose agent finished while the hub could not hear it.
 func (s *JobStore) finishFromRecordLocked(j *Job, state hostRun) {
+	if state.Forked != "" {
+		s.endForkedLocked(j, sanitizeSecretString(state.Forked))
+		return
+	}
+	if state.Code == costCapReason {
+		if state.Report != "" && !j.reportPinned {
+			j.Report = sanitizeSecretString(state.Report)
+		}
+		s.endCostCapLocked(j, sanitizeSecretString(state.Error))
+		return
+	}
 	end := syncEnd{Status: "done"}
 	switch {
 	case providerPolicyEnvelope(state.Error):
@@ -262,10 +323,16 @@ func (s *JobStore) claimReconnect(j *Job, _, pid int, tools []string, rules []mo
 	return true, nil
 }
 
-// forkedSessionLocked holds the first state of a resumed omp against the session it was asked for.
-// It ends the job when omp answers for another one.
+// forkedSessionLocked ends a synced job whose omp says it left the session it was asked for: by a
+// notice, or by a state with another id.
 func (s *JobStore) forkedSessionLocked(j *Job, frame rpcFrame) bool {
 	st := j.Sync
+	if st != nil && frame.Type == "notice" && rawString(frame.Source) == "session-persistence" && rawString(frame.Level) == "warning" {
+		if j.Status == "running" && st.Pending == nil {
+			s.endForkedLocked(j, sanitizeSecretString(rawString(frame.Message)))
+		}
+		return true
+	}
 	if st == nil || st.Resume == "" || frame.Type != "response" || frame.Command != "get_state" || frame.Success == nil || !*frame.Success {
 		return false
 	}
@@ -274,11 +341,10 @@ func (s *JobStore) forkedSessionLocked(j *Job, frame rpcFrame) bool {
 		return false
 	}
 	if state.SessionID == st.Resume {
-		st.Resume = ""
 		return false
 	}
 	if j.Status == "running" && st.Pending == nil {
-		s.endReconnectLocked(j, fmt.Sprintf("omp forked the session: it was asked to resume %s and answered with %s, so it was stopped. The work so far is collected.", st.Resume, sanitizeSecretString(state.SessionID)))
+		s.endForkedLocked(j, "It answered for "+sanitizeSecretString(state.SessionID)+".")
 	}
 	return true
 }

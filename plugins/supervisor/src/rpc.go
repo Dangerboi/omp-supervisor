@@ -169,6 +169,12 @@ type rpcFrame struct {
 	ErrorMessage   string   `json:"errorMessage"`
 	FinalError     string   `json:"finalError"`
 	QuotaResetAtMs *float64 `json:"quotaResetAtMs"`
+
+	// A notice's sender and weight.
+	Source json.RawMessage `json:"source"`
+	Level  json.RawMessage `json:"level"`
+	// ErrorCode is the error.code of a failed prompt_result.
+	ErrorCode string `json:"-"`
 }
 
 type rpcEnvelope struct {
@@ -187,6 +193,16 @@ type rpcEnvelope struct {
 func decodeFrame(line []byte) (rpcFrame, error) {
 	var frame rpcFrame
 	if err := json.Unmarshal(line, &frame); err == nil {
+		if frame.Type == "prompt_result" && frame.Status == "error" {
+			var result struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(line, &result) == nil {
+				frame.ErrorCode = result.Error.Code
+			}
+		}
 		return frame, nil
 	}
 	var env rpcEnvelope
@@ -312,6 +328,8 @@ func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.Re
 	synced := job.Sync != nil
 	if synced {
 		job.Sync.Unsent = prompt
+		// The session this omp was asked for; none when omp picks its own.
+		job.Sync.Resume = job.SessionID
 	}
 	c := &rpcChild{
 		stdin:        stdin,
@@ -671,6 +689,14 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 		c.mu.Lock()
 		c.promptResultSeen = true
 		c.mu.Unlock()
+	}
+
+	if frame.Type == "prompt_result" && frame.ErrorCode == costCapReason {
+		c.job.mu.Lock()
+		if c.job.Sync != nil {
+			c.store.endCostCapLocked(c.job, sanitizeSecretString(string(frame.Error)))
+		}
+		c.job.mu.Unlock()
 	}
 
 	if frame.Type == "prompt_result" && frame.Status == "error" {

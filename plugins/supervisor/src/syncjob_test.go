@@ -25,7 +25,10 @@ const say = (text, stopReason = "stop", errorMessage) =>
   send({ type: "message_end", message: { role: "assistant", stopReason, errorMessage, content: [{ type: "text", text }] } });
 const end = () => send({ type: "agent_end", messages: [] });
 let streaming = false;
-function act(text) {
+// What omp sends when its cost limit refuses a request; it keeps running.
+const refuse = id => send({ type: "prompt_result", id, agentInvoked: true, status: "error", sessionSettled: true,
+  error: { message: "Cost limit reached: $5.00 spent of $5.00", retryable: false, code: "cost_cap" } });
+function act(text, id) {
   fs.appendFileSync(path.join(os.homedir(), "prompts.jsonl"), JSON.stringify({ cwd: process.cwd(), text }) + "\n");
   send({ type: "agent_start" });
   streaming = true;
@@ -43,7 +46,12 @@ function act(text) {
   }
   if (text.includes("[hold]")) return;
   if (text.includes("[vanish]")) process.exit(0);
-  if (text.includes("[cost]")) process.exit(3);
+  if (text.includes("[cost]")) {
+    streaming = false;
+    end();
+    return refuse(id);
+  }
+  if (text.includes("[exit7]")) process.exit(7);
   streaming = false;
   if (text.includes("[fail]")) say("broke", "error", "the model broke");
   else if (text.includes("[quota]")) {
@@ -61,7 +69,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", line =>
   const session = resumed || (process.cwd() === os.homedir() ? "fake-session-plain" : "fake-session-1");
   if (command.type === "get_state") response.data = { sessionId: session, isStreaming: streaming, queuedMessageCount: 0 };
   send(response);
-  if (["prompt", "steer", "follow_up"].includes(command.type)) act(command.message);
+  if (["prompt", "steer", "follow_up"].includes(command.type)) act(command.message, command.id);
 }).on("close", () => process.exit(0));
 `
 
@@ -433,11 +441,13 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 func TestSyncedJobBringsPartialWorkBackHoweverItEnds(t *testing.T) {
 	for _, c := range []struct {
 		name, prompt, status, report string
+		reason                       string
 		exit                         int
 		stop                         func(e *syncEnv, job *Job)
 	}{
 		{name: "model error", prompt: "[fail]", status: "error", exit: 1, report: "the model broke"},
-		{name: "cost limit", prompt: "[cost]", status: "error", exit: 3},
+		{name: "cost limit", prompt: "[cost]", status: "error", exit: 3, reason: "cost_cap", report: "Cost limit reached"},
+		{name: "omp exits with a code", prompt: "[exit7]", status: "error", exit: 7},
 		{name: "connection closes without a finished turn", prompt: "[vanish]", status: "error", exit: -1, report: "closed before the agent finished"},
 		{name: "deadline", prompt: "[hold]", status: "error", exit: deadlineExpired, report: "deadline exceeded", stop: func(e *syncEnv, job *Job) {
 			job.mu.Lock()
@@ -460,7 +470,7 @@ func TestSyncedJobBringsPartialWorkBackHoweverItEnds(t *testing.T) {
 				c.stop(e, job)
 			}
 			result := e.final(job)
-			if result["status"] != c.status || result["exit_code"] != float64(c.exit) || !strings.Contains(result["report"].(string), c.report) {
+			if result["status"] != c.status || result["exit_code"] != float64(c.exit) || c.reason != "" && result["termination_reason"] != c.reason || !strings.Contains(result["report"].(string), c.report) {
 				t.Fatalf("result: %v", result)
 			}
 			if syncOf(t, result)["branch"] != "supervisor/"+job.ID || e.branchFile(job, "partial.txt") != "partial.txt" {

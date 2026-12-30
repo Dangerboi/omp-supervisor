@@ -20,14 +20,27 @@ import (
 const reconnectFakeOmp = `#!/usr/bin/env node
 const fs = require("fs"), os = require("os"), path = require("path");
 const argv = process.argv.slice(2);
+const home = os.homedir(), flag = name => fs.existsSync(path.join(home, name));
 if (argv.includes("--version")) {
-  console.log(argv.includes("--parent-session-id") ? "--parent-session-id requires a value" : "omp 0.0.0");
+  console.log(argv.includes("--parent-session-id") ? "--parent-session-id requires a value" : flag("old-omp") ? "omp/19.4.1" : "omp/19.9.0");
+  process.exit(0);
+}
+if (argv[0] === "session" && argv[1] === "lease") {
+  console.log(JSON.stringify({ held: flag("held") ? [argv.at(-1)] : [], unknown: [] }));
   process.exit(0);
 }
 if (!argv.includes("--mode=rpc")) process.exit(1);
-const home = os.homedir(), flag = name => fs.existsSync(path.join(home, name));
-const at = argv.indexOf("-r"), asked = at < 0 ? "" : argv[at + 1];
-const session = asked && flag("fork") ? "fake-session-forked" : asked || "fake-session-1";
+const value = name => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : "");
+const sessions = path.join(home, ".omp", "agent", "sessions", "fake");
+const saved = id => fs.existsSync(path.join(sessions, "2000_" + id + ".jsonl"));
+// --session-id opens a saved session like -r does.
+const chosen = value("--session-id"), asked = value("-r") || (chosen && saved(chosen) ? chosen : "");
+if (asked && !saved(asked)) {
+  process.stderr.write("Session not found\n");
+  process.exit(1);
+}
+let session = asked || chosen || "fake-session-1";
+if (asked && flag("fork") || flag("fork-first")) session = "fake-session-forked";
 const log = (name, entry) => fs.appendFileSync(path.join(home, name), JSON.stringify(entry) + "\n");
 const alive = pid => {
   try { process.kill(pid, 0); } catch { return false; }
@@ -42,19 +55,52 @@ const say = (text, stopReason = "stop", errorMessage) =>
   send({ type: "message_end", message: { role: "assistant", stopReason, errorMessage, content: [{ type: "text", text }] } });
 const end = () => send({ type: "agent_end", messages: [] });
 let streaming = false;
-function act(text) {
+// What omp sends when its cost limit refuses a request; it keeps running.
+const refuse = id => {
+  streaming = false;
+  send({ type: "prompt_result", id, agentInvoked: true, status: "error", sessionSettled: true,
+    error: { message: "Cost limit reached: $5.00 spent of $5.00", retryable: false, code: "cost_cap" } });
+};
+const moved = () => send({ type: "notice", level: "warning", source: "session-persistence",
+  message: "Session is open for writing in another omp process, so this session now saves elsewhere." });
+function act(text, id) {
   log("prompts.jsonl", { cwd: process.cwd(), text });
+  if (!flag("unsaved")) {
+    fs.mkdirSync(sessions, { recursive: true });
+    fs.writeFileSync(path.join(sessions, "2000_" + session + ".jsonl"), "");
+  }
+  if (asked && flag("broke")) return refuse(id);
   send({ type: "agent_start" });
   streaming = true;
   for (const match of text.matchAll(/\[write ([\w.-]+)\]/g)) fs.writeFileSync(match[1], match[1] + "\n");
-  if (asked && flag("broke")) process.exit(3);
-  if (text.includes("[cost-away]")) return setInterval(() => flag("broke") && process.exit(3), 20);
+  if (text.includes("[cost-away]")) {
+    const timer = setInterval(() => {
+      if (!flag("broke")) return;
+      clearInterval(timer);
+      end();
+      refuse(id);
+    }, 20);
+    return;
+  }
+  if (text.includes("[notice]")) return moved();
+  if (text.includes("[notice-away]")) {
+    const timer = setInterval(() => {
+      if (!flag("go")) return;
+      clearInterval(timer);
+      moved();
+      streaming = false;
+      say("finished elsewhere");
+      end();
+    }, 20);
+    return;
+  }
+  if (text.includes("[drift]")) session = "fake-session-other";
   if (text.includes("[mark]")) say("said before the loss");
   if (flag("steps")) {
     send({ type: "tool_execution_start", toolCallId: "1", toolName: "bash" });
     send({ type: "tool_execution_end", toolCallId: "1", toolName: "bash" });
   }
-  if (flag("hold-all") || text.includes("[hold]")) return;
+  if (flag("hold-all") || text.includes("[hold]") && !flag("release")) return;
   if (text.includes("[quota-wait]")) {
     say("", "error", "429 usage limit");
     send({ type: "auto_retry_end", success: false, quotaResetAtMs: Date.now() + 3600000 });
@@ -83,7 +129,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", line =>
   const response = { type: "response", id: command.id, command: command.type, success: true };
   if (command.type === "get_state") response.data = { sessionId: session, isStreaming: streaming, queuedMessageCount: 0 };
   send(response);
-  if (["prompt", "steer", "follow_up"].includes(command.type)) act(command.message);
+  if (["prompt", "steer", "follow_up"].includes(command.type)) act(command.message, command.id);
 }).on("close", () => process.exit(0));
 `
 
@@ -234,7 +280,7 @@ func (e reconnectEnv) ready(job *Job, n int) {
 	e.t.Helper()
 	e.until(fmt.Sprintf("launch %d to take its prompt", n), func() bool {
 		job.mu.RLock()
-		ready := job.SessionID != "" && job.rpc != nil && job.Sync.Unsent == "" && job.Sync.Resume == ""
+		ready := job.SessionID != "" && job.rpc != nil && job.Sync.Unsent == ""
 		job.mu.RUnlock()
 		return ready && len(e.pids("fronts")) >= n && len(e.prompts()) >= n
 	})
@@ -335,8 +381,12 @@ func TestLostConnectionResumesTheSession(t *testing.T) {
 	if !strings.Contains(prompts[1]["text"], syncResumePrompt) || strings.Contains(prompts[1]["text"], "[hold]") || prompts[1]["cwd"] != prompts[0]["cwd"] {
 		t.Fatalf("resumed with %v", prompts[1])
 	}
-	resumed := e.omps()[1]
-	if resumed.Asked != "fake-session-1" || !slices.Contains(resumed.Args, "--max-cost=5") {
+	first, resumed := e.omps()[0], e.omps()[1]
+	id, _ := result["session_id"].(string)
+	if len(id) != 36 || !slices.Contains(first.Args, "--session-id") || !slices.Contains(first.Args, id) {
+		t.Fatalf("session %q, first omp: %v", id, first.Args)
+	}
+	if resumed.Asked != id || !slices.Contains(resumed.Args, "--max-cost=5") {
 		t.Fatalf("resumed omp: %v", resumed.Args)
 	}
 	if resumed.Token != "from-the-env-file" {
@@ -434,15 +484,144 @@ func TestCostLimitReachedWhileDisconnectedEndsTheJobAsWhenConnected(t *testing.T
 	e.lose("break")
 	e.reconnecting(job)
 	e.flag("broke")
-	e.allGone()
+	record := filepath.Join(e.host.Home, ".omp", "supervisor-host", "jobs", job.ID+".run.json")
+	e.until("the host to record the refusal", func() bool {
+		data, _ := os.ReadFile(record)
+		return strings.Contains(string(data), `"code":"cost_cap"`)
+	})
 	e.uncut("job_state")
 
 	result := e.final(job)
-	if result["status"] != "error" || result["exit_code"] != float64(3) || e.ops("launch") != 2 {
+	if result["status"] != "error" || result["exit_code"] != float64(3) || result["termination_reason"] != "cost_cap" || e.ops("launch") != 1 {
 		t.Fatalf("launches=%d result: %v", e.ops("launch"), result)
 	}
 	if syncOf(t, result)["branch"] != "supervisor/"+job.ID || e.branchFile(job, "partial.txt") != "partial.txt" {
 		t.Fatalf("partial work did not come back: %v", result)
+	}
+	e.allGone()
+}
+
+func TestCostLimitFirstShownAfterAResumeEndsTheJob(t *testing.T) {
+	e := newReconnectEnv(t)
+	job := e.run("[write partial.txt] [hold]")
+	e.ready(job, 1)
+	e.flag("broke")
+	e.lose("")
+	result := e.final(job)
+	if result["status"] != "error" || result["exit_code"] != float64(3) || result["termination_reason"] != "cost_cap" || e.ops("launch") != 2 {
+		t.Fatalf("launches=%d result: %v", e.ops("launch"), result)
+	}
+	if e.branchFile(job, "partial.txt") != "partial.txt" {
+		t.Fatalf("partial work did not come back: %v", result)
+	}
+	e.allGone()
+}
+
+func TestForkNoticeStopsTheJob(t *testing.T) {
+	e := newReconnectEnv(t)
+	job := e.run("[write kept.txt] [notice]")
+	result := e.final(job)
+	if report, _ := result["report"].(string); result["status"] != "error" || !strings.Contains(report, "forked") || !strings.Contains(report, "another omp process") {
+		t.Fatalf("result: %v", result)
+	}
+	if e.branchFile(job, "kept.txt") != "kept.txt" {
+		t.Fatalf("result: %v", result)
+	}
+	e.allGone()
+}
+
+func TestForkWhileDisconnectedIsNotReportedAsDone(t *testing.T) {
+	e := newReconnectEnv(t)
+	job := e.run("[write kept.txt] [notice-away]")
+	e.ready(job, 1)
+	e.cut("job_state", "connection refused")
+	e.lose("break")
+	e.reconnecting(job)
+	e.flag("go")
+	record := filepath.Join(e.host.Home, ".omp", "supervisor-host", "jobs", job.ID+".run.json")
+	e.until("the host to record the finished turn", func() bool {
+		data, _ := os.ReadFile(record)
+		return strings.Contains(string(data), `"finished":true`)
+	})
+	e.uncut("job_state")
+	result := e.final(job)
+	if report, _ := result["report"].(string); result["status"] != "error" || !strings.Contains(report, "forked") || e.ops("launch") != 1 {
+		t.Fatalf("result: %v", result)
+	}
+}
+
+func TestOtherSessionIDInALaterStateStopsTheJob(t *testing.T) {
+	e := newReconnectEnv(t)
+	job := e.run("[write kept.txt] [hold]")
+	e.ready(job, 1)
+	// The state the hub reads after a message names another session.
+	callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[drift] [hold]"})
+	result := e.final(job)
+	if report, _ := result["report"].(string); result["status"] != "error" || !strings.Contains(report, "forked") || result["session_id"] != e.omps()[0].Session {
+		t.Fatalf("result: %v", result)
+	}
+}
+
+func TestFirstStateMustNameThePickedSession(t *testing.T) {
+	e := newReconnectEnv(t)
+	e.flag("fork-first")
+	job := e.run("[write never.txt]")
+	result := e.final(job)
+	if report, _ := result["report"].(string); result["status"] != "error" || !strings.Contains(report, "forked") || len(e.prompts()) != 0 {
+		t.Fatalf("%d prompts, result: %v", len(e.prompts()), result)
+	}
+}
+
+func TestHeldSessionIsNotResumed(t *testing.T) {
+	e := newReconnectEnv(t)
+	job := e.run("[write kept.txt] [hold]")
+	e.ready(job, 1)
+	e.flag("held")
+	e.lose("")
+	result := e.final(job)
+	if report, _ := result["report"].(string); result["status"] != "error" || !strings.Contains(report, "holds the session") {
+		t.Fatalf("result: %v", result)
+	}
+	if e.ops("launch") != 1 || len(e.omps()) != 1 || e.branchFile(job, "kept.txt") != "kept.txt" {
+		t.Fatalf("ops: %v", e.opOrder())
+	}
+}
+
+func TestConnectionLostBeforeTheFirstStateIsResumed(t *testing.T) {
+	e := newReconnectEnv(t)
+	e.cut("launch", "connection reset")
+	e.cut("job_state", "connection refused")
+	job := e.run("[write kept.txt]")
+	e.reconnecting(job)
+	e.uncut("launch")
+	e.uncut("job_state")
+	result := e.final(job)
+	if result["status"] != "done" || e.branchFile(job, "kept.txt") != "kept.txt" {
+		t.Fatalf("result: %v", result)
+	}
+	runs, prompts := e.omps(), e.prompts()
+	if len(runs) != 1 || !slices.Contains(runs[0].Args, "--session-id") || runs[0].Session != result["session_id"] || strings.Contains(prompts[0]["text"], syncResumePrompt) {
+		t.Fatalf("omps: %v, prompts: %v", runs, prompts)
+	}
+}
+
+func TestResumeOfAnUnsavedSessionRepeatsTheTask(t *testing.T) {
+	e := newReconnectEnv(t)
+	e.flag("unsaved")
+	job := e.run("[write kept.txt] [hold]")
+	e.ready(job, 1)
+	e.flag("release")
+	e.lose("")
+	result := e.final(job)
+	if result["status"] != "done" {
+		t.Fatalf("result: %v", result)
+	}
+	resumed, prompt := e.omps()[1], e.prompts()[1]["text"]
+	if resumed.Asked != "" || !slices.Contains(resumed.Args, "--session-id") || resumed.Session != e.omps()[0].Session {
+		t.Fatalf("resumed omp: %v", resumed.Args)
+	}
+	if !strings.Contains(prompt, syncResumePrompt) || !strings.Contains(prompt, "[write kept.txt] [hold]") {
+		t.Fatalf("resumed with %q", prompt)
 	}
 }
 
@@ -516,7 +695,7 @@ func TestForkedSessionStopsTheJob(t *testing.T) {
 	e.flag("fork")
 	e.lose("")
 	result := e.final(job)
-	if report, _ := result["report"].(string); result["status"] != "error" || !strings.Contains(report, "forked") || result["session_id"] != "fake-session-1" {
+	if report, _ := result["report"].(string); result["status"] != "error" || !strings.Contains(report, "forked") || result["session_id"] != e.omps()[0].Session {
 		t.Fatalf("result: %v", result)
 	}
 	if len(e.prompts()) != 1 || e.branchFile(job, "kept.txt") != "kept.txt" {
@@ -562,6 +741,8 @@ func TestResumesWithoutAFinishedStepAreBounded(t *testing.T) {
 
 func TestConnectionLostBeforeAnySessionIsSeenEndsTheJob(t *testing.T) {
 	e := newReconnectEnv(t)
+	// An omp that picks its own id, lost before the hub heard it.
+	e.flag("old-omp")
 	e.flag("mute-state")
 	job := e.run("[write kept.txt] [hold]")
 	e.until("the prompt", func() bool { return len(e.prompts()) == 1 && len(e.pids("fronts")) == 1 })
@@ -594,7 +775,7 @@ func TestHubRestartWhileWorkingResumes(t *testing.T) {
 			if result["status"] != "done" || e.branchFile(job, "kept.txt") != "kept.txt" {
 				t.Fatalf("result: %v", result)
 			}
-			if runs := e.omps(); len(runs) != 2 || runs[1].Asked != "fake-session-1" {
+			if runs := e.omps(); len(runs) != 2 || runs[1].Asked != runs[0].Session {
 				t.Fatalf("omps: %v", runs)
 			}
 			e.noOverlap()

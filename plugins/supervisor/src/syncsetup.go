@@ -340,11 +340,19 @@ func addSyncLaunchFields(init map[string]any, spec jobSpec) error {
 		return fmt.Errorf("cannot read this hub's id: %w", err)
 	}
 	state := spec.Sync.prior
-	if spec.attach != nil {
-		job := spec.attach.job
-		job.mu.RLock()
-		defer job.mu.RUnlock()
+	if attach := spec.attach; attach != nil {
+		job := attach.job
+		job.mu.Lock()
+		defer job.mu.Unlock()
 		state = job.Sync
+		// A first start gets an id of the hub's choosing, so that it can be resumed from the first moment.
+		if attach.attempt == 0 && !attach.reconnect && job.SessionID == "" && state.PickID {
+			job.SessionID = newSessionID()
+			init["session_id_new"] = job.SessionID
+		}
+		if attach.unsaved {
+			init["session_id"], init["session_id_new"] = "", job.SessionID
+		}
 	}
 	init["job_id"], init["hub_id"] = state.CheckoutID, hub
 	if state.EnvFile != "" {

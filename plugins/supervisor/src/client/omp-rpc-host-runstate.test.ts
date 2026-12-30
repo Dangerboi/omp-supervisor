@@ -26,7 +26,17 @@ afterEach(() => {
 const FAKE_OMP = `#!/usr/bin/env node
 const fs = require("fs"), path = require("path"), cp = require("child_process");
 const home = process.env.HOME;
-if (process.argv.includes("--version")) process.exit(0);
+const argv = process.argv.slice(2);
+if (argv.includes("--version")) {
+  console.log("omp/" + (process.env.FAKE_OMP_VERSION || "19.9.0"));
+  process.exit(0);
+}
+if (argv[0] === "session") {
+  fs.appendFileSync(path.join(home, "asked"), argv.join(" ") + "\\n");
+  console.log(JSON.stringify({ held: argv.at(-1) === "held-session" ? [argv.at(-1)] : [], unknown: [] }));
+  process.exit(0);
+}
+fs.writeFileSync(path.join(home, "args"), argv.join(" "));
 fs.appendFileSync(path.join(home, "omps"), process.pid + "\\n");
 fs.writeFileSync(path.join(home, "marker"), process.env.OMP_SUPERVISOR_RUN || "none");
 let stubborn = false;
@@ -277,4 +287,51 @@ test("output nobody reads is given up, so that omp can finish its turn", async (
 	run.send({ type: "flood" });
 	await until("the finished turn", () => host.record()?.finished);
 	expect(host.record().report).toBe("after the flood");
+});
+
+test("a picked session id reaches an omp that takes one, and is recorded", async () => {
+	for (const [version, taken] of [["19.4.2", true], ["19.4.1", false]] as const) {
+		const host = newHost({ FAKE_OMP_VERSION: version });
+		host.launch({ job_id: "job1", hub_id: "hub", session_id_new: "picked-session" });
+		await host.started();
+		await until("the arguments", () => fs.existsSync(path.join(host.home, "args")));
+		expect(fs.readFileSync(path.join(host.home, "args"), "utf8").includes("--session-id picked-session")).toBe(taken);
+		expect(host.record().session_id).toBe(taken ? "picked-session" : "");
+	}
+});
+
+test("job_state says whether the session is saved and held, and asks no older omp about holders", async () => {
+	const host = newHost();
+	expect(await host.op({ op: "job_state", session_id: "held-session" })).toMatchObject({ state: "unknown", saved: false, held: true });
+	const sessions = path.join(host.home, ".omp", "agent", "sessions", "project");
+	fs.mkdirSync(sessions, { recursive: true });
+	fs.writeFileSync(path.join(sessions, "2000_free-session.jsonl"), "");
+	expect(await host.op({ op: "job_state", session_id: "free-session" })).toMatchObject({ saved: true, held: false });
+
+	const old = newHost({ FAKE_OMP_VERSION: "18.14.0" });
+	expect((await old.op({ op: "job_state", session_id: "held-session" })).held).toBeUndefined();
+	expect(fs.existsSync(path.join(old.home, "asked"))).toBe(false);
+});
+
+test("the holder of a session is not asked while the job's own omp still runs", async () => {
+	const host = newHost();
+	const run = host.launch();
+	await host.started();
+	expect((await host.op({ op: "job_state", session_id: "held-session" })).held).toBeUndefined();
+	run.child.stdin.end();
+	await run.done;
+	expect((await host.op({ op: "job_state", session_id: "held-session" })).held).toBe(true);
+});
+
+test("a cost refusal and a move of the session are recorded", async () => {
+	const host = newHost();
+	const run = host.launch();
+	await host.started();
+	const refusal = { type: "prompt_result", id: "1", status: "error", error: { message: "spent", code: "cost_cap" } };
+	run.send({ type: "emit", frames: [{ type: "agent_start" }, { type: "agent_end", messages: [] }, refusal] });
+	await until("the refusal", () => host.record()?.code === "cost_cap");
+	const notice = (source: string, level: string) => ({ type: "notice", level, source, message: `${source} ${level}` });
+	run.send({ type: "emit", frames: [notice("extension", "warning"), notice("session-persistence", "error"), notice("session-persistence", "warning")] });
+	await until("the move", () => host.record()?.forked);
+	expect(await host.op({ op: "job_state" })).toMatchObject({ state: "finished", code: "cost_cap", forked: "session-persistence warning" });
 });

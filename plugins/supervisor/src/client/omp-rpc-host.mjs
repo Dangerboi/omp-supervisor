@@ -9,7 +9,7 @@ import { randomBytes } from "node:crypto";
 export function launchOptions(input, home = os.homedir()) {
     if (!input || typeof input !== "object" || Array.isArray(input))
         throw new Error("Launch configuration must be an object");
-    for (const key of ["cwd", "model", "thinking", "max_time", "session_id", "parent_session_id", "tools", "max_cost", "env_file"]) {
+    for (const key of ["cwd", "model", "thinking", "max_time", "session_id", "session_id_new", "parent_session_id", "tools", "max_cost", "env_file"]) {
         if (input[key] !== undefined && (typeof input[key] !== "string" || input[key].includes("\0")))
             throw new Error(`Invalid ${key}`);
     }
@@ -28,8 +28,12 @@ export function launchOptions(input, home = os.homedir()) {
         args.push("-r", input.session_id);
     else if (input.continue)
         args.push("-c");
-    else if (input.parent_session_id)
-        args.push("--parent-session-id", input.parent_session_id);
+    else {
+        if (input.session_id_new)
+            args.push("--session-id", input.session_id_new);
+        if (input.parent_session_id)
+            args.push("--parent-session-id", input.parent_session_id);
+    }
     if (input.yolo === true)
         args.push("--auto-approve");
     if (input.tools)
@@ -55,6 +59,25 @@ export function supportsParentSessionId(binary) {
 export function withoutParentSessionId(args) {
     const i = args.indexOf("--parent-session-id");
     return i < 0 ? args : [...args.slice(0, i), ...args.slice(i + 2)];
+}
+// Whether `omp --version` there names at least the given version.
+function ompAtLeast(binary, wanted) {
+    const run = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 10000, windowsHide: true });
+    const have = /^omp\/(\d+)\.(\d+)\.(\d+)/.exec(run.stdout ?? "");
+    if (!have)
+        return false;
+    for (let i = 0; i < 3; i++)
+        if (Number(have[i + 1]) !== wanted[i])
+            return Number(have[i + 1]) > wanted[i];
+    return true;
+}
+// What omp on this host knows of a session: whether it is saved, and whether a running omp owns it.
+function sessionFacts(binary, home, id, ownRunAlive) {
+    const facts = { saved: Boolean(findSessionFile(path.join(home, ".omp", "agent", "sessions"), id)) };
+    // An older omp takes `session lease` for a prompt, so only one that has the command is asked.
+    if (!ownRunAlive && ompAtLeast(binary, [18, 14, 1]))
+        facts.held = Boolean(ompJson(binary, ["session", "lease", "--json", "--", id])?.held?.includes(id));
+    return facts;
 }
 function ompJson(binary, args) {
     const run = spawnSync(binary, args, { encoding: "utf8", timeout: 60000, maxBuffer: 64 * 1024 * 1024, windowsHide: true });
@@ -698,12 +721,15 @@ function ownedJob(paths, request) {
 }
 // Whether an omp, setup or check command of the checkout is still running.
 function aliveIn(paths, jobId) {
-    const run = readMarker(runRecord(paths, jobId)), exec = readMarker(execRecord(paths, jobId));
-    const entry = runEntry(run);
-    if (entry && (sameProcess(run.launcher, run.launcher_start) || sameProcess(run.omp, run.omp_start) || markedProcesses(entry).length))
+    if (runAlive(readMarker(runRecord(paths, jobId))))
         return true;
+    const exec = readMarker(execRecord(paths, jobId));
     const command = `${EXEC_MARKER}=${exec?.token}`;
-    return MARKER_ENTRY.test(command) && (sameProcess(exec.launcher, exec.launcher_start) || markedProcesses(command).length > 0);
+    if (!MARKER_ENTRY.test(command))
+        return false;
+    if (sameProcess(exec.launcher, exec.launcher_start))
+        return true;
+    return process.platform === "win32" ? windowsTree([[exec.child, exec.child_start]]).length > 0 : markedProcesses(command).length > 0;
 }
 // The bytes of the files below dir; links are counted, not followed.
 function treeBytes(dir) {
@@ -857,8 +883,12 @@ const SYNC_OPS = {
     async exec(request, context) {
         await runExec(request, context);
     },
-    async job_state(request, { home, paths }) {
-        await sendReply({ type: "job_state", ...runState(ownedJob(paths, request), home) });
+    async job_state(request, { home, binary, paths }) {
+        const jobId = ownedJob(paths, request), id = request.session_id;
+        if (id !== undefined && (typeof id !== "string" || !SESSION_ID.test(id)))
+            throw new HostError("invalid_request", "Invalid session_id");
+        const facts = id ? sessionFacts(binary, home, id, runAlive(readMarker(runRecord(paths, jobId)))) : {};
+        await sendReply({ type: "job_state", ...runState(jobId, home), ...facts });
     },
     async model_access(request, { binary }) {
         const asked = request.models;
@@ -871,8 +901,12 @@ const SYNC_OPS = {
         await sendReply({ type: "model_access", available: asked.filter(model => listed.has(model)) });
     },
     async job_stop(request, { paths }) {
-        const record = readMarker(runRecord(paths, ownedJob(paths, request)));
-        await sendReply({ type: "job_stop", stopped: !record || await stopRun(record) });
+        const jobId = ownedJob(paths, request);
+        const record = readMarker(runRecord(paths, jobId));
+        const stopped = !record || await stopRun(record);
+        // A setup or check command whose launcher died is left over too.
+        await stopEarlierExec(execRecord(paths, jobId));
+        await sendReply({ type: "job_stop", stopped });
     },
 };
 async function runSyncOp(request, context) {
@@ -1041,6 +1075,9 @@ export async function runHost() {
                 process.stderr.write("OMP does not accept --parent-session-id; launching without session lineage\n");
                 options.args = withoutParentSessionId(options.args);
             }
+            const at = options.args.indexOf("--session-id");
+            if (at >= 0 && !ompAtLeast(binary, [19, 4, 2]))
+                options.args.splice(at, 2);
             if (!fs.statSync(options.cwd).isDirectory())
                 throw new Error("Working directory is not a directory");
             const gateway = input.gateway === undefined ? undefined : gatewayLaunch(input.gateway);
@@ -1056,7 +1093,7 @@ export async function runHost() {
                     throw new HostError("busy", "An earlier omp of this job is still running on the host and did not stop.");
                 if (closing)
                     return;
-                run = newRun(record, input.session_id, () => closing);
+                run = newRun(record, input.session_id || (options.args.includes("--session-id") ? input.session_id_new : ""), () => closing);
                 process.on("SIGHUP", stop);
                 gatewayDir = launchDir(paths, input.job_id);
                 removeTree(gatewayDir);
@@ -1262,20 +1299,71 @@ function execRecord(paths, jobId) {
 // After a dropped connection the earlier command can still be running in this checkout, with or
 // without the launcher that started it.
 async function stopEarlierExec(record) {
-    const token = readMarker(record)?.token;
+    const { token, child, child_start: childStart } = readMarker(record) ?? {};
     if (typeof token !== "string")
         return;
     const entry = `${EXEC_MARKER}=${token}`;
-    if (MARKER_ENTRY.test(entry) && !await stopMarked(entry))
+    if (!MARKER_ENTRY.test(entry))
+        return;
+    if (process.platform === "win32" ? !await killWindowsTree([[child, childStart]]) : !await stopMarked(entry))
         throw new HostError("busy", "An earlier setup or check command of this job is still running on the host and did not stop.");
+}
+// Windows shows no environment, but keeps a process's parent id after the parent is gone: the tree
+// below a root is found by those ids. A child is never older than its parent, which tells it from the
+// child of an earlier process with that id. A process whose parent is gone and was not a root itself
+// cannot be found. roots are [pid, start time] pairs.
+function windowsTree(roots) {
+    const run = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        "Get-CimInstance Win32_Process | ForEach-Object { if ($_.CreationDate) { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToFileTimeUtc())\" } }"], { encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+    if (run.status !== 0)
+        throw new HostError("host_error", "The processes of this host cannot be listed, so none was stopped.");
+    const rows = run.stdout.split("\n").filter(Boolean).map(line => {
+        const [pid, parent, start] = line.trim().split(" ");
+        return { pid: Number(pid), parent: Number(parent), start: BigInt(start) };
+    });
+    const found = new Map(), queue = [];
+    for (const [pid, start] of roots) {
+        if (!Number.isSafeInteger(pid) || pid <= 4 || !/^\d+$/.test(start ?? ""))
+            continue;
+        const live = rows.find(row => row.pid === pid);
+        // The listing's times are cut to microseconds.
+        const same = live && live.start / 10n === BigInt(start) / 10n;
+        if (same)
+            found.set(pid, live);
+        // A later process with this id ends the root's own children.
+        queue.push({ pid, after: BigInt(start) / 10n * 10n, before: live && !same ? live.start : undefined });
+    }
+    for (const { pid, after, before } of queue)
+        for (const row of rows)
+            if (row.parent === pid && row.start >= after && (before === undefined || row.start < before) && !found.has(row.pid) && row.pid !== process.pid) {
+                found.set(row.pid, row);
+                queue.push({ pid: row.pid, after: row.start });
+            }
+    return [...found.keys()];
+}
+async function killWindowsTree(roots) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+        const pids = windowsTree(roots);
+        if (!pids.length)
+            return true;
+        for (const pid of pids)
+            try {
+                process.kill(pid, "SIGKILL");
+            }
+            catch { }
+        await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    return !windowsTree(roots).length;
 }
 // Runs one command, streaming its output, until it ends, its time is up, or the input or connection
 // closes. It returns only when the command's whole process tree is gone.
-function runCommand(command, { cwd, env, marker, timeout, inputClosed }) {
+function runCommand(command, { cwd, env, marker, timeout, inputClosed, started }) {
     return new Promise((resolve, reject) => {
         const child = process.platform === "win32"
             ? spawn("cmd.exe", ["/d", "/s", "/c", `"${command}"`], { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: true })
             : spawn("sh", ["-c", command], { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+        if (child.pid)
+            started(child.pid);
         let stopping, timedOut = false, paused = false;
         // The group kill misses what left the group; the marker finds it.
         const stop = () => stopping ??= killTree(child.pid).then(() => stopMarked(marker));
@@ -1333,7 +1421,7 @@ const RUN_MARKER = "OMP_SUPERVISOR_RUN";
 const WATCH_LINE_LIMIT = 4 * 1024 * 1024;
 const WATCH_TEXT_LIMIT = 64 * 1024;
 const STALL_LIMIT = 120000;
-const WATCHED_FRAMES = new Set(["agent_start", "agent_end", "message_end", "prompt_result", "response", "rpc_chunk"]);
+const WATCHED_FRAMES = new Set(["agent_start", "agent_end", "message_end", "prompt_result", "response", "rpc_chunk", "notice"]);
 function runRecord(paths, jobId) {
     return path.join(paths.root, "jobs", `${jobId}.run.json`);
 }
@@ -1364,15 +1452,17 @@ function runEntry(record) {
     const entry = `${RUN_MARKER}=${record?.token}`;
     return MARKER_ENTRY.test(entry) ? entry : "";
 }
+function runAlive(record) {
+    const entry = runEntry(record);
+    return Boolean(entry) && (sameProcess(record.launcher, record.launcher_start) || sameProcess(record.omp, record.omp_start) || markedProcesses(entry).length > 0);
+}
 // What the host knows about the omp it last started for a checkout.
 export function runState(jobId, home = os.homedir()) {
     const record = HOST_ID.test(jobId) ? readMarker(runRecord(hostPaths(home), jobId)) : undefined;
-    const entry = runEntry(record);
-    if (!entry)
+    if (!runEntry(record))
         return { state: "unknown" };
-    const running = () => sameProcess(record.launcher, record.launcher_start) || sameProcess(record.omp, record.omp_start) || markedProcesses(entry).length > 0;
-    const { session_id, report, stop_reason, error, exit_code } = record;
-    return { state: record.finished ? "finished" : running() ? "running" : "stopped", session_id, report, stop_reason, error, exit_code };
+    const { session_id, report, stop_reason, error, code, forked, exit_code } = record;
+    return { state: record.finished ? "finished" : runAlive(record) ? "running" : "stopped", session_id, report, stop_reason, error, code, forked, exit_code };
 }
 // Ends the launcher and omp of a record, and reports whether nothing of them is left.
 async function stopRun(record) {
@@ -1392,15 +1482,14 @@ async function stopRun(record) {
         }
         catch { }
     };
+    // Windows has no signal the launcher could catch, and its omp may have left children behind.
+    if (process.platform === "win32")
+        return await killWindowsTree([[record.launcher, record.launcher_start], [record.omp, record.omp_start]]);
     // The launcher first: it ends omp the way it does when the hub closes the connection.
     if (launcher()) {
-        if (process.platform === "win32")
-            await killTree(record.launcher);
-        else {
-            signal("SIGTERM");
-            if (await left(8000))
-                signal("SIGKILL");
-        }
+        signal("SIGTERM");
+        if (await left(8000))
+            signal("SIGKILL");
     }
     if (omp())
         await killTree(record.omp);
@@ -1460,7 +1549,14 @@ function frameWatcher(record, save, stopping) {
         else if (type === "agent_start") {
             stopReason = failure = "";
             record.finished = false;
+            delete record.code;
             save();
+        }
+        else if (type === "notice") {
+            if (frame.source === "session-persistence" && frame.level === "warning") {
+                record.forked = String(frame.message).slice(0, WATCH_TEXT_LIMIT);
+                save();
+            }
         }
         else if (type === "message_end")
             note(frame.message);
@@ -1471,6 +1567,8 @@ function frameWatcher(record, save, stopping) {
             finish();
         }
         else if (frame.status === "error") {
+            if (frame.error?.code === "cost_cap")
+                record.code = "cost_cap";
             stopReason = "error";
             failure = String(typeof frame.error === "string" ? frame.error : JSON.stringify(frame.error) ?? "Initial prompt failed").slice(0, WATCH_TEXT_LIMIT);
             finish();
@@ -1703,9 +1801,12 @@ async function runExec(request, { home, header, paths }) {
         const record = execRecord(paths, jobId);
         await stopEarlierExec(record);
         const token = randomBytes(16).toString("hex");
-        writeMarker(record, { token, launcher: process.pid, launcher_start: processStart(process.pid) });
+        const owner = { token, launcher: process.pid, launcher_start: processStart(process.pid) };
+        writeMarker(record, owner);
+        // Windows finds a command's processes by their parent ids, not by the token.
+        const started = child => writeMarker(record, { ...owner, child, child_start: processStart(child) });
         try {
-            result = await runCommand(command, { cwd: checkout, env: { ...env, [EXEC_MARKER]: token }, marker: `${EXEC_MARKER}=${token}`, timeout, inputClosed: header.ended });
+            result = await runCommand(command, { cwd: checkout, env: { ...env, [EXEC_MARKER]: token }, marker: `${EXEC_MARKER}=${token}`, timeout, inputClosed: header.ended, started });
         }
         finally {
             if (readMarker(record)?.token === token)

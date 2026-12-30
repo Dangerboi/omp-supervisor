@@ -411,26 +411,33 @@ type hostRun struct {
 	Report     string `json:"report"`
 	StopReason string `json:"stop_reason"`
 	Error      string `json:"error"`
+	// Code is the error code of the last refused prompt, and Forked the notice that omp moved sessions.
+	Code   string `json:"code"`
+	Forked string `json:"forked"`
+	// Saved says whether the host has a file of the asked session, and Held that another omp owns it.
+	Saved *bool `json:"saved"`
+	Held  bool  `json:"held"`
 }
 
 // hostRunCall sends an op that names one job's run.
-func hostRunCall(ctx context.Context, target *remoteMachine, op, jobID string, answer func(line []byte, rest io.Reader) error) error {
+func hostRunCall(ctx context.Context, target *remoteMachine, op, jobID, sessionID string, answer func(line []byte, rest io.Reader) error) error {
 	hub, err := hubID()
 	if err != nil {
 		return err
 	}
 	request := struct {
-		Op    string `json:"op"`
-		JobID string `json:"job_id"`
-		HubID string `json:"hub_id"`
-	}{op, jobID, hub}
+		Op        string `json:"op"`
+		JobID     string `json:"job_id"`
+		HubID     string `json:"hub_id"`
+		SessionID string `json:"session_id,omitempty"`
+	}{op, jobID, hub, sessionID}
 	return hostCall(ctx, target, op, request, nil, answer)
 }
 
-func hostJobState(ctx context.Context, target *remoteMachine, jobID string) (hostRun, error) {
+func hostJobState(ctx context.Context, target *remoteMachine, jobID, sessionID string) (hostRun, error) {
 	const op = "job_state"
 	var run hostRun
-	err := hostRunCall(ctx, target, op, jobID, func(line []byte, _ io.Reader) error {
+	err := hostRunCall(ctx, target, op, jobID, sessionID, func(line []byte, _ io.Reader) error {
 		return hostReply(op, line, &run, func() bool {
 			return slices.Contains([]string{"running", "finished", "stopped", "unknown"}, run.State)
 		})
@@ -443,7 +450,7 @@ func hostJobStop(ctx context.Context, target *remoteMachine, jobID string) (bool
 	var reply struct {
 		Stopped *bool `json:"stopped"`
 	}
-	err := hostRunCall(ctx, target, op, jobID, func(line []byte, _ io.Reader) error {
+	err := hostRunCall(ctx, target, op, jobID, "", func(line []byte, _ io.Reader) error {
 		return hostReply(op, line, &reply, func() bool { return reply.Stopped != nil })
 	})
 	return err == nil && *reply.Stopped, err
