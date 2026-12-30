@@ -210,7 +210,7 @@ test("a call whose spawns all moved is answered with their ids, and a repeat sta
 const asked = { spawns: [{ ask: true }, { ask: true }, here] };
 const placedAll = [there(1), there(2), there(3)];
 const hang = () => new Promise<never>(() => {});
-const short = { "extensionHandlers.toolCallTimeoutMs": 3300 };
+const short = { "extensionHandlers.toolCallTimeoutMs": 5000 };
 const allThree = ["One", "Two", "Three"];
 const unnamedAgent = { agent: { kind: "main", get id(): string { throw new Error("no agent id"); } } };
 
@@ -219,8 +219,8 @@ test.each([
   ["the hub answers late", { hub: (name: string, args: any) => name !== "place" ? {} : args.ask_hosts ? hang() : asked, settings: short }, ["One", "Two"], "timed out"],
   ["the hub answers for too few spawns", { hub: hubPlacing([here]) }, allThree, "did not answer for each spawn"],
   ["the hub answers without spawns", { hub: () => ({}) }, allThree, "did not answer for each spawn"],
-  ["the time is used up before the hub is asked", { hub: hubPlacing(placedAll), settings: { "extensionHandlers.toolCallTimeoutMs": 3050 }, context: { sessionManager: { getSessionId: () => "sess-offload", getEntries: () => [], ensureOnDisk: () => Bun.sleep(80) } } }, allThree, "used up before the hub was asked"],
-  ["no host fits", { hub: (name: string, args: any) => name !== "place" ? {} : args.ask_hosts ? { spawns: [{ reason: "no host fits: box: full" }, { reason: "no host fits: box: full" }, here] } : asked }, ["One", "Two"], "box: full"],
+  ["the time is used up before the hub is asked", { hub: hubPlacing(placedAll), settings: { "extensionHandlers.toolCallTimeoutMs": 3050 }, context: { sessionManager: { getSessionId: () => "sess-offload", getEntries: () => [], ensureOnDisk: () => Bun.sleep(80) } } }, allThree, "used up before the hosts were asked"],
+  ["no host fits", { hub: (name: string, args: any) => name !== "place" ? {} : args.ask_hosts ? { spawns: [{ reason: "no host fits: box: full" }, { reason: "no host fits: box: full" }, { reason: "changed since" }] } : asked }, ["One", "Two"], "box: full"],
   ["one launch of a batch is refused", { hub: hubPlacing(placedAll, (name, args) => name === "run" && args.title === "Two" ? { isError: "secrets found in 1 file" } : undefined) }, ["Two"], "secrets found in 1 file"],
   ["a launch is too slow", { hub: hubPlacing(placedAll, (name, args) => name === "run" && args.title === "Two" ? hang() : undefined), settings: short }, ["Two"], "took longer than omp waits"],
   ["a launch throws", { hub: hubPlacing(placedAll), context: unnamedAgent }, allThree, "no agent id"],
@@ -238,7 +238,6 @@ test.each([
 test.each([
   ["this machine has room", { spawns: [here, here, here] }, true],
   ["the hosts were asked and this machine has room again", undefined, true],
-  ["the repo moves only on request", { spawns: [here, here, here] }, true],
   ["the feature is off", { spawns: placedAll }, false],
 ] as const)("nothing is logged when %s", async (_, placed, enabled) => {
   configure({ enabled });

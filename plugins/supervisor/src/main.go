@@ -1281,7 +1281,7 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithArray("spawns", mcp.Required(), mcp.Description("One {model, thinking} for each spawn")),
 		mcp.WithNumber("running", mcp.Description("Subagents the asking session runs on this machine")),
 		mcp.WithString("caller_root_session_id", mcp.Description("Runtime-owned; do not set. The asking session")),
-		mcp.WithBoolean("ask_hosts", mcp.Description("The caller waits up to 10 s: ask the hosts. Without it a call that would have to answers ask_hosts: true at once.")),
+		mcp.WithBoolean("ask_hosts", mcp.Description("The caller waits up to 10 s: ask the hosts. Without it a call that would have to answers at once, marking those spawns ask: true.")),
 	), handlePlace)
 
 	s.AddTool(mcp.NewTool("capabilities",

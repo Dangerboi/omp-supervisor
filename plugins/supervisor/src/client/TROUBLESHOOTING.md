@@ -116,15 +116,15 @@ To run on a host regardless, name it as `machine`.
 The chat says nothing when a spawn stays. Compare the call with [when a spawn moves](../../../../README.md#subagents-on-other-hosts), then check:
 
 - **The repo:** `/supervisor repo show` prints whether `sync` is on and the `offload` mode.
-- **The log:** when a spawn that should have moved stays, `omp`'s log has `Supervisor offload failed` with each such spawn's name, the host if a launch on it failed, and the reason:
+- **The log:** when a spawn that should have moved stays, `omp`'s log has `Supervisor offload failed` with each such spawn's name, the host if a launch on it failed, and the reason. Nothing is logged without the hub's token, or when `extensionHandlers.toolCallTimeoutMs` is 3000 or less:
   - a config the hub names (`repos.json`, `machines.json`, the repo's config): fix that file.
-  - `unreachable`, `Supervisor place timed out`, `HTTP 401`: start the hub, or set its token.
-  - `machines.json has no SSH omp host`: add one; `remote` op `machines` lists what there is.
+  - `unreachable`, `Supervisor place timed out`, `HTTP 401`: start the hub, or set its token. For a timeout also raise `extensionHandlers.toolCallTimeoutMs`.
+  - `machines.json has no SSH omp host this session may use`: add one; `remote` op `machines` lists what there is.
   - `no host fits: ...`: each host's own reason follows. Free agents or memory on it, add the missing need or model login, or fix its SSH connection.
   - `the hosts did not answer in time`: a first call after a quiet time can miss a slow host; the next one has its answer.
   - `"offload" is "on_request"` or `"land" is "branch"`: the setting changed during the call.
   - `the time omp gives the launch was used up`, `the launch took longer than omp waits`: a large repo can take longer than `omp`'s handler limit for its snapshot and secret scan. Raise `extensionHandlers.toolCallTimeoutMs`.
-  - any other text is the hub's refusal of the launch, such as a secret the scan found: it names what to change.
+  - any other text is the error as the hub or `omp` gave it, such as a secret the scan found.
 
 ### A moved subagent's work is not in the folder
 

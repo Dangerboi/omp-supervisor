@@ -215,8 +215,9 @@ func TestOffloadModeIsTheUsersToSet(t *testing.T) {
 	e.setEntry(nil)
 	writeRepoFile(t, e.repo, ".omp-supervisor.json", `{"offload": "remote_first"}`)
 	commitAll(t, e.repo, "config")
-	if res, out := callTool(t, handlePlace, map[string]any{"cwd": e.repo, "spawns": []any{map[string]any{}, map[string]any{}}}); !res.IsError || !strings.Contains(out["__error_text"].(string), "committed") {
-		t.Fatalf("place: %v", out)
+	// The first spawn has room here, so the broken config is told of the second alone.
+	if got := reasons(e.askHosts(false, "", "")); !strings.HasPrefix(got, "|") || !strings.Contains(got, "committed") {
+		t.Fatalf("%q", got)
 	}
 	if err := os.Remove(filepath.Join(e.repo, ".omp-supervisor.json")); err != nil {
 		t.Fatal(err)
@@ -266,7 +267,7 @@ func TestPlaceSaysWhyASpawnThatShouldLeaveStays(t *testing.T) {
 	// The first spawn has room here, so only the second is one that should leave.
 	delete(e.machines, e.host.Alias)
 	e.save()
-	if got := reasons(e.askHosts(true, "", "")); got != "|machines.json has no SSH omp host" {
+	if got := reasons(e.askHosts(true, "", "")); got != "|machines.json has no SSH omp host this session may use" {
 		t.Fatalf("%q", got)
 	}
 	e.addHost("secret-host", map[string]any{"policy": hidden()})

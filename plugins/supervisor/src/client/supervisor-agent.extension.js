@@ -1657,7 +1657,7 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         };
         const ask = async (more, limit) => {
             const timeoutMs = Math.min(limit, deadline - Date.now());
-            if (signal.aborted || timeoutMs <= 0) return "the time omp gives the launch was used up before the hub was asked";
+            if (signal.aborted || timeoutMs <= 0) return "the time omp gives the launch was used up before the hosts were asked";
             const res = await callSupervisorTool(resolveEndpoint(), "place", { ...args, ...more }, { timeoutMs, signal });
             if (!res.ok) return res.error;
             const spawns = parseRecord(res.text)?.spawns;
@@ -1667,7 +1667,8 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         if (typeof first === "string") return eligible.map(() => ({ reason: first }));
         if (!first.some(spawn => spawn.ask)) return first;
         const second = await ask({ ask_hosts: true }, PLACE_ASK_TIMEOUT_MS);
-        return typeof second === "string" ? first.map(spawn => spawn.ask ? { reason: second } : spawn) : second;
+        // Only the marked spawns had to leave, whatever the second answer says of the others.
+        return first.map((spawn, i) => !spawn.ask ? spawn : typeof second === "string" ? { reason: second } : second[i]);
     };
 
     // Asks the hub to start one spawn. Without a clear yes, or after Esc, the launch is given up by its

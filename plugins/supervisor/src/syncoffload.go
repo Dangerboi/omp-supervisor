@@ -3,7 +3,6 @@ package main
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"maps"
 	"os"
 	"slices"
@@ -178,10 +177,10 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 		return answer, nil
 	}
 	if len(pool.hosts) == 0 {
-		return stay("machines.json has no SSH omp host")
+		return stay("machines.json has no SSH omp host this session may use")
 	}
 	if repoErr != nil {
-		return answer, repoErr
+		return stay(errorText(ask.caller, repoErr))
 	}
 	if !ask.askHosts {
 		for _, i := range moving {
@@ -192,7 +191,7 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	needs := repo.Needs
 	hub, err := hubID()
 	if err != nil {
-		return answer, fmt.Errorf("cannot read this hub's id: %w", err)
+		return stay("cannot read this hub's id: " + err.Error())
 	}
 	// The probes outlive this answer, so that what they learn is there for the next call.
 	candidates := map[spawnAsk][]hostCandidate{}
@@ -239,7 +238,7 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 		return stay("the hosts did not answer in time")
 	}
 	if broken != nil {
-		return answer, broken
+		return stay(errorText(ask.caller, broken))
 	}
 	view := viewFor(ask.caller)
 	for _, i := range moving {
