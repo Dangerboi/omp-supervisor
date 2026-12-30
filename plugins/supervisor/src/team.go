@@ -881,9 +881,7 @@ func teamFinished(peer teamPeer, what, caller string) teamReply {
 	report, truncated := peer.job.getReport(teamReportChars)
 	peer.job.mu.RLock()
 	// A report of the hub's can quote a host, which the asking job's caller may not be allowed to know.
-	if peer.job.ReportFrom != "" {
-		report = viewFor(callerIdentity{Name: caller}).text(hostNote{peer.job.ReportFrom, report})
-	}
+	report = viewFor(callerIdentity{Name: caller}).text(peer.job.quotedLocked(report))
 	status, branch := peer.job.Status, ""
 	if st := peer.job.Sync; st != nil {
 		branch = st.ResultBranch

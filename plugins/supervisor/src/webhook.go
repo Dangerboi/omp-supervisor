@@ -488,7 +488,7 @@ func completionAgentText(job *Job, eventID string) string {
 func (j *Job) completionReportLocked() []hostNote {
 	var parts []hostNote
 	for _, text := range j.saidLocked().parts() {
-		parts = append(parts, hostNote{j.ReportFrom, text})
+		parts = append(parts, j.quotedLocked(text))
 	}
 	if j.Sync != nil && j.Sync.Notice.Text != "" {
 		parts = append([]hostNote{j.Sync.Notice}, parts...)

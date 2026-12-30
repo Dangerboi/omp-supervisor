@@ -703,14 +703,6 @@ func readSessionAnywhere(ctx context.Context, rawID, machine string, maxMessages
 	return machine, sum, msgs, nil
 }
 
-func toolJSON(v any) *mcp.CallToolResult {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("marshal error: %v", err))
-	}
-	return mcp.NewToolResultText(string(b))
-}
-
 func handleModels(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := request.GetArguments()
 	query := getStringArg(args, "query", "")
@@ -723,26 +715,26 @@ func handleModels(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 		limit = 50
 	}
 	if b, alias, err := resolveBackend(getStringArg(args, "machine", "")); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	} else if b != nil {
 		if err := checkMachineVisible(ctx, alias); err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
-		return jsonToolResult(map[string]any{"machine": alias, "kind": b.Kind(), "models": b.Models()})
+		return jsonToolResult(ctx, map[string]any{"machine": alias, "kind": b.Kind(), "models": b.Models()})
 	}
 	alias, target, err := modelsMachine(getStringArg(args, "machine", ""))
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	if err := checkMachineVisible(ctx, alias); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 
 	inventory, inventoryErr := modelsForMachine(ctx, alias, target, target != nil)
 	var catalog []ompModel
 	if target == nil {
 		if catalog, err = loadModelsCatalog(false); err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 	} else {
 		if inventoryErr != nil {
@@ -760,15 +752,15 @@ func handleModels(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	if query == "" && provider == "" {
 		out["providers"] = aggregateProviders(catalog)
 		out["hint"] = "pass query or provider to list selectable model IDs"
-		return toolJSON(out), nil
+		return jsonToolResult(ctx, out)
 	}
 	out["models"] = filterModels(catalog, query, provider, limit)
-	return toolJSON(out), nil
+	return jsonToolResult(ctx, out)
 }
 
 func handleSessions(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if err := checkMachineVisible(ctx, localMachineName()); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	args := request.GetArguments()
 	query := getStringArg(args, "query", "")
@@ -780,10 +772,10 @@ func handleSessions(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	if limit > 50 {
 		limit = 50
 	}
-	return toolJSON(map[string]any{
+	return jsonToolResult(ctx, map[string]any{
 		"sessions": listLocalSessions(query, cwd, limit),
 		"host":     localMachineName(),
-	}), nil
+	})
 }
 
 func handleSession(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -794,12 +786,12 @@ func handleSession(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallT
 	maxChars := getIntArg(args, "max_chars", 4000)
 	if machine != "" {
 		if b, _, err := resolveBackend(machine); err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		} else if b != nil {
 			return handleBackendInventory(ctx, machine, "session", map[string]any{"session_id": id, "limit": float64(maxMessages)})
 		}
 		if err := checkMachineVisible(ctx, machine); err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 	}
 	host, sum, msgs, err := readSessionAnywhere(ctx, id, machine, maxMessages, maxChars)
@@ -807,9 +799,9 @@ func handleSession(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallT
 		return toolError(ctx, err), nil
 	}
 	if err := checkMachineVisible(ctx, host); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
-	return toolJSON(map[string]any{
+	return jsonToolResult(ctx, map[string]any{
 		"session_id": sum.SessionID,
 		"machine":    host,
 		"title":      sum.Title,
@@ -819,5 +811,5 @@ func handleSession(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallT
 		"fallback":   sum.Fallback,
 		"mtime":      sum.MTime,
 		"messages":   msgs,
-	}), nil
+	})
 }

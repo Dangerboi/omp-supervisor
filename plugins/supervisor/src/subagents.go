@@ -520,7 +520,7 @@ func handleSubagents(ctx context.Context, request mcp.CallToolRequest) (*mcp.Cal
 		if job.SubagentsDropped > 0 {
 			out["dropped"] = job.SubagentsDropped
 		}
-		return jsonToolResult(out)
+		return jsonToolResult(ctx, out)
 	}
 
 	if !live {
@@ -565,7 +565,7 @@ func handleSubagents(ctx context.Context, request mcp.CallToolRequest) (*mcp.Cal
 			out["note"] = "Nothing was stopped: the subagent has finished, is unknown, or is between two turns. Check it with action list and, if it is still running, try again."
 		}
 	}
-	return jsonToolResult(out)
+	return jsonToolResult(ctx, out)
 }
 
 // refreshSubagents merges omp's live list into the job's record.

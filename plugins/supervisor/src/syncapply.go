@@ -590,3 +590,39 @@ func dropApplyRefs(j *Job) {
 		log.Printf("job %s: the refs of the apply could not be removed: %v", id, err)
 	}
 }
+
+var (
+	// A job whose work only its session takes is ended once no session has read it for this long.
+	attachedUnread = 5 * time.Minute
+	attachedLook   = time.Second
+)
+
+// endUnread cancels an attached job that no session has read for attachedUnread while its agent is
+// still to finish: nothing would take its work. It counts its own looks, so that the time a
+// machine slept, when no session could read, is not counted.
+func (s *JobStore) endUnread(j *Job) {
+	goSync(func() {
+		var quiet time.Duration
+		var last time.Time
+		tick := time.NewTicker(attachedLook)
+		defer tick.Stop()
+		for range tick.C {
+			j.mu.RLock()
+			over, finished, seen := j.Status != "running", j.Sync.Pending != nil, j.Sync.seen
+			j.mu.RUnlock()
+			switch {
+			case over:
+				return
+			case finished || !seen.Equal(last):
+				quiet, last = 0, seen
+				continue
+			}
+			if quiet += attachedLook; quiet < attachedUnread {
+				continue
+			}
+			s.addWarning(j, fmt.Sprintf("No session read this job for %s, so it was ended.", attachedUnread))
+			s.cancelSyncJob(j)
+			return
+		}
+	})
+}

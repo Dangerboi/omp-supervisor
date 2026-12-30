@@ -20,8 +20,6 @@ import (
 const defaultCheckoutDays = 7
 
 var (
-	checkoutCleanupDelay    = 5 * time.Minute
-	checkoutCleanupInterval = time.Hour
 	// checkoutHostLimit bounds one sync_list or sync_remove.
 	checkoutHostLimit = 2 * time.Minute
 )
@@ -32,40 +30,6 @@ func checkoutKeep() time.Duration {
 		days = n
 	}
 	return time.Duration(days) * 24 * time.Hour
-}
-
-// startCheckoutCleaner removes finished checkouts a while after start and then hourly. One goroutine
-// waits for each run, so two never overlap. The returned func ends it.
-func startCheckoutCleaner() (stop func()) {
-	quit, done := make(chan struct{}), make(chan struct{})
-	delay, interval := checkoutCleanupDelay, checkoutCleanupInterval
-	go func() {
-		defer close(done)
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		for {
-			select {
-			case <-quit:
-				return
-			case <-timer.C:
-			}
-			ran := make(chan struct{})
-			goSync(func() {
-				defer close(ran)
-				globalStore.cleanCheckouts()
-				// Each moved spawn left a key, and none matters once its job could have ended.
-				if globalIdempotency != nil {
-					globalIdempotency.prune(idempotencyRun, offloadKeyPrefix, time.Now().Add(-offloadKeyKept))
-				}
-			})
-			<-ran
-			timer.Reset(interval)
-		}
-	}()
-	return func() {
-		close(quit)
-		<-done
-	}
 }
 
 // checkoutKey names one checkout on one host; a job and its continuations share it.
@@ -625,7 +589,7 @@ func handleCheckouts(ctx context.Context, request mcp.CallToolRequest) (*mcp.Cal
 	// A host no job of this hub names may still hold checkouts whose records are gone.
 	targets, err := loadRemoteMachines()
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	for machine, target := range targets {
 		if byMachine[machine] == nil && !backendKind(target.Kind) && machine != localMachineName() {
@@ -653,8 +617,7 @@ func handleCheckouts(ctx context.Context, request mcp.CallToolRequest) (*mcp.Cal
 	for _, of := range found {
 		rows = append(rows, of...)
 	}
-	viewFor(callerFrom(ctx)).show(rows)
-	return jsonToolResult(map[string]any{"checkouts": rows, "count": len(rows)})
+	return jsonToolResult(ctx, map[string]any{"checkouts": rows, "count": len(rows)})
 }
 
 // hostCheckoutRows lists one host's checkouts. jobs is nil for a host no job of this hub names.
@@ -744,7 +707,7 @@ func removeCheckoutCall(ctx context.Context, args map[string]any, id string) (*m
 		return mcp.NewToolResultError(fmt.Sprintf("job %s was not started with sync, so it has no checkout", id)), nil
 	}
 	if err := checkMachineVisible(ctx, key.machine); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	// The newest job of the checkout loses the most, so the caller has to be its parent as well.
 	if newest := globalStore.checkoutJobs()[key][0]; !callerLinkedJob(args, job) || !callerLinkedJob(args, newest) {
@@ -757,5 +720,5 @@ func removeCheckoutCall(ctx context.Context, args map[string]any, id string) (*m
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("the checkout of job %s on %s stays: %s", id, key.machine, sanitizeSecretString(err.Error()))), nil
 	}
-	return jsonToolResult(map[string]any{"job_id": id, "host": key.machine, "removed": true})
+	return jsonToolResult(ctx, map[string]any{"job_id": id, "host": key.machine, "removed": true})
 }

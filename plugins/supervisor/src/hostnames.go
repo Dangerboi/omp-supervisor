@@ -3,7 +3,9 @@ package main
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"os"
@@ -20,6 +22,10 @@ import (
 
 // hostNote is text that a host or ssh had a part in, stored as said, with the machine it is about.
 // An answer shows it through a hostView, which takes out the names its caller may not use.
+//
+// The rule: the name of a hidden host is removed from text that a host or ssh had a part in, never
+// from an agent's own report, and an answer's machine field is not filtered. So a note about no
+// machine is shown as it is, and no answer is filtered as a whole.
 type hostNote struct {
 	Machine string `json:"machine,omitempty"`
 	Text    string `json:"text,omitempty"`
@@ -38,6 +44,14 @@ func (s *jobSync) addWarningsLocked(machine string, warnings ...string) {
 func (j *Job) hostReportLocked(report string) {
 	j.Report, j.ReportFrom = report, j.Machine
 }
+
+// quotedLocked is the job's report, or the part of it in text, as a note.
+func (j *Job) quotedLocked(text string) hostNote { return hostNote{j.ReportFrom, text} }
+
+// The records of crons and schedules keep a note's text and machine in two fields.
+func (r *CronRun) errorNote() hostNote  { return hostNote{r.ErrorFrom, r.Error} }
+func (r *CronRun) reportNote() hostNote { return hostNote{r.ReportFrom, r.Report} }
+func (s *Schedule) errorNote() hostNote { return hostNote{s.ErrorFrom, s.Error} }
 
 // pinHostReportLocked sets such a report as the last word: nothing its omp says replaces it.
 func (j *Job) pinHostReportLocked(report string) {
@@ -77,6 +91,29 @@ func (v *hostView) clean(text string) string {
 	return text
 }
 
+// jsonToolResult is the answer of a tool. Every JSON answer is made by it, by jsonResult or by
+// result, which show the host texts in it to the caller.
+func jsonToolResult(ctx context.Context, payload any) (*mcp.CallToolResult, error) {
+	return viewFor(callerFrom(ctx)).result(payload)
+}
+
+// jsonResult is jsonToolResult with an indented answer.
+func jsonResult(ctx context.Context, payload any) (*mcp.CallToolResult, error) {
+	return textAnswer(json.MarshalIndent(viewFor(callerFrom(ctx)).show(payload), "", "  "))
+}
+
+// result is the answer of a tool that has already used v on parts of it.
+func (v *hostView) result(payload any) (*mcp.CallToolResult, error) {
+	return textAnswer(json.Marshal(v.show(payload)))
+}
+
+func textAnswer(data []byte, err error) (*mcp.CallToolResult, error) {
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("marshal error: %v", err)), nil
+	}
+	return mcp.NewToolResultText(string(data)), nil
+}
+
 // text shows a note; one about no machine quotes no host.
 func (v *hostView) text(note hostNote) string {
 	if note.Machine == "" {
@@ -85,7 +122,8 @@ func (v *hostView) text(note hostNote) string {
 	return v.clean(note.Text)
 }
 
-// show replaces every note in an answer with its text for the caller.
+// show returns an answer with every note in it as its text for the caller. A map is changed in
+// place, but only where it holds a note, since an answer can share maps with a stored record.
 func (v *hostView) show(value any) any {
 	switch t := value.(type) {
 	case hostNote:
@@ -96,9 +134,25 @@ func (v *hostView) show(value any) any {
 			texts[i] = v.text(note)
 		}
 		return texts
+	case CronRun:
+		t.Error, t.Report = v.text(t.errorNote()), v.text(t.reportNote())
+		return t
+	case []CronRun:
+		for i := range t {
+			t[i] = v.show(t[i]).(CronRun)
+		}
+	case retainedJobsPage:
+		for _, row := range t.Jobs {
+			v.show(row.Sync)
+		}
 	case map[string]any:
-		for key := range t {
-			t[key] = v.show(t[key])
+		for key, item := range t {
+			switch item.(type) {
+			case hostNote, []hostNote, CronRun:
+				t[key] = v.show(item)
+			default:
+				v.show(item)
+			}
 		}
 	case []map[string]any:
 		for _, row := range t {
@@ -123,10 +177,15 @@ type hostSaid struct{ error }
 func (e hostSaid) Unwrap() error { return e.error }
 func (hostSaid) quotesHost()     {}
 
+// quotesHost reports that err was made of what a host or ssh said.
+func quotesHost(err error) bool {
+	var quoting hostFault
+	return errors.As(err, &quoting)
+}
+
 // errorText is an error as a caller is told it.
 func errorText(caller callerIdentity, err error) string {
-	var quoting hostFault
-	if errors.As(err, &quoting) {
+	if quotesHost(err) {
 		return viewFor(caller).clean(err.Error())
 	}
 	return err.Error()

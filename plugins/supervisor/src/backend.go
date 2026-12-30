@@ -632,7 +632,7 @@ func (j *Job) backendStatusFieldsLocked(out map[string]any) {
 	}
 }
 
-func backendStatus(j *Job) (*mcp.CallToolResult, error) {
+func backendStatus(ctx context.Context, j *Job) (*mcp.CallToolResult, error) {
 	j.mu.RLock()
 	out := map[string]any{
 		"job_id": j.ID, "id": j.ID, "status": j.Status, "machine": j.Machine,
@@ -650,7 +650,7 @@ func backendStatus(j *Job) (*mcp.CallToolResult, error) {
 	j.addExecutionMetadataLocked(out)
 	j.backendStatusFieldsLocked(out)
 	j.mu.RUnlock()
-	return jsonToolResult(out)
+	return jsonToolResult(ctx, out)
 }
 
 func backendResult(ctx context.Context, j *Job, maxChars int) (*mcp.CallToolResult, error) {
@@ -689,7 +689,7 @@ func backendResult(ctx context.Context, j *Job, maxChars int) (*mcp.CallToolResu
 	for k, v := range extra {
 		out[k] = v
 	}
-	return jsonToolResult(out)
+	return jsonToolResult(ctx, out)
 }
 
 func steerBackendJob(j *Job, mode, text string) (map[string]any, error) {
@@ -839,22 +839,22 @@ func (s *JobStore) releaseBackendAfterStop(j *Job) {
 func handleBackendInventory(ctx context.Context, machine, what string, args map[string]any) (*mcp.CallToolResult, error) {
 	b, alias, err := resolveBackend(machine)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	if b == nil {
 		return mcp.NewToolResultError(fmt.Sprintf("machine %q is not an agent backend; inventory applies to backend machines", machine)), nil
 	}
 	if err := checkMachineVisible(ctx, alias); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	if what == "" {
-		return jsonToolResult(map[string]any{"machine": alias, "kind": b.Kind(), "models": b.Models(), "inventories": b.Inventories(), "capabilities": capabilitiesOf(b)})
+		return jsonToolResult(ctx, map[string]any{"machine": alias, "kind": b.Kind(), "models": b.Models(), "inventories": b.Inventories(), "capabilities": capabilitiesOf(b)})
 	}
 	items, err := b.List(ctx, what, args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
-	return jsonToolResult(map[string]any{"machine": alias, "kind": b.Kind(), "inventory": what, "items": items})
+	return jsonToolResult(ctx, map[string]any{"machine": alias, "kind": b.Kind(), "inventory": what, "items": items})
 }
 
 var runArgumentNames = []string{

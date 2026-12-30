@@ -407,9 +407,9 @@ func TestOldKeysOfMovedSpawnsAreForgotten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldKeys, oldStore, delay := globalIdempotency, globalStore, checkoutCleanupDelay
-	globalIdempotency, globalStore, checkoutCleanupDelay = keys, jobs, time.Millisecond
-	t.Cleanup(func() { globalIdempotency, globalStore, checkoutCleanupDelay = oldKeys, oldStore, delay })
+	oldKeys, oldStore, delay := globalIdempotency, globalStore, hourlyDelay
+	globalIdempotency, globalStore, hourlyDelay = keys, jobs, time.Millisecond
+	t.Cleanup(func() { globalIdempotency, globalStore, hourlyDelay = oldKeys, oldStore, delay })
 	for _, key := range []struct {
 		name string
 		age  time.Duration
@@ -420,7 +420,7 @@ func TestOldKeysOfMovedSpawnsAreForgotten(t *testing.T) {
 		keys.finish(idempotencyRun, "", key.name, "sub_"+key.name[:1])
 		keys.records[idempotencyRecordID(idempotencyRun, "", key.name)].UpdatedAt = time.Now().Add(-key.age)
 	}
-	stop := startCheckoutCleaner()
+	stop := startHourly()
 	old := idempotencyRecordID(idempotencyRun, "", "offload:old")
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		keys.mu.Lock()

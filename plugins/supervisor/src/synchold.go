@@ -90,18 +90,6 @@ type hubFault struct{ error }
 
 func (f hubFault) Unwrap() error { return f.error }
 
-// configError is a file of the user's that cannot be read or does not parse.
-type configError struct{ error }
-
-func (e configError) Unwrap() error { return e.error }
-
-func unreadable(err error) error {
-	if err == nil {
-		return nil
-	}
-	return configError{err}
-}
-
 // sessionHosts keeps the hosts each session skips. A session is the caller the hub knows by its
 // token together with the root session the caller names.
 type sessionHosts struct {
@@ -357,23 +345,23 @@ func handleHosts(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	}
 	targets, err := loadRemoteMachines()
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	visible, err := seenBy(callerFrom(ctx), targets)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	if !visible(machine) {
 		return mcp.NewToolResultError(fmt.Sprintf("remote machine %q is not configured", machine)), nil
 	}
 	// A question can be answered long after the host came back and took the job.
 	if action == "skip" && globalStore.takenBy(getStringArg(args, "job_id", ""), machine, getStringArg(args, "caller_root_session_id", "")) {
-		return jsonToolResult(map[string]any{"machine": machine, "action": "ignored", "reason": "the job already runs there"})
+		return jsonToolResult(ctx, map[string]any{"machine": machine, "action": "ignored", "reason": "the job already runs there"})
 	}
 	if err := globalStore.skips().set(session, machine, action == "skip"); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("the answer holds until the Supervisor restarts, since it could not be saved: %v", err)), nil
 	}
-	return jsonToolResult(map[string]any{"machine": machine, "action": action})
+	return jsonToolResult(ctx, map[string]any{"machine": machine, "action": action})
 }
 
 // takenBy reports a job of the session that the machine has taken.

@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -367,8 +366,7 @@ func (s *CronStore) maybeStartLocked(c *Cron, now time.Time) {
 	c.UpdatedAt = now
 	if err != nil {
 		run.Status, run.Error, run.EndedAt = "start_failed", err.Error(), now
-		var quoting hostFault
-		if errors.As(err, &quoting) {
+		if quotesHost(err) {
 			run.ErrorFrom = firstNonEmpty(c.Machine, "unknown")
 		}
 		log.Printf("cron %s (%s) failed to start: %v", c.ID, c.Name, err)
@@ -884,14 +882,6 @@ func cronSummary(c *Cron) map[string]any {
 	return out
 }
 
-func jsonResult(v any) (*mcp.CallToolResult, error) {
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	return mcp.NewToolResultText(string(data)), nil
-}
-
 func handleCron(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	s := globalCrons
 	if s == nil {
@@ -901,7 +891,7 @@ func handleCron(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 	action := strings.ToLower(getStringArg(args, "action", "list"))
 	callerModels, err := callerModelPolicyArg(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	caller := callerFrom(ctx)
 	ref := getStringArg(args, "cron_id", getStringArg(args, "id", ""))
@@ -912,12 +902,12 @@ func handleCron(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 		c := &Cron{ID: generateCronID(), Enabled: true, CreatedAt: now, UpdatedAt: now}
 		if err := applyCronArgs(c, args, now, true); err != nil {
 			s.mu.Unlock()
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		c.Caller, c.CallerModels = caller.Name, callerModels
 		if err := preflightLaunch(c.spec(CronRun{})); err != nil {
 			s.mu.Unlock()
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		if c.Name == "" {
 			c.Name = extractTitle(c.Prompt)
@@ -929,7 +919,7 @@ func handleCron(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 		s.items[c.ID] = c
 		s.saveLocked(c)
 		s.mu.Unlock()
-		return jsonResult(cronSummary(c))
+		return jsonResult(ctx, cronSummary(c))
 	case "list":
 		rows := make([]map[string]any, 0, len(s.items))
 		for _, c := range s.items {
@@ -937,7 +927,7 @@ func handleCron(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 		}
 		s.mu.Unlock()
 		sort.Slice(rows, func(i, j int) bool { return rows[i]["cron_id"].(string) < rows[j]["cron_id"].(string) })
-		return jsonResult(map[string]any{"crons": rows, "count": len(rows)})
+		return jsonResult(ctx, map[string]any{"crons": rows, "count": len(rows)})
 	}
 	c := s.findLocked(ref)
 	if c == nil {
@@ -957,10 +947,6 @@ func handleCron(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 		for i := len(c.History) - 1; i >= 0 && len(runs) < limit; i-- {
 			runs = append(runs, c.History[i])
 		}
-		view := viewFor(callerFrom(ctx))
-		for i := range runs {
-			runs[i] = view.run(runs[i])
-		}
 		out := map[string]any{"cron_id": c.ID, "runs": runs}
 		if action == "get" {
 			full := *c
@@ -968,19 +954,19 @@ func handleCron(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 			out["cron"] = full
 		}
 		s.mu.Unlock()
-		return jsonResult(out)
+		return jsonResult(ctx, out)
 	case "update":
 		updated := *c
 		updated.Tools = append([]string(nil), c.Tools...)
 		updated.Deliver = append([]DeliveryTarget(nil), c.Deliver...)
 		if err := applyCronArgs(&updated, args, now, false); err != nil {
 			s.mu.Unlock()
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		updated.Caller, updated.CallerModels = caller.Name, callerModels
 		if err := preflightLaunch(updated.spec(CronRun{})); err != nil {
 			s.mu.Unlock()
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		if other := s.findLocked(updated.Name); other != nil && other.ID != c.ID {
 			s.mu.Unlock()
@@ -1001,7 +987,7 @@ func handleCron(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 		spec.Caller, spec.CallerModels = caller, callerModels
 		if err := preflightLaunch(spec); err != nil {
 			s.mu.Unlock()
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		c.RunRequested = true
 		c.Done = false
@@ -1014,7 +1000,7 @@ func handleCron(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 			out["note"] = fmt.Sprintf("job %s keeps running; cancel it with cancel job_id=%s", c.ActiveJobID, c.ActiveJobID)
 		}
 		s.mu.Unlock()
-		return jsonResult(out)
+		return jsonResult(ctx, out)
 	default:
 		s.mu.Unlock()
 		return mcp.NewToolResultError(fmt.Sprintf("unknown action %q: use create, list, get, update, pause, resume, run, delete or history", action)), nil
@@ -1027,12 +1013,5 @@ func handleCron(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 		s.wake()
 		out["note"] = "run requested; it starts now unless the previous run is still going"
 	}
-	return jsonResult(out)
-}
-
-// run is a cron run as the caller may see it.
-func (v *hostView) run(run CronRun) CronRun {
-	run.Error = v.text(hostNote{run.ErrorFrom, run.Error})
-	run.Report = v.text(hostNote{run.ReportFrom, run.Report})
-	return run
+	return jsonResult(ctx, out)
 }

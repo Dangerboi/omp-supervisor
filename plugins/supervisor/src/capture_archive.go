@@ -223,15 +223,15 @@ func handleLink(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 	args := request.GetArguments()
 	identity, err := ackIdentityFromArgs(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	secondary, err := linkedParentsArg(args, "secondary_parents")
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	extra, err := linkedParentsArg(args, "parents")
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	secondary = append(secondary, extra...)
 	if len(secondary) == 0 {
@@ -268,7 +268,7 @@ func handleLink(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 			return mcp.NewToolResultError("link was not saved: " + err.Error()), nil
 		}
 	}
-	return toolJSON(out), nil
+	return jsonToolResult(ctx, out)
 }
 
 func callerLinkedJob(args map[string]any, job *Job) bool {
@@ -333,7 +333,7 @@ func handleAckCapture(ctx context.Context, request mcp.CallToolRequest) (*mcp.Ca
 	_ = ctx
 	identity, err := ackIdentityFromArgs(request.GetArguments())
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	if globalStore == nil {
 		return mcp.NewToolResultError("job store unavailable"), nil
@@ -359,7 +359,7 @@ func handleAckCapture(ctx context.Context, request mcp.CallToolRequest) (*mcp.Ca
 	if freshAck {
 		if err := captureNotReady(job, true); err != nil {
 			job.mu.Unlock()
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		ack := identity
 		ack.AcknowledgedAt = time.Now().UTC()
@@ -367,7 +367,7 @@ func handleAckCapture(ctx context.Context, request mcp.CallToolRequest) (*mcp.Ca
 		job.CaptureAck = &ack
 	} else if err := captureNotReady(job, archiveState == nil || (!archiveState.LocalRemoved && !archiveState.LocalRestored && !archiveState.RestoreIntent)); err != nil {
 		job.mu.Unlock()
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	status := job.Status
 	job.mu.Unlock()
@@ -385,10 +385,10 @@ func handleAckCapture(ctx context.Context, request mcp.CallToolRequest) (*mcp.Ca
 		job.mu.Unlock()
 	}
 	if archiveState != nil && archiveState.LocalRestored {
-		return toolJSON(ackPayload(identity, status, false)), nil
+		return jsonToolResult(ctx, ackPayload(identity, status, false))
 	}
 	scheduleCaptureArchive(globalStore, job)
-	return toolJSON(ackPayload(identity, status, archiveState != nil && archiveState.LocalRemoved)), nil
+	return jsonToolResult(ctx, ackPayload(identity, status, archiveState != nil && archiveState.LocalRemoved))
 
 }
 
@@ -417,7 +417,7 @@ func handleRestoreCapture(ctx context.Context, request mcp.CallToolRequest) (*mc
 		return mcp.NewToolResultError(fmt.Sprintf("job %q not found", id)), nil
 	}
 	if err := restoreJobCapture(ctx, globalStore, job); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	job.mu.RLock()
 	defer job.mu.RUnlock()
@@ -441,7 +441,7 @@ func handleRestoreCapture(ctx context.Context, request mcp.CallToolRequest) (*mc
 		}
 	}
 	out["files"] = files
-	return toolJSON(out), nil
+	return jsonToolResult(ctx, out)
 }
 
 func archiveJobCapture(ctx context.Context, store *JobStore, job *Job) error {

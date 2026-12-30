@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"maps"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -103,20 +103,6 @@ func placeableHost(alias string, target remoteMachine) bool {
 	return alias != localMachineName() && alias != autoMachine && (target.Kind == "" || target.Kind == "omp")
 }
 
-// seenBy returns which of the configured machines the caller may use. Placing answers as if the
-// others were not configured.
-func seenBy(caller callerIdentity, targets map[string]remoteMachine) (func(string) bool, error) {
-	policy, err := loadAccessPolicy()
-	if err != nil {
-		return nil, err
-	}
-	caller = policy.resolve(caller)
-	return func(alias string) bool {
-		target, ok := targets[alias]
-		return ok && machineAccessError(policy, caller, alias, target.Policy) == nil
-	}, nil
-}
-
 // addHostAnswers adds how the job's host was chosen, or which hosts it waits for, without the hosts
 // that caller may not see.
 func (j *Job) addHostAnswers(out map[string]any, view *hostView) {
@@ -191,75 +177,40 @@ func (j *Job) addHostDown(out map[string]any, view *hostView) {
 	out["host_down"] = shown
 }
 
-type placementConfig struct {
-	groups agentGroups
-	// machines has every SSH omp host and this machine.
-	machines map[string]machinePlacement
-	// set says that something about placing is configured.
-	set bool
+// hostPool is what a choice of a host starts from.
+type hostPool struct {
+	// all has every SSH omp host, which the hub goes on measuring, also those the caller does not
+	// see; hosts has those it may use, which aliases names in order.
+	all, hosts map[string]*remoteMachine
+	aliases    []string
+	config     placementConfig
 }
 
-// A mistake in the entry of a host that visible does not report is passed over, since naming it
-// would show the host. Its agents still count toward its group.
-func loadPlacementConfig(targets map[string]remoteMachine, visible func(string) bool) (placementConfig, error) {
-	cfg, err := readPlacementConfig(targets, visible)
-	return cfg, unreadable(err)
-}
-
-func readPlacementConfig(targets map[string]remoteMachine, visible func(string) bool) (placementConfig, error) {
-	cfg := placementConfig{groups: agentGroups{of: map[string]string{}}, machines: map[string]machinePlacement{}}
-	file := reposFile()
-	entries, err := privateEntries(file)
+func loadHostPool(caller callerIdentity) (hostPool, error) {
+	pool := hostPool{all: map[string]*remoteMachine{}, hosts: map[string]*remoteMachine{}}
+	targets, err := loadRemoteMachines()
 	if err != nil {
-		return cfg, err
+		return pool, err
 	}
-	cfg.set = entries["groups"] != nil || entries["local"] != nil
-	if cfg.groups.limits, err = parseGroups(entries["groups"], file); err != nil {
-		return cfg, err
-	}
-	local, err := parseLocal(entries["local"], file, cfg.groups.limits)
+	visible, err := seenBy(caller, targets)
 	if err != nil {
-		return cfg, err
+		return pool, err
 	}
-	cfg.machines[localMachineName()] = local
-	machinesFile, err := remoteMachinesFile()
-	if err != nil {
-		return cfg, err
+	if pool.config, err = loadPlacementConfig(targets, visible); err != nil {
+		return pool, err
 	}
 	for _, alias := range slices.Sorted(maps.Keys(targets)) {
 		target := targets[alias]
 		if !placeableHost(alias, target) {
-			if visible(alias) && backendKind(target.Kind) && (target.Limits != nil || target.Group != nil || target.Tags != nil) {
-				return cfg, fmt.Errorf("%s: %q: limits, group and tags are read for SSH omp hosts only", machinesFile, alias)
-			}
 			continue
 		}
-		if !visible(alias) {
-			if group, err := parseGroup(target.Group, "", cfg.groups.limits); err == nil && group != "" {
-				cfg.groups.of[alias] = group
-			}
-			continue
-		}
-		cfg.set = cfg.set || target.Limits != nil || target.Group != nil || target.Tags != nil
-		where := machinesFile + ": " + strconv.Quote(alias)
-		var host machinePlacement
-		if host.Limits, err = parseLimits(target.Limits, where); err != nil {
-			return cfg, err
-		}
-		if host.Group, err = parseGroup(target.Group, where, cfg.groups.limits); err != nil {
-			return cfg, err
-		}
-		if host.Tags, err = parseTags(target.Tags, where); err != nil {
-			return cfg, err
-		}
-		cfg.machines[alias] = host
-	}
-	for machine, host := range cfg.machines {
-		if host.Group != "" {
-			cfg.groups.of[machine] = host.Group
+		pool.all[alias] = &target
+		if visible(alias) {
+			pool.hosts[alias] = &target
+			pool.aliases = append(pool.aliases, alias)
 		}
 	}
-	return cfg, nil
+	return pool, nil
 }
 
 // placedLaunch is a launch whose host has been chosen, with what startSyncJob takes over.
@@ -321,13 +272,13 @@ func (s *JobStore) placementAsk(ctx context.Context, spec jobSpec, needs []strin
 	return ask
 }
 
-// probeAll asks the hosts at once.
-func (p *placer) probeAll(ctx context.Context, ask placementAsk, config placementConfig, aliases []string, targets map[string]remoteMachine) ([]hostCandidate, []*hostHello) {
-	candidates := make([]hostCandidate, len(aliases))
-	hellos := make([]*hostHello, len(aliases))
+// probeAll asks the hosts at once, and answers in the order of pool.aliases.
+func (p *placer) probeAll(ctx context.Context, ask placementAsk, pool hostPool) ([]hostCandidate, []*hostHello) {
+	candidates := make([]hostCandidate, len(pool.aliases))
+	hellos := make([]*hostHello, len(pool.aliases))
 	var probes sync.WaitGroup
-	for i, alias := range aliases {
-		host, target := config.machines[alias], targets[alias]
+	for i, alias := range pool.aliases {
+		host, target := pool.config.machines[alias], *pool.hosts[alias]
 		candidates[i] = hostCandidate{Machine: alias, Platform: canonicalPlatform(target.Platform), Tags: host.Tags, Limits: host.Limits}
 		probes.Add(1)
 		go func() {
@@ -345,19 +296,17 @@ func (p *placer) couldMeet(c hostCandidate, target *remoteMachine, needs []strin
 	p.mu.Lock()
 	known := p.hellos[helloKey(c.Machine, target)]
 	p.mu.Unlock()
-	if c.Platform == "" && known.hello != nil {
-		c.Platform = known.hello.Platform
+	if known.hello != nil {
+		c.Platform, c.Tools = cmp.Or(c.Platform, known.hello.Platform), known.hello.Tools
 	}
 	for _, need := range needs {
 		switch {
+		case c.meets(need):
 		case slices.Contains(osNeeds, need):
-			if c.Platform != "" && c.Platform != need {
+			if c.Platform != "" {
 				return false
 			}
-		case slices.Contains(c.Tags, need):
-		case !toolName.MatchString(need):
-			return false
-		case known.hello != nil && slices.Contains(known.asked, need) && !slices.Contains(known.hello.Tools, need):
+		case !toolName.MatchString(need), known.hello != nil && slices.Contains(known.asked, need):
 			return false
 		}
 	}
@@ -412,30 +361,11 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 	if err := repoEnabled(commonDir); err != nil {
 		return nil, err
 	}
-	targets, err := loadRemoteMachines()
+	pool, err := loadHostPool(spec.Caller)
 	if err != nil {
 		return nil, err
 	}
-	visible, err := seenBy(spec.Caller, targets)
-	if err != nil {
-		return nil, err
-	}
-	config, err := loadPlacementConfig(targets, visible)
-	if err != nil {
-		return nil, err
-	}
-	// The hub goes on measuring every host, also those this caller does not see.
-	hosts, all := map[string]*remoteMachine{}, map[string]*remoteMachine{}
-	for alias, target := range targets {
-		if !placeableHost(alias, target) {
-			continue
-		}
-		all[alias] = &target
-		if visible(alias) {
-			hosts[alias] = &target
-		}
-	}
-	if len(hosts) == 0 {
+	if len(pool.hosts) == 0 {
 		return nil, fmt.Errorf(`machine "auto" needs an SSH omp host, and machines.json has none`)
 	}
 	if release == nil {
@@ -454,23 +384,22 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 		return nil, fmt.Errorf("cannot read this hub's id: %w", err)
 	}
 	p := s.placing()
-	aliases := slices.Sorted(maps.Keys(hosts))
-	candidates, hellos := p.probeAll(ctx, s.placementAsk(ctx, spec, needs, syncRepoKey(hub, placed.snap.CommonDir)), config, aliases, targets)
-	p.sample(all)
+	candidates, hellos := p.probeAll(ctx, s.placementAsk(ctx, spec, needs, syncRepoKey(hub, placed.snap.CommonDir)), pool)
+	p.sample(pool.all)
 	for _, c := range candidates {
 		if c.broken != nil {
 			return nil, c.broken
 		}
 	}
 
-	placed.chosen, placed.slot = p.slots.reserve(ctx, placementRequest{Needs: needs}, candidates, config.groups, s.runningAgents, time.Now())
+	placed.chosen, placed.slot = p.slots.reserve(ctx, placementRequest{Needs: needs}, candidates, pool.config.groups, s.runningAgents, time.Now())
 	var could, away []string
 	if spec.canAnswer() && release == nil {
 		for i, c := range candidates {
 			if c.Unreachable == "" {
 				continue
 			}
-			info := hostDownInfo{Machine: c.Machine, Reason: c.Unreachable, Via: hostVia(ctx, hosts[c.Machine])}
+			info := hostDownInfo{Machine: c.Machine, Reason: c.Unreachable, Via: hostVia(ctx, pool.hosts[c.Machine])}
 			if spec.HostDown == hostDownSkip {
 				info.Skipped = true
 				if err := s.skips().set(sessionKey(spec.Caller, spec.RootSessionID), c.Machine, true); err != nil {
@@ -478,20 +407,18 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 				}
 			}
 			placed.down, away = append(placed.down, info), append(away, c.Machine)
-			if p.couldMeet(candidates[i], hosts[c.Machine], needs) {
+			if p.couldMeet(candidates[i], pool.hosts[c.Machine], needs) {
 				could = append(could, c.Machine)
 			}
 		}
 	}
-	if placed.slot == nil && release != nil && slices.ContainsFunc(placed.chosen.LeftOut, func(host leftOutHost) bool {
-		return strings.HasPrefix(host.Reason, "full:") || strings.HasPrefix(host.Reason, "unreachable:")
-	}) {
+	full := placed.chosen.leftFor(leftFull)
+	if placed.slot == nil && release != nil && (full || placed.chosen.leftFor(leftUnreachable)) {
 		// A host that is full or away takes the job later.
 		return nil, errStillWaiting
 	}
 	if placed.slot == nil {
 		// Held only for a job that no host could take even with room, but one that is away.
-		full := slices.ContainsFunc(placed.chosen.LeftOut, func(host leftOutHost) bool { return strings.HasPrefix(host.Reason, "full:") })
 		if spec.HostDown == hostDownAsk && len(could) > 0 && !full {
 			placed.held = &heldLaunch{Auto: true, Hosts: could, Down: placed.down}
 			placed.machine = could[0]
@@ -504,7 +431,7 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 		return nil, err
 	}
 	placed.machine = placed.chosen.Machine
-	placed.hello = hellos[slices.Index(aliases, placed.machine)]
+	placed.hello = hellos[slices.Index(pool.aliases, placed.machine)]
 	return placed, nil
 }
 
@@ -767,12 +694,7 @@ func (s *JobStore) describeHosts(views []machineView) error {
 	if !used && !config.set {
 		return nil
 	}
-	counts := map[string]int{}
-	for machine, holders := range s.runningAgents() {
-		for _, n := range holders {
-			counts[machine] += n
-		}
-	}
+	counts := s.runningAgents().counts()
 	now := time.Now()
 	for i := range views {
 		host, ok := config.machines[views[i].ID]
@@ -784,7 +706,7 @@ func (s *JobStore) describeHosts(views []machineView) error {
 		if load, ok := c.History.latest(now); ok {
 			state.MemAvailableMB, state.CPUPercent = &load.MemAvailableMB, &load.CPUPercent
 		}
-		state.Full = strings.TrimPrefix(c.leftOut(placementRequest{}, counts, config.groups, now), "full: ")
+		state.Full = c.full(counts, config.groups, now)
 		views[i].Placement = state
 	}
 	return nil

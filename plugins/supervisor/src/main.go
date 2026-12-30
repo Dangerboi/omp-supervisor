@@ -2228,7 +2228,7 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 	args := request.GetArguments()
 	source, err := promptSourceArg(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	prompt := getStringArg(args, "prompt", "")
 	if prompt == "" {
@@ -2241,34 +2241,34 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 	}
 	syncOptions, err := syncArg(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 
 	secondary, err := linkedParentsArg(args, "secondary_parents")
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	extra, err := linkedParentsArg(args, "parents")
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	secondary = append(secondary, extra...)
 	tools, _, err := stringListArg(args, "tools")
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	maxCost, _ := maxCostArg(args)
 	callerModels, err := callerModelPolicyArg(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	notify, completionTarget, err := completionArgs(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	idempotencyKey, err := idempotencyKeyArg(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 
 	spec := jobSpec{
@@ -2311,10 +2311,10 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		spec.IdempotencyKey, spec.IdempotencyScope = idempotencyKey, idempotencyScope(spec.Caller)
 		jobID, fresh, err := globalIdempotency.begin(ctx, idempotencyRun, spec.IdempotencyScope, idempotencyKey, runFingerprint(args))
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		if !fresh {
-			return replayRun(spec, jobID)
+			return replayRun(ctx, spec, jobID)
 		}
 		reserved := true
 
@@ -2333,13 +2333,13 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 				log.Printf("job %s: its caller gave it up and it could not be canceled: %v", job.ID, err)
 			}
 		}
-		return runReceipt(job, false, spec.Caller)
+		return runReceipt(ctx, job, false)
 	}
 	job, err := launchRun(spec, getStringArg(args, "resume_job_id", ""))
 	if err != nil {
 		return toolError(ctx, err), nil
 	}
-	return runReceipt(job, false, spec.Caller)
+	return runReceipt(ctx, job, false)
 }
 
 func launchRun(spec jobSpec, resumeJobID string) (*Job, error) {
@@ -2357,7 +2357,7 @@ func launchRun(spec jobSpec, resumeJobID string) (*Job, error) {
 	return job, err
 }
 
-func replayRun(spec jobSpec, jobID string) (*mcp.CallToolResult, error) {
+func replayRun(ctx context.Context, spec jobSpec, jobID string) (*mcp.CallToolResult, error) {
 	chosen := strings.TrimSpace(spec.Machine) == autoMachine
 	job := globalStore.get(jobID)
 	if job == nil {
@@ -2370,26 +2370,26 @@ func replayRun(spec jobSpec, jobID string) (*mcp.CallToolResult, error) {
 		// The refusal of a named machine names it, which this caller never did.
 		targets, err := loadRemoteMachines()
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		visible, err := seenBy(spec.Caller, targets)
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		if !visible(spec.Machine) {
 			return mcp.NewToolResultError(fmt.Sprintf("idempotency_key %q launched job %s on a host you may no longer use", spec.IdempotencyKey, jobID)), nil
 		}
 	}
 	if err := preflightLaunch(spec); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	if err := spec.checkCompletion(); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
-	return runReceipt(job, true, spec.Caller)
+	return runReceipt(ctx, job, true)
 }
 
-func runReceipt(job *Job, replay bool, caller callerIdentity) (*mcp.CallToolResult, error) {
+func runReceipt(ctx context.Context, job *Job, replay bool) (*mcp.CallToolResult, error) {
 	job.mu.RLock()
 	respData := map[string]any{
 		"job_id":    job.ID,
@@ -2405,17 +2405,10 @@ func runReceipt(job *Job, replay bool, caller callerIdentity) (*mcp.CallToolResu
 	}
 	job.addExecutionMetadataLocked(respData)
 	job.mu.RUnlock()
-	view := viewFor(caller)
-	view.show(respData)
+	view := viewFor(callerFrom(ctx))
 	job.addHostAnswers(respData, view)
 	job.addHostDown(respData, view)
-
-	jsonBytes, err := json.Marshal(respData)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("marshal error: %v", err)), nil
-	}
-
-	return mcp.NewToolResultText(string(jsonBytes)), nil
+	return view.result(respData)
 }
 
 func handleStatus(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -2433,7 +2426,7 @@ func handleStatus(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	store.ensureRecoveredMetadata(job)
 	store.reconcileRecovered(job)
 	if job.Backend != "" {
-		return backendStatus(job)
+		return backendStatus(ctx, job)
 	}
 
 	job.refreshSessionMetadata()
@@ -2460,7 +2453,6 @@ func handleStatus(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	job.addExecutionMetadataLocked(respData)
 	job.mu.RUnlock()
 	view := viewFor(callerFrom(ctx))
-	view.show(respData)
 	job.addHostAnswers(respData, view)
 
 	if globalSchedules != nil {
@@ -2476,13 +2468,7 @@ func handleStatus(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 			respData["scheduled"] = queued
 		}
 	}
-
-	jsonBytes, err := json.Marshal(respData)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("marshal error: %v", err)), nil
-	}
-
-	return mcp.NewToolResultText(string(jsonBytes)), nil
+	return view.result(respData)
 }
 
 func handleResult(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -2526,18 +2512,11 @@ func handleResult(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	}
 	job.mu.RUnlock()
 	view := viewFor(callerFrom(ctx))
-	view.show(respData)
 	job.addHostAnswers(respData, view)
 	if truncated {
 		respData["truncated"] = true
 	}
-
-	jsonBytes, err := json.Marshal(respData)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("marshal error: %v", err)), nil
-	}
-
-	return mcp.NewToolResultText(string(jsonBytes)), nil
+	return view.result(respData)
 }
 
 func (j *Job) addExecutionMetadataLocked(out map[string]any) {
@@ -2547,7 +2526,7 @@ func (j *Job) addExecutionMetadataLocked(out map[string]any) {
 		out["sync"] = view
 	}
 	if report, ok := out["report"].(string); ok && j.ReportFrom != "" {
-		out["report"] = hostNote{j.ReportFrom, report}
+		out["report"] = j.quotedLocked(report)
 	}
 	if j.ContinuedFromJobID != "" {
 		out["continued_from_job_id"] = j.ContinuedFromJobID
@@ -2683,18 +2662,14 @@ func handleCancel(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	if scheduleID := getStringArg(args, "schedule_id", ""); scheduleID != "" {
 		sch, err := globalSchedules.cancel(scheduleID)
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
-		jsonBytes, mErr := json.Marshal(map[string]any{
+		return jsonToolResult(ctx, map[string]any{
 			"schedule_id":   sch.ID,
 			"target_job_id": sch.TargetJobID,
 			"status":        sch.Status,
 			"canceled":      true,
 		})
-		if mErr != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("marshal error: %v", mErr)), nil
-		}
-		return mcp.NewToolResultText(string(jsonBytes)), nil
 	}
 
 	id := getJobID(args)
@@ -2707,7 +2682,7 @@ func handleCancel(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 			return mcp.NewToolResultError(fmt.Sprintf("the launch could not be given up: %v", err)), nil
 		}
 		if launched == "" || globalStore.get(launched) == nil {
-			return jsonToolResult(map[string]any{"idempotency_key": key, "canceled": true})
+			return jsonToolResult(ctx, map[string]any{"idempotency_key": key, "canceled": true})
 		}
 		id = launched
 	}
@@ -2732,12 +2707,12 @@ func cancelJob(ctx context.Context, job *Job) (*mcp.CallToolResult, error) {
 	if job.Backend != "" {
 		resp, err := cancelBackendJob(ctx, job)
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
-		return jsonToolResult(resp)
+		return jsonToolResult(ctx, resp)
 	}
 	if resp, synced := globalStore.cancelSyncJob(job); synced {
-		return jsonToolResult(resp)
+		return jsonToolResult(ctx, resp)
 	}
 
 	job.mu.Lock()
@@ -2753,19 +2728,14 @@ func cancelJob(ctx context.Context, job *Job) (*mcp.CallToolResult, error) {
 		sessionID := job.SessionID
 		job.mu.Unlock()
 
-		respData := map[string]any{
+		return jsonToolResult(ctx, map[string]any{
 			"job_id":     id,
 			"id":         id,
 			"status":     status,
 			"canceled":   false,
 			"pid":        pid,
 			"session_id": sessionID,
-		}
-		jsonBytes, err := json.Marshal(respData)
-		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("marshal error: %v", err)), nil
-		}
-		return mcp.NewToolResultText(string(jsonBytes)), nil
+		})
 	}
 
 	pid := job.PID
@@ -2810,21 +2780,14 @@ func cancelJob(ctx context.Context, job *Job) (*mcp.CallToolResult, error) {
 		globalSchedules.onJobTerminal(id)
 	}
 
-	respData := map[string]any{
+	return jsonToolResult(ctx, map[string]any{
 		"job_id":     id,
 		"id":         id,
 		"status":     "canceled",
 		"canceled":   true,
 		"pid":        pid,
 		"session_id": sessionID,
-	}
-
-	jsonBytes, err := json.Marshal(respData)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("marshal error: %v", err)), nil
-	}
-
-	return mcp.NewToolResultText(string(jsonBytes)), nil
+	})
 }
 
 func newHTTPMux(mcpHandler http.Handler) *http.ServeMux {
@@ -2912,7 +2875,7 @@ func main() {
 	// Before any quota wait is armed: a job its resume has just started must not look interrupted.
 	globalStore.resumeSyncJobs()
 	globalStore.resumeQuotaWaits()
-	startCheckoutCleaner()
+	startHourly()
 	stopped := make(chan os.Signal, 1)
 	signal.Notify(stopped, os.Interrupt, syscall.SIGTERM)
 	go closeGatewayOnStop(stopped, os.Exit)

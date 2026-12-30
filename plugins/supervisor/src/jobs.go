@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"sort"
 	"time"
 
@@ -103,7 +102,7 @@ func handleJobs(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 	args := request.GetArguments()
 	limit, err := eventInteger(args, "limit", 50)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	if limit < 1 {
 		limit = 1
@@ -112,21 +111,15 @@ func handleJobs(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 	}
 	offset, err := eventInteger(args, "offset", 0)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	page := globalStore.retainedJobs(int(limit), offset)
 
 	scope := idempotencyScope(callerFrom(ctx))
-	view := viewFor(callerFrom(ctx))
 	for i := range page.Jobs {
-		view.show(page.Jobs[i].Sync)
 		if page.Jobs[i].idempotencyScope != scope {
 			page.Jobs[i].IdempotencyKey = ""
 		}
 	}
-	data, err := json.Marshal(page)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	return mcp.NewToolResultText(string(data)), nil
+	return jsonToolResult(ctx, page)
 }

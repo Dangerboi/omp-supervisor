@@ -24,23 +24,24 @@ func TestChoosePlacementReasons(t *testing.T) {
 	for _, tc := range []struct {
 		edit func(*hostCandidate)
 		want string
+		kind leftKind
 	}{
-		{func(c *hostCandidate) { c.Unreachable = "connection refused" }, "unreachable: connection refused"},
-		{func(c *hostCandidate) { *c = withMemory(*c, 100) }, "full: 100 MB of memory available, under the minimum of 4096 MB"},
-		{func(c *hostCandidate) { c.Machine = "busy" }, "full: agent limit reached (32 of 32 in use)"},
-		{func(c *hostCandidate) { c.Machine = "grouped" }, `full: agent limit of group "rack" reached (3 of 3 in use)`},
-		{func(c *hostCandidate) { c.Refused = "caller is not listed" }, "refused by policy: caller is not listed"},
-		{func(c *hostCandidate) { c.Skipped = true }, "skipped for this session"},
-		{func(c *hostCandidate) { c.NoModel = "no login for x/y" }, "no model access: no login for x/y"},
+		{func(c *hostCandidate) { c.Unreachable = "connection refused" }, "unreachable: connection refused", leftUnreachable},
+		{func(c *hostCandidate) { *c = withMemory(*c, 100) }, "full: 100 MB of memory available, under the minimum of 4096 MB", leftFull},
+		{func(c *hostCandidate) { c.Machine = "busy" }, "full: agent limit reached (32 of 32 in use)", leftFull},
+		{func(c *hostCandidate) { c.Machine = "grouped" }, `full: agent limit of group "rack" reached (3 of 3 in use)`, leftFull},
+		{func(c *hostCandidate) { c.Refused = "caller is not listed" }, "refused by policy: caller is not listed", leftOther},
+		{func(c *hostCandidate) { c.Skipped = true }, "skipped for this session", leftOther},
+		{func(c *hostCandidate) { c.NoModel = "no login for x/y" }, "no model access: no login for x/y", leftOther},
 		// The first rule that applies names the reason.
-		{func(c *hostCandidate) { c.Unreachable, c.Machine, c.Skipped = "timeout", "busy", true }, "unreachable: timeout"},
-		{func(c *hostCandidate) { c.Machine, c.Refused = "busy", "no" }, "full: agent limit reached (32 of 32 in use)"},
-		{func(c *hostCandidate) { c.Refused, c.Skipped = "no", true }, "refused by policy: no"},
+		{func(c *hostCandidate) { c.Unreachable, c.Machine, c.Skipped = "timeout", "busy", true }, "unreachable: timeout", leftUnreachable},
+		{func(c *hostCandidate) { c.Machine, c.Refused = "busy", "no" }, "full: agent limit reached (32 of 32 in use)", leftFull},
+		{func(c *hostCandidate) { c.Refused, c.Skipped = "no", true }, "refused by policy: no", leftOther},
 	} {
 		c := candidate("a")
 		tc.edit(&c)
 		got := choosePlacement(placementRequest{}, []hostCandidate{c}, used, groups, loadStart)
-		want := []leftOutHost{{c.Machine, tc.want}}
+		want := []leftOutHost{{c.Machine, tc.want, tc.kind}}
 		if got.Machine != "" || !reflect.DeepEqual(got.LeftOut, want) {
 			t.Errorf("got %q %+v, want left out with %q", got.Machine, got.LeftOut, tc.want)
 		}
