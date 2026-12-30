@@ -1706,7 +1706,7 @@ function createTaskOffload(pi, tracker, pluginTracks) {
             const reason = `Started on other hosts: ${started.map(named).join(", ")}. These agents are running now; do not start them again. Read one with history://<id>, stop it like any subagent; its result arrives on its own, so end your turn or call \`wait\` once nothing else is left. Its edits are applied to your folder as uncommitted changes when it finishes.`;
             return { left: 0, reason, answer: { block: true, reason } };
         }
-        lines.set(event.toolCallId, started.map(job => `Started on another host: ${named(job)}.`).join("\n"));
+        lines.set(event.toolCallId, started.map(job => `You asked for ${spawns.length} agents in this call. ${named(job)} is one of them: this machine is full, so it runs on that host and was taken out of the call's arguments. It is running; do not start it again.`).join("\n"));
         const gone = new Set(started.map(({ item }) => item));
         const left = spawns.filter(item => !gone.has(item));
         return { left: left.length, answer: { input: { ...event.input, tasks: left } } };
@@ -1789,7 +1789,8 @@ function createTaskOffload(pi, tracker, pluginTracks) {
             const text = lines.get(event.toolCallId);
             if (!text) return undefined;
             lines.delete(event.toolCallId);
-            return { content: [...(event.content || []), { type: "text", text }] };
+            // Before omp's own text, which only knows of the spawns that stayed.
+            return { content: [{ type: "text", text }, ...(event.content || [])] };
         },
         // A job that ended before its agent ran: the same spawn stays here from now on.
         unstarted(job) {

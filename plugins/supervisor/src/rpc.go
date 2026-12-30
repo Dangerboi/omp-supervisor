@@ -335,6 +335,7 @@ func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.Re
 		stdin:        stdin,
 		pending:      make(map[string]chan rpcFrame),
 		ready:        make(chan struct{}),
+		prompted:     make(chan struct{}),
 		terminal:     make(chan struct{}, 8),
 		job:          job,
 		store:        store,
@@ -435,6 +436,9 @@ func (c *rpcChild) command(cmd map[string]any, timeout time.Duration, initialPro
 		c.mu.Unlock()
 		return rpcFrame{}, werr
 	}
+	if initialPrompt {
+		close(c.prompted)
+	}
 
 	select {
 	case frame, ok := <-ch:
@@ -495,6 +499,15 @@ func (c *rpcChild) steer(mode, text string, source *PromptSource) (rpcFrame, err
 	behavior := mode
 	if mode == "follow_up" {
 		behavior = "followUp"
+	}
+	// The child is known before omp is ready. A message written ahead of the job's own prompt would
+	// start the turn, and omp would refuse the prompt.
+	select {
+	case <-c.prompted:
+	case <-c.done:
+		return rpcFrame{}, fmt.Errorf("rpc stdin is closed")
+	case <-time.After(rpcAckTimeout):
+		return rpcFrame{}, fmt.Errorf("the job's omp has not taken its first prompt yet; send the message again in a moment")
 	}
 	command := c.promptCommand(text, source)
 	command["streamingBehavior"] = behavior

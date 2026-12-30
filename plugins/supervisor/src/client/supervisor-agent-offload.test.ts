@@ -215,7 +215,7 @@ test("a batch that keeps a spawn starts the moved one under its name and says wh
   });
   expect(h.started.map(({ spec }) => [spec.name, spec.agent, spec.description, spec.task])).toEqual([["Two", "task", "task on box", "second work"]]);
   const result = await h.hooks.get("tool_result")({ toolName: "task", toolCallId: id, content: [{ type: "text", text: "spawned two" }] });
-  expect(result.content.map((block: any) => block.text)).toEqual(["spawned two", "Started on another host: Two on box."]);
+  expect(result.content.map((block: any) => block.text)).toEqual(["You asked for 3 agents in this call. Two on box is one of them: this machine is full, so it runs on that host and was taken out of the call's arguments. It is running; do not start it again.", "spawned two"]);
   expect(await h.hooks.get("tool_result")({ toolName: "task", toolCallId: id, content: [] })).toBeUndefined();
 });
 

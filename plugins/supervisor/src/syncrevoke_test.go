@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -129,4 +134,49 @@ func TestAnAttachedJobNobodyReadsIsEnded(t *testing.T) {
 			t.Fatalf("ended: %s", status)
 		}
 	})
+}
+
+func TestAMessageSentBeforeOmpIsReadyFollowsTheJobsPrompt(t *testing.T) {
+	stdinRead, stdinWrite := io.Pipe()
+	stdoutRead, stdoutWrite := io.Pipe()
+	logFile, err := os.CreateTemp(t.TempDir(), "log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := newJobStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &Job{ID: "sub_order", Status: "running", Steerable: true}
+	child := startRPCChild(store, job, stdinWrite, stdoutRead, logFile, "the job's task")
+	t.Cleanup(func() {
+		child.close()
+		stdoutWrite.Close()
+		<-child.done
+	})
+	sent := make(chan string, 16)
+	go func() {
+		scanner := bufio.NewScanner(stdinRead)
+		for scanner.Scan() {
+			var command struct{ ID, Type, Message string }
+			_ = json.Unmarshal(scanner.Bytes(), &command)
+			if command.Type == "prompt" {
+				sent <- command.Message
+			}
+			fmt.Fprintf(stdoutWrite, `{"type":"response","id":%q,"command":%q,"success":true}`+"\n", command.ID, command.Type)
+		}
+	}()
+	steered := make(chan error, 1)
+	go func() {
+		_, err := child.steer("steer", "and also this", nil)
+		steered <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	fmt.Fprintln(stdoutWrite, `{"type":"ready"}`)
+	if first, second := <-sent, <-sent; first != "the job's task" || second != "and also this" {
+		t.Fatalf("omp got %q, then %q", first, second)
+	}
+	if err := <-steered; err != nil {
+		t.Fatal(err)
+	}
 }
