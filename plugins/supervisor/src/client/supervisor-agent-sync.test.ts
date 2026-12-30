@@ -177,6 +177,17 @@ test("a job that is collecting is reported as collecting, not as finished", asyn
   expect(ended).toContain("still being collected");
 });
 
+test("the delivered result carries the messages the job kept for this session", async () => {
+  const sync = { changed: false, messages: ["[Team message tm_1 from job sub_s (\"x\").]\n> look at this"] };
+  const h = await harness(name => name === "capabilities" ? synced
+    : name === "events" ? events("done")
+    : name === "result" ? { job_id: "sub_s", status: "done", report: "the report", sync }
+    : { job_id: "sub_s", status: "running", sync: { phase: "preparing" } }, { hook: true });
+  await h.run({ op: "spawn", message: "task", sync: true });
+  const text = await h.jobs[0]({ signal: new AbortController().signal, isShutdown: () => false, reportProgress() {} });
+  expect(text).toContain("Messages from the job:\n[Team message tm_1 from job sub_s (\"x\").]\n> look at this");
+});
+
 test("the delivered result carries the warnings of the collection", async () => {
   const sync = { changed: true, branch: "supervisor/sub_s", warnings: ["The agent left an unfinished rebase.", "ovnfs was not used."] };
   const h = await harness(name => name === "capabilities" ? synced

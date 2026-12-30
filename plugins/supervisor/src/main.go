@@ -259,6 +259,8 @@ type JobStore struct {
 	dataDir string
 	logsDir string
 
+	teamOnce  sync.Once
+	team      *teamHub
 	placeOnce sync.Once
 	place     *placer
 	skipsOnce sync.Once

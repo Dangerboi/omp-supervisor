@@ -119,6 +119,8 @@ func (tail *Job) continuationSpecLocked() jobSpec {
 	}
 	return jobSpec{
 		Sync:               inherited,
+		ParentSessionID:    tail.linkedSessionLocked(tail.ParentSessionID),
+		RootSessionID:      tail.linkedSessionLocked(tail.RootSessionID),
 		Machine:            tail.Machine,
 		RawModel:           tail.ModelRequested,
 		Thinking:           tail.ThinkingRequested,
@@ -137,6 +139,14 @@ func (tail *Job) continuationSpecLocked() jobSpec {
 		MaxCost:             tail.MaxCost,
 		InheritedModelRules: append([]modelRule(nil), tail.ModelRules...),
 	}
+}
+
+// linkedSessionLocked keeps a synced job's continuation in the family of the job it continues.
+func (tail *Job) linkedSessionLocked(id string) string {
+	if tail.Sync == nil {
+		return ""
+	}
+	return id
 }
 
 func launchContinuation(tail *Job, spec jobSpec) (*Job, error) {

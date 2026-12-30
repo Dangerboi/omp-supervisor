@@ -161,6 +161,8 @@ type jobSync struct {
 	Proposal *proposalState `json:"proposal,omitempty"`
 	// Notice is what the user has to be told besides the job's own report.
 	Notice hostNote `json:"notice"`
+	// Mail holds the job's messages for a parent session that is not registered.
+	Mail []string `json:"team_mail,omitempty"`
 	// CollectedLate marks work that came back after the job's end was reported.
 	CollectedLate bool `json:"collected_late,omitempty"`
 	// Removing is when a removal of the host's checkout began that is not known to have left it whole.
@@ -356,6 +358,9 @@ func (j *Job) syncViewLocked() map[string]any {
 	}
 	if st.Extras > 0 {
 		view["extras"] = st.Extras
+	}
+	if len(st.Mail) > 0 {
+		view["messages"] = slices.Clone(st.Mail)
 	}
 	if st.Unstarted {
 		view["unstarted"] = true
@@ -943,6 +948,7 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 		st.Repair = &turn
 	}
 	st.Pending, st.Phase = &end, syncCollecting
+	goSync(func() { s.teamEnded(j) })
 	if preparing {
 		// A continuation's checkout holds the work of the jobs before it.
 		st.Discard = st.CheckoutID == j.ID
@@ -1547,4 +1553,5 @@ func (s *JobStore) resumeSyncJobs() {
 		}
 		j.mu.Unlock()
 	}
+	s.teamResume()
 }

@@ -51,6 +51,10 @@ type rpcChild struct {
 	policyRefusal bool
 	// terminalSeen is true from a finished turn until the next one starts.
 	terminalSeen bool
+
+	// teamOpened says team messages may be sent; calls are the open host tool calls.
+	teamOpened bool
+	calls      map[string]context.CancelFunc
 }
 
 func (c *rpcChild) signalTerminal() {
@@ -149,6 +153,9 @@ type rpcFrame struct {
 	Status   string   `json:"status"`
 	Method   string   `json:"method"`
 	ToolName string   `json:"toolName"`
+
+	Arguments json.RawMessage `json:"arguments"`
+	TargetID  string          `json:"targetId"`
 
 	IsTerminal                        *bool `json:"isTerminal"`
 	SupportsAgentPromptSourceAndAside bool  `json:"supportsAgentPromptSourceAndAside"`
@@ -390,6 +397,7 @@ func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.Re
 				}
 			}
 		}
+		c.teamRegister()
 		if _, err := c.command(c.promptCommand(prompt, job.Source), rpcAckTimeout, true); err != nil {
 			log.Printf("job %s: initial RPC prompt failed: %v", job.ID, err)
 			c.close()
@@ -399,6 +407,7 @@ func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.Re
 		if _, err := c.getState(); err != nil {
 			log.Printf("job %s: initial get_state failed: %v", job.ID, err)
 		}
+		c.teamOpen()
 	}()
 	return c
 }
@@ -833,6 +842,10 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 			c.job.LastTool = frame.ToolName
 			c.job.mu.Unlock()
 		}
+	case "host_tool_call":
+		c.hostToolCall(frame)
+	case "host_tool_cancel":
+		c.cancelToolCall(frame.TargetID)
 	case "extension_ui_request":
 
 		switch frame.Method {
@@ -849,6 +862,9 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 			c.noteOutcome(message)
 		}
 		c.noteReport(assistantTextFromMessage(frame.Message))
+		if frame.Type == "message_end" && bytes.Contains(frame.Message, []byte(teamHeader)) {
+			c.teamSeen(frame.Message)
+		}
 	case "auto_retry_end":
 
 		reset := frameQuotaResetAt(frame, time.Now())

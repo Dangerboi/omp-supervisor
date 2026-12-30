@@ -252,6 +252,21 @@ While the job is `running`, `sync.phase` in `status` shows what it is doing. `/s
 
 The work is in your repo only once the status is final.
 
+#### Messages between jobs
+
+A synced job can message the session that started it and the other jobs that session started, and nobody else. Its agent gets a `team` tool; subagents of the job do not. The hub knows the sender by the connection the call came in on, so no argument can change it, and a host that cannot reach the hub works too. A job without `sync` has no such tool, and neither has a job that works out [proposed commands](#proposed-commands). A job sees only jobs of its own session and caller.
+
+| Call | What happens |
+| --- | --- |
+| `{"op": "list"}` | The parent and the jobs, with their state. |
+| `{"op": "send", "to": "parent", "message": "..."}` | Queued for your session as an aside, or as a follow-up where the session takes no asides. If your session is not registered, the message stays with the job and `result` shows it as `sync.messages`. |
+| `{"op": "send", "to": "<job id or name>", "message": "..."}` | Sent as a follow-up. |
+
+- Every message starts with a line that names the sender and says that an agent wrote it, not you. The sender's text is quoted line by line below, so it cannot imitate that line.
+- A job that has finished is not woken by a sibling, which gets its status, report and branch instead. Only you can wake it, with `steer`.
+- A message is at most 32 KiB.
+- A continued job stays in the same family: its old id and name reach the new one.
+
 #### Let the hub choose the host
 
 With `"machine": "auto"`, a synced job runs on whichever SSH `omp` host can take it:

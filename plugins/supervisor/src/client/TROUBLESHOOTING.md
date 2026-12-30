@@ -217,6 +217,9 @@ git fetch <sshHost>:<folder> HEAD:refs/heads/recovered
 - **`This host cannot create symlinks`**: turn on Developer Mode on the Windows host.
 - **A checkout is listed as `stays: ...`**: the reason follows. If it holds work that cannot be brought back, copy what you need from the host. Then delete `~/.omp/supervisor-host/checkouts/<id>` and `~/.omp/supervisor-host/jobs/<id>.json` there, where `<id>` is the folder the row names, else the job id. For an `ovnfs` checkout, run `ovnfs rm <name>` in place of the first.
 - **`this hub cannot list or remove checkouts yet`**: update the hub to a release newer than 0.13.0.
+- **The job has no `team` tool, with the warning `this host's omp has no RPC host tools`**: update `omp` on the host.
+- **The agent's `team` call is denied**: the host's `tools.approvalMode` asks before tools run. The hub answers every prompt with no, so set it to `yolo` there or launch with `yolo: true`.
+- **A message for you is not in your session**: your session was not registered when it was sent. Read `sync.messages` in the job's `result`.
 
 ## Delivery is not proof of completed work
 

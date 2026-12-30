@@ -1075,10 +1075,12 @@ function createJobTracker(pi, onUnstarted = () => {}) {
             onUnstarted(job);
             note += `\n\nIts agent never ran. Start it again with task, under the name ${job.name} and with the same assignment: it will run on this machine.`;
         }
+        const mail = Array.isArray(payload?.sync?.messages) ? payload.sync.messages : [];
+        const said = mail.length ? `\n\nMessages from the job:\n${mail.join("\n\n")}` : "";
         const warnings = Array.isArray(payload?.sync?.warnings) ? payload.sync.warnings : [];
         const caution = warnings.length ? `\n\nWarnings:\n${warnings.map(warning => `- ${oneLine(warning, 1500)}`).join("\n")}` : "";
         const report = typeof payload?.report === "string" && payload.report.trim() ? payload.report.trim() : res.text.trim() || "(no report)";
-        return { status: finalStatus, text: `${head}\n\n${report}${payload?.truncated ? `\n\n(report truncated; remote op result with to ${job.jobId} reads it again)` : ""}${note}${caution}${work ? `\n\n${work}` : ""}` };
+        return { status: finalStatus, text: `${head}\n\n${report}${payload?.truncated ? `\n\n(report truncated; remote op result with to ${job.jobId} reads it again)` : ""}${said}${note}${caution}${work ? `\n\n${work}` : ""}` };
     };
 
     const readStatus = async (job, signal) => {
