@@ -233,6 +233,8 @@ type Job struct {
 
 	Sync *jobSync `json:"sync,omitempty"`
 
+	// hostDown is what the answer to this job's launch says about hosts that did not answer.
+	hostDown          []hostDownInfo
 	Subagents         []subagentRecord `json:"subagents,omitempty"`
 	SubagentsRecorded bool             `json:"subagents_recorded,omitempty"`
 	SubagentsDropped  int              `json:"subagents_dropped,omitempty"`
@@ -257,6 +259,8 @@ type JobStore struct {
 
 	placeOnce sync.Once
 	place     *placer
+	skipsOnce sync.Once
+	skipped   *sessionHosts
 }
 
 const (
@@ -1229,9 +1233,16 @@ func registerTools(s *server.MCPServer) {
 			mcp.Properties(map[string]any{"from": map[string]any{"type": "string", "enum": []string{"working", "commit"}}, "land": map[string]any{"type": "string", "enum": []string{"auto", "branch"}}, "allow_large": map[string]any{"type": "boolean"}, "needs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "agent": map[string]any{"type": "object"}}),
 			func(schema map[string]any) { schema["additionalProperties"] = false },
 		),
+		mcp.WithString("host_down", mcp.Description("Runtime-owned; do not set. What the caller does with sync when a host does not answer: ask its user (the job is held) or skip the host for root_session_id. Omitted: the launch is refused.")),
 		callerModelPolicyOption,
 	)
 	s.AddTool(runTool, handleRun)
+	s.AddTool(mcp.NewTool("hosts",
+		mcp.WithDescription("Record what a session's user answered about a host that does not answer: skip it for that session, or try it again now. A held job that only skipped hosts could take fails."),
+		mcp.WithString("action", mcp.Required(), mcp.Enum("skip", "retry")),
+		mcp.WithString("machine", mcp.Required(), mcp.Description("Exact id from machines")),
+		mcp.WithString("caller_root_session_id", mcp.Description("Runtime-owned; do not set. The session the answer is for")),
+	), handleHosts)
 
 	s.AddTool(mcp.NewTool("capabilities",
 		mcp.WithDescription("Read which durable launch features this Supervisor supports for the calling caller: idempotency_key on run and schedule, and completion notices (notify_on_completion, completion_target). Use machines for launch targets."),
@@ -1512,6 +1523,8 @@ type jobSpec struct {
 	lease *gatewayLease
 	// placed is set for a launch whose host was chosen.
 	placed *placedLaunch
+	// HostDown says what the caller does about a host that does not answer.
+	HostDown string
 }
 
 func startJob(spec jobSpec) (*Job, error) {
@@ -2239,6 +2252,10 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		Caller:             callerFrom(ctx),
 		CallerModels:       callerModels,
 		Sync:               syncOptions,
+		HostDown:           getStringArg(args, "host_down", ""),
+	}
+	if spec.HostDown != "" && spec.HostDown != hostDownAsk && spec.HostDown != hostDownSkip {
+		return mcp.NewToolResultError(`host_down must be "ask" or "skip"`), nil
 	}
 	spec.applyAgent()
 	if idempotencyKey != "" {
@@ -2333,7 +2350,8 @@ func runReceipt(job *Job, replay bool, caller callerIdentity) (*mcp.CallToolResu
 	}
 	job.addExecutionMetadataLocked(respData)
 	job.mu.RUnlock()
-	job.addPlacement(respData, caller)
+	job.addHostAnswers(respData, caller)
+	job.addHostDown(respData, caller)
 
 	jsonBytes, err := json.Marshal(respData)
 	if err != nil {
@@ -2384,7 +2402,7 @@ func handleStatus(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	}
 	job.addExecutionMetadataLocked(respData)
 	job.mu.RUnlock()
-	job.addPlacement(respData, callerFrom(ctx))
+	job.addHostAnswers(respData, callerFrom(ctx))
 
 	if globalSchedules != nil {
 		var queued []map[string]any
@@ -2443,7 +2461,7 @@ func handleResult(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	}
 	job.addExecutionMetadataLocked(respData)
 	job.mu.RUnlock()
-	job.addPlacement(respData, callerFrom(ctx))
+	job.addHostAnswers(respData, callerFrom(ctx))
 	if truncated {
 		respData["truncated"] = true
 	}
@@ -2739,7 +2757,7 @@ func newHTTPMux(mcpHandler http.Handler) *http.ServeMux {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"name":"Supervisor","version":"1.0.0","tools":["run","machines","status","result","events","jobs","link","ack_capture","restore_capture","cancel","models","sessions","session","steer","message","schedule","agents","agent","prompt","subagents","checkouts"],"registry":"/api/agents/register"}`))
+		w.Write([]byte(`{"name":"Supervisor","version":"1.0.0","tools":["run","machines","status","result","events","jobs","link","ack_capture","restore_capture","cancel","models","sessions","session","steer","message","schedule","agents","agent","prompt","subagents","checkouts","hosts"],"registry":"/api/agents/register"}`))
 	})
 	return mux
 }

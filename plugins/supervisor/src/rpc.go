@@ -1558,6 +1558,8 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 		return nil, fmt.Errorf("job %s is paused until %s waiting for its provider quota to reset and continues automatically then; cancel it first to send this message to a fresh continuation instead", jobID, resumeAt.UTC().Format(time.RFC3339))
 	}
 	switch phase {
+	case syncWaiting:
+		return nil, fmt.Errorf("job %s is waiting for its host to answer; send the message again once status shows sync.phase working", jobID)
 	case syncPreparing:
 		return nil, fmt.Errorf("job %s is still preparing its checkout on the host; send the message again once status shows sync.phase working", jobID)
 	case syncSetup:

@@ -43,6 +43,9 @@ type remoteMachine struct {
 	Limits json.RawMessage `json:"limits,omitempty"`
 	Group  json.RawMessage `json:"group,omitempty"`
 	Tags   json.RawMessage `json:"tags,omitempty"`
+
+	// Via names the host this one is reached through, when ssh's own ProxyJump does not say.
+	Via string `json:"via,omitempty"`
 }
 
 func remoteMachinesFile() (string, error) {

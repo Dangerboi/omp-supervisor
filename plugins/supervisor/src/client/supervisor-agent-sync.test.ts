@@ -32,7 +32,8 @@ const connect = settings => writeFileSync(join(home, ".omp", "agent", "superviso
 const synced = { protocolVersion: 1, operations: { run: { allowed: true, ready: true, sync: true } } };
 const events = (status, extra = {}) => ({ job_id: "sub_s", status, stream_closed: true, has_more: false, reset: false, from_cursor: 0, next_cursor: 0, events: [], ...extra });
 
-async function harness(hub, { hook = false } = {}) {
+async function harness(hub, { hook = false, context = {} } = {}) {
+  const entries = [], session = { id: "sess-sync" };
   const calls = [], hooks = new Map(), tools = {}, jobs = [];
   const pi = {
     on: (event, fn) => hooks.set(event, fn), getSessionName: () => "sync", registerCommand() {},
@@ -40,7 +41,7 @@ async function harness(hub, { hook = false } = {}) {
     typebox: { Type: new Proxy({}, { get: () => (...args) => ({ args }) }) },
     getAllTools: () => [{ name: "read" }],
     pi: { settings: { getGlobalSettings: () => ({}), getProjectSettings: () => ({}) } },
-    sendUserMessage() {}, sendMessage() {}, appendEntry() {},
+    sendUserMessage() {}, sendMessage() {}, appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
   };
   globalThis.fetch = async (url, options = {}) => {
     if (!new URL(url).pathname.endsWith("/mcp")) return Response.json({ deliveries: [] });
@@ -55,14 +56,15 @@ async function harness(hub, { hook = false } = {}) {
   const ctx = {
     hasUI: true, cwd: "/test", isIdle: () => true,
     setTimeout: () => 0, setInterval: () => 0, clearTimer() {},
-    sessionManager: { getSessionId: () => "sess-sync", getEntries: () => [] },
+    sessionManager: { getSessionId: () => session.id, getEntries: () => entries },
     ui: { notify() {}, setWidget() {} },
     ...(hook ? { asyncJobs: { register: (_label, run) => jobs.push(run) } } : {}),
+    ...context,
   };
   await hooks.get("session_start")?.({}, ctx);
   const run = params => tools.remote.execute("call", params, undefined, undefined, ctx);
   const cron = params => tools.cron.execute("call", params, undefined, undefined, ctx);
-  return { calls, jobs, run, cron, sent: name => calls.filter(call => call.name === name).map(call => call.args) };
+  return { calls, jobs, run, cron, entries, session, ctx, sent: name => calls.filter(call => call.name === name).map(call => call.args) };
 }
 
 const hub = name => name === "capabilities" ? synced
@@ -184,4 +186,88 @@ test("the delivered result carries the warnings of the collection", async () => 
   await h.run({ op: "spawn", message: "task", sync: true });
   const text = await h.jobs[0]({ signal: new AbortController().signal, isShutdown: () => false, reportProgress() {} });
   expect(text).toContain("Warnings:\n- The agent left an unfinished rebase.\n- ovnfs was not used.");
+});
+
+// A hub whose launches find the named hosts down.
+const downHub = (hosts, phase = "waiting for host") => name => name === "capabilities" ? synced
+  : name === "events" ? events("running")
+  : name === "hosts" ? { machine: "box" }
+  : { job_id: "sub_s", status: "running", sync: { phase }, host_down: hosts() };
+const box = { machine: "box", reason: "no answer", via: ["bastion"] };
+function dialogs(answer) {
+  const asked = [];
+  return { asked, context: { ui: { notify() {}, setWidget() {}, select: (title, options, settings) => { asked.push({ title, options, settings }); return answer(); } } } };
+}
+const spawn = h => h.run({ op: "spawn", message: "task", sync: true });
+const settled = () => new Promise(done => setTimeout(done, 20));
+
+test("a host that is down is asked about once per host and session, naming the host it is behind", async () => {
+  let down = [box];
+  const ui = dialogs(async () => "Skip for this session");
+  const h = await harness(downHub(() => down), { context: ui.context });
+  const first = await spawn(h);
+  expect(first.content[0].text).toContain("box (reached through bastion) is not answering (no answer); the job waits for it.");
+  await spawn(h);
+  await settled();
+  expect(ui.asked.map(q => [q.title, q.options])).toEqual([["box (reached through bastion) is not answering. What now?", ["Retry", "Skip for this session"]]]);
+  expect(ui.asked[0].settings.timeout).toBeGreaterThan(0);
+  expect(h.sent("run").map(args => args.host_down)).toEqual(["ask", "ask"]);
+  expect(h.sent("hosts")).toEqual([{ action: "skip", machine: "box", caller_root_session_id: "sess-sync" }]);
+
+  down = [{ machine: "other", reason: "no answer" }];
+  await spawn(h);
+  h.session.id = "sess-two";
+  h.entries.length = 0;
+  down = [box];
+  await spawn(h);
+  await settled();
+  expect(ui.asked.length).toBe(3);
+  expect(h.sent("hosts").at(-1)).toEqual({ action: "skip", machine: "box", caller_root_session_id: "sess-two" });
+});
+
+test("a resumed session does not ask again, and retry is passed on", async () => {
+  const ui = dialogs(async () => "Retry");
+  const h = await harness(downHub(() => [box]), { context: ui.context });
+  await spawn(h);
+  await settled();
+  expect(h.sent("hosts")).toEqual([{ action: "retry", machine: "box", caller_root_session_id: "sess-sync" }]);
+  const again = await harness(downHub(() => [box]), { context: ui.context });
+  again.entries.push(...h.entries);
+  await spawn(again);
+  await settled();
+  expect(ui.asked.length).toBe(1);
+});
+
+test("an open question holds nothing up, and one left unanswered changes nothing", async () => {
+  let answer;
+  const ui = dialogs(() => new Promise(done => { answer = done; }));
+  const h = await harness(downHub(() => [box], "preparing"), { context: ui.context });
+  const res = await spawn(h);
+  expect(res.content[0].text).toContain("the job runs elsewhere.");
+  expect((await spawn(h)).isError).toBeUndefined();
+  await settled();
+  answer(undefined);
+  await settled();
+  expect(h.sent("hosts")).toEqual([]);
+});
+
+test.each([
+  ["a session without a user", { hasUI: false }, {}],
+  ["a subagent", { agent: { kind: "sub", id: "0-Task" } }, {}],
+  ["a Supervisor job's own session", {}, { OMP_SUPERVISOR_CHILD: "1" }],
+])("%s never asks: the host is skipped and reported", async (_who, context, env) => {
+  const before = { ...process.env };
+  Object.assign(process.env, env);
+  try {
+    const ui = dialogs(async () => "Retry");
+    const h = await harness(downHub(() => [{ ...box, skipped: true }], "preparing"), { context: { ...ui.context, ...context } });
+    const res = await spawn(h);
+    await settled();
+    expect(h.sent("run")[0].host_down).toBe("skip");
+    expect(res.content[0].text).toContain("box (reached through bastion) did not answer (no answer) and is skipped for this session.");
+    expect(ui.asked).toEqual([]);
+    expect(h.sent("hosts")).toEqual([]);
+  } finally {
+    if (before.OMP_SUPERVISOR_CHILD === undefined) delete process.env.OMP_SUPERVISOR_CHILD;
+  }
 });

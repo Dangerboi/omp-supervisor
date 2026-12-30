@@ -86,6 +86,9 @@ type jobSync struct {
 	Base      string `json:"base"`
 	RepoKey   string `json:"repo_key"`
 
+	// Held is set while the job waits for a host, and on one that ended before it got there.
+	Held *heldLaunch `json:"held,omitempty"`
+
 	// Placement is how the host was chosen; a continuation makes no choice and has none.
 	Placement *placement `json:"placement,omitempty"`
 
@@ -443,8 +446,10 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	}()
 	// Only the user's private entry turns a repository on, and nothing is read or asked before it does.
 	var hello *hostHello
+	var held *heldLaunch
+	var down []hostDownInfo
 	if placed != nil {
-		hello = placed.hello
+		hello, held, down = placed.hello, placed.held, placed.down
 	} else {
 		commonDir, err := repoCommonDir(ctx, cwd)
 		if err != nil {
@@ -453,8 +458,27 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		if err := repoEnabled(commonDir); err != nil {
 			return nil, err
 		}
+		session := sessionKey(spec.Caller, spec.RootSessionID)
+		if spec.canAnswer() && store.skips().has(session, spec.Machine) {
+			return nil, fmt.Errorf("%s is skipped for this session, since it did not answer earlier; nothing was started", spec.Machine)
+		}
 		if hello, err = probeHost(ctx, spec.Machine, remote); err != nil {
-			return nil, err
+			var unreachable *hostUnreachable
+			if !spec.canAnswer() || !errors.As(err, &unreachable) {
+				return nil, err
+			}
+			info, infoErr := downInfo(ctx, spec.Caller, spec.Machine, remote, hostText(err.Error()))
+			if infoErr != nil {
+				return nil, infoErr
+			}
+			if spec.HostDown == hostDownSkip {
+				if saveErr := store.skips().set(session, spec.Machine, true); saveErr != nil {
+					log.Printf("the skip of %s could not be saved: %v", spec.Machine, saveErr)
+				}
+				return nil, fmt.Errorf("%w. %s is skipped for this session from now on", err, spec.Machine)
+			}
+			down = []hostDownInfo{info}
+			held = &heldLaunch{Hosts: []string{spec.Machine}, Down: down}
 		}
 	}
 	hub, err := hubID()
@@ -462,13 +486,20 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		return nil, fmt.Errorf("cannot read this hub's id: %w", err)
 	}
 	agent := spec.Sync.agent
-	if agent != nil && !slices.Contains(hello.Features, "agent") {
+	if held == nil && agent != nil && !slices.Contains(hello.Features, "agent") {
 		return nil, oldLauncher(spec.Machine, remote)
 	}
 	// Before anything of the repository is read: a host that cannot run the model gets no snapshot.
-	access, lease, modelWarnings, err := chooseModelAccess(ctx, remote, spec.Machine, job.ID, want)
-	if err != nil {
-		return nil, err
+	// A held job's host is asked when it answers.
+	var access *modelAccess
+	var lease *gatewayLease
+	var modelWarnings []string
+	if held == nil {
+		if access, lease, modelWarnings, err = chooseModelAccess(ctx, remote, spec.Machine, job.ID, want); err != nil {
+			return nil, err
+		}
+	} else {
+		hello = &hostHello{}
 	}
 	started := false
 	defer func() {
@@ -530,14 +561,30 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	}
 	job.reportAccessModel(access)
 	spec.lease = lease
+	job.hostDown = down
+	if held != nil {
+		held.RawModel, held.Thinking, held.Fallback, held.CallerModels = spec.RawModel, spec.Thinking, spec.Fallback, spec.CallerModels
+		held.HostCopies = config.HostCopies
+		held.Setups, held.Checks = map[string]string{}, map[string]string{}
+		for _, platform := range heldPlatforms {
+			commands, err := loadRepoConfig(ctx, snap, platform)
+			if err != nil {
+				return nil, err
+			}
+			held.Setups[platform], held.Checks[platform] = commands.Setup, commands.Check
+		}
+		job.Sync.Phase, job.Sync.Held = syncWaiting, held
+	}
 	job.captureDone = make(chan struct{})
 	if limit > 0 {
 		job.Deadline = job.StartTime.Add(limit)
 	}
 	if placed != nil {
-		job.Sync.Placement = &placed.chosen
-		// Before the job is counted, so that no other choice counts it twice.
-		placed.slot.attach(job.ID)
+		if held == nil {
+			job.Sync.Placement = &placed.chosen
+			// Before the job is counted, so that no other choice counts it twice.
+			placed.slot.attach(job.ID)
+		}
 		spec.placed = nil
 	}
 	store.add(job)
@@ -550,6 +597,12 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	if err := snap.keep(context.Background()); err != nil {
 		close(launched)
 		store.settlePrepare(job, fmt.Errorf("the snapshot could not be stored: %w", err))
+		return job, nil
+	}
+	if held != nil {
+		close(launched)
+		cancel()
+		store.holdSync(job)
 		return job, nil
 	}
 	goSync(func() { store.prepareSync(prepareCtx, job, spec, remote, launched) })
@@ -771,7 +824,7 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 		j.deadlineTimer.Stop()
 		j.deadlineTimer = nil
 	}
-	preparing := st.Phase == syncPreparing
+	preparing := st.Phase == syncPreparing || st.Phase == syncWaiting
 	// No omp of this checkout's first job was started, so the id the hub picked names no session.
 	if (preparing || st.Phase == syncSetup) && st.CheckoutID == j.ID {
 		j.SessionID = ""
@@ -1191,6 +1244,8 @@ func (s *JobStore) discardSync(j *Job) {
 	defer cancel()
 	j.mu.RLock()
 	id, machine, root := j.ID, j.Machine, j.Sync.Root
+	// A held job never sent anything to a host.
+	sent := j.Sync.Held == nil
 	hasAgent := j.Sync.Agent != nil
 	j.mu.RUnlock()
 	if hasAgent {
@@ -1199,7 +1254,11 @@ func (s *JobStore) discardSync(j *Job) {
 	if err := dropSnapshot(ctx, root, id); err != nil {
 		log.Printf("job %s: the snapshot refs could not be removed: %v", id, err)
 	}
-	target, err := resolveRemoteMachine(machine)
+	var target *remoteMachine
+	var err error
+	if sent {
+		target, err = resolveRemoteMachine(machine)
+	}
 	if err == nil && target != nil {
 		err = waitWhileBusy(ctx, time.Minute, func() error { return hostSyncRemove(ctx, target, id) })
 	}
@@ -1372,6 +1431,9 @@ func (s *JobStore) resumeSyncJobs() {
 		case j.Status != "running":
 		case j.Sync.Pending != nil:
 			goSync(func() { s.finishSync(j) })
+		case j.Sync.Phase == syncWaiting:
+			s.armDeadlineLocked(j)
+			goSync(func() { s.holdSync(j) })
 		default:
 			s.armDeadlineLocked(j)
 			if !j.quotaPausedLocked() {

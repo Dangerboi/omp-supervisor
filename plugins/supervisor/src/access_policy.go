@@ -121,7 +121,7 @@ func (m *machinePolicy) UnmarshalJSON(data []byte) error {
 
 var supervisorToolNames = []string{
 	"run", "capabilities", "machines", "status", "events", "jobs", "result", "cancel", "extend", "models", "sessions", "session",
-	"steer", "message", "schedule", "cron", "agents", "agent", "prompt", "ack_capture", "restore_capture", "link", "subagents", "checkouts",
+	"steer", "message", "schedule", "cron", "agents", "agent", "prompt", "ack_capture", "restore_capture", "link", "subagents", "checkouts", "hosts",
 }
 
 // opActions are the tools whose actions policy.json can allow one by one, as <tool>:<action>. Without an action each lists.
@@ -336,6 +336,10 @@ func (r *callerRule) allowsOp(tool string, args map[string]any) bool {
 		return true
 	}
 
+	// What the user answers about a host is part of launching.
+	if tool == "hosts" && r.allowsOp("run", nil) {
+		return true
+	}
 	if tool == "capabilities" && (r.allowsOp("run", nil) || r.allowsOp("schedule", nil)) {
 		return true
 	}

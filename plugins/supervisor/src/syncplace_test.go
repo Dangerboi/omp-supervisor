@@ -62,10 +62,12 @@ func newPlaceEnv(t *testing.T) *placeEnv {
 	}
 	e.private = entries
 
-	dispatch := fmt.Sprintf(`while [ "$1" != "--" ]; do shift; done
+	// ssh -G, which only reads the config, answers what a test wrote to the file "config".
+	dispatch := fmt.Sprintf(`[ "$1" = -G ] && { cat %s 2>/dev/null; exit 0; }
+while [ "$1" != "--" ]; do shift; done
 [ "$2" = %s ] && exec %s "$@"
 exec %s/"$2"
-`, shellQuote(e.host.Alias), shellQuote(filepath.Join(e.host.Dir, "ssh")), shellQuote(e.bin))
+`, shellQuote(filepath.Join(e.bin, "config")), shellQuote(e.host.Alias), shellQuote(filepath.Join(e.host.Dir, "ssh")), shellQuote(e.bin))
 	installFakeSSH(t, t.TempDir(), dispatch)
 
 	e.script(filepath.Join(e.host.Dir, "ssh.real"), e.host.Home, "anthropic/claude-haiku-5-5", placeModel)

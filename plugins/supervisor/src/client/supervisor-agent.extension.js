@@ -876,6 +876,49 @@ function syncLine(sync, jobId) {
     return `Its work is on branch ${sync.branch}${diff}.${beside}`;
 }
 
+const HOST_ASKED_ENTRY = "supervisor-host-asked";
+// An unanswered question changes nothing: a held job goes on waiting until its deadline.
+const HOST_QUESTION_TIMEOUT_MS = 10 * 60 * 1000;
+const HOST_RETRY = "Retry";
+const HOST_SKIP = "Skip for this session";
+
+const hostName = host => `${host.machine}${Array.isArray(host.via) && host.via.length ? ` (reached through ${host.via.join(", ")})` : ""}`;
+
+// Asks the user once per host and session what to do about one that does not answer. A subagent, a
+// Supervisor job's own session and a session without a user never ask: the hub skips the host for them.
+function createHostQuestions(pi) {
+    const asked = new Set();
+    let queue = Promise.resolve();
+    const attended = ctx => Boolean(ctx?.hasUI) && ctx.agent?.kind !== "sub" && !process.env.OMP_SUPERVISOR_CHILD && typeof ctx.ui?.select === "function";
+    const ask = async (ctx, sessionId, host) => {
+        const choice = await ctx.ui.select(`${hostName(host)} is not answering. What now?`, [HOST_RETRY, HOST_SKIP], { timeout: HOST_QUESTION_TIMEOUT_MS });
+        if (choice !== HOST_RETRY && choice !== HOST_SKIP) return;
+        const res = await callSupervisorTool(resolveEndpoint(), "hosts", { action: choice === HOST_SKIP ? "skip" : "retry", machine: host.machine, caller_root_session_id: sessionId });
+        if (!res.ok) ctx.ui.notify?.(`The Supervisor did not take the answer about ${host.machine}: ${res.error}`, "warning");
+    };
+    return {
+        mode: ctx => (attended(ctx) ? "ask" : "skip"),
+        // Returns the sentences for the tool result, and opens the questions without waiting for them.
+        report(ctx, sessionId, hosts, held) {
+            if (!Array.isArray(hosts)) return "";
+            return hosts.map(host => {
+                const why = host.reason ? ` (${oneLine(host.reason, 300)})` : "";
+                if (host.skipped || !attended(ctx)) return `\n${hostName(host)} did not answer${why} and is skipped for this session.`;
+                const known = asked.has(`${sessionId}\0${host.machine}`) || (ctx.sessionManager.getEntries?.() ?? [])
+                    .some(entry => entry.type === "custom" && entry.customType === HOST_ASKED_ENTRY && entry.data?.machine === host.machine);
+                if (!known) {
+                    asked.add(`${sessionId}\0${host.machine}`);
+                    try {
+                        pi.appendEntry(HOST_ASKED_ENTRY, { machine: host.machine });
+                    } catch { }
+                    queue = queue.then(() => ask(ctx, sessionId, host)).catch(() => { });
+                }
+                return `\n${hostName(host)} is not answering${why}; ${held ? "the job waits for it" : "the job runs elsewhere"}.`;
+            }).join("");
+        },
+    };
+}
+
 function createJobTracker(pi) {
     let ctx;
     let timer;
@@ -1433,7 +1476,7 @@ function onHubMachine(endpoint) {
     return sameOrigin(endpoint.mcpUrl, endpoint.url) || (URL.canParse(endpoint.mcpUrl) && isLoopbackHost(new URL(endpoint.mcpUrl).hostname));
 }
 
-function createRemoteTool(pi, tracker, identity) {
+function createRemoteTool(pi, tracker, identity, hostQuestions) {
     const { Type } = pi.typebox;
     const ops = ["spawn", "status", "result", "cancel", "steer", "message", "schedule", "extend", "events", "jobs", "machines", "models", "list", "agent", "prompt", "sessions", "session", "link", "subagents", "checkouts"];
     const str = description => Type.Optional(Type.String({ description }));
@@ -1606,6 +1649,7 @@ function createRemoteTool(pi, tracker, identity) {
                     ["parent_session_id", parentSessionId], ["root_session_id", parentSessionId], ["parent_agent_id", ctx.agent?.id || "Main"], ["parent_tool_call_id", toolCallId],
                     ["tools", params.tools], ["max_cost", params.maxCost], ["caller_model_policy", ompCallerModelPolicy(ctx)],
                     ["secondary_parents", params.parents ?? params.secondaryParents], ["options", params.options], ...durable.pairs,
+                    ["host_down", sync ? hostQuestions.mode(ctx) : undefined],
                 ]);
                 // With sync the hub scans the files and may start a model gateway before it answers.
                 if (sync) onUpdate?.({ content: [{ type: "text", text: `Starting ${name}${args.machine ? ` on ${args.machine === "auto" ? "a host the hub picks" : args.machine}` : ""}: the hub is taking and checking a snapshot of your repo, which can take several minutes.` }], details: { op } });
@@ -1641,7 +1685,7 @@ function createRemoteTool(pi, tracker, identity) {
                 const summary = `${verb} ${job.name || name} as ${jobId}${machine ? ` on ${machine}` : ""} (status ${receipt.status || "running"}${phase ? `, ${phase}` : ""}${model ? `, model ${model}` : ""}).`;
                 const warned = [...(agent?.warnings ?? []), ...(receipt.sync?.warnings ?? [])];
                 const warnings = warned.length ? `\nWarnings: ${warned.join("; ")}` : "";
-                return { content: [{ type: "text", text: `${summary}${placementText(receipt.placement)}${warnings}\n${next}` }], details: { op, jobId, name: job.name || name, machine, status: receipt.status, model, agentId: job.agentId, ...(replay ? { idempotentReplay: true } : {}), payload: receipt } };
+                return { content: [{ type: "text", text: `${summary}${placementText(receipt.placement)}${hostQuestions.report(ctx, parentSessionId, receipt.host_down, receipt.sync?.phase === "waiting for host")}${warnings}\n${next}` }], details: { op, jobId, name: job.name || name, machine, status: receipt.status, model, agentId: job.agentId, ...(replay ? { idempotentReplay: true } : {}), payload: receipt } };
             }
             if (op === "list") {
                 return call("agents", pick([["machine", params.machineFilter], ["limit", params.limit], ["query", params.query], ["include_grok", params.includeGrok === true ? true : undefined]]), params, signal);
@@ -2091,7 +2135,7 @@ async function targetAdd(tokens, endpoint) {
         ...(factoryComputer ? { factoryComputer } : {}),
         ...(sshOptions.length ? { sshOptions } : {}),
         ...(previous.maxCommands ? { maxCommands: previous.maxCommands } : {}),
-        ...Object.fromEntries(["limits", "group", "tags"].filter(key => previous[key] !== undefined).map(key => [key, previous[key]])),
+        ...Object.fromEntries(["limits", "group", "tags", "via"].filter(key => previous[key] !== undefined).map(key => [key, previous[key]])),
         home: toPosix(probe.home),
         ...(previous.default === true ? { default: true } : {}),
     };
@@ -2409,6 +2453,7 @@ export default function supervisorAgent(pi) {
     ompSupervisorMcpUrl = () => readOmpSupervisorMcpUrl(pi);
     ompCallerModelPolicy = ctx => readCallerModelPolicy(pi, ctx);
     const tracker = createJobTracker(pi);
+    const hostQuestions = createHostQuestions(pi);
     let cronOwner = "not registered yet";
     const registerCronTool = () => {
         pi.registerTool(createCronTool(pi));
@@ -2438,7 +2483,7 @@ export default function supervisorAgent(pi) {
             remoteOwner = "native";
             return;
         }
-        pi.registerTool(createRemoteTool(pi, tracker, () => selfIdentity()));
+        pi.registerTool(createRemoteTool(pi, tracker, () => selfIdentity(), hostQuestions));
         remoteOwner = "plugin";
     };
     const pluginTracks = () => remoteOwner === "plugin";
