@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"log"
 	"maps"
 	"os"
 	"slices"
@@ -36,6 +35,10 @@ type spawnPlace struct {
 	// Machine is "" for a spawn that stays on this machine.
 	Machine string `json:"machine"`
 	Slot    string `json:"slot,omitempty"`
+	// Ask says that the spawn may leave, so the call is to be made again with ask_hosts.
+	Ask bool `json:"ask,omitempty"`
+	// Reason says why a spawn that should leave stays. One with none of these has nothing that has it leave.
+	Reason string `json:"reason,omitempty"`
 }
 
 type placeAsk struct {
@@ -51,10 +54,6 @@ type placeAsk struct {
 
 type placeAnswer struct {
 	Spawns []spawnPlace `json:"spawns"`
-	// AskHosts says that a spawn may leave, so the call is to be made again with ask_hosts.
-	AskHosts bool `json:"ask_hosts,omitempty"`
-	// Reason says why every spawn stays here, when the hosts were not the question.
-	Reason string `json:"reason,omitempty"`
 }
 
 func handlePlace(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -91,8 +90,20 @@ func handlePlace(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 // Hosts are only asked when a spawn may leave and the caller said it waits.
 func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, error) {
 	answer := placeAnswer{Spawns: make([]spawnPlace, len(ask.spawns))}
-	stay := func(format string, args ...any) (placeAnswer, error) {
-		answer.Reason = fmt.Sprintf(format, args...)
+	var moving []int
+	stay := func(reason string) (placeAnswer, error) {
+		for _, i := range moving {
+			answer.Spawns[i].Reason = reason
+		}
+		return answer, nil
+	}
+	// The repository keeps every spawn here. Only a caller that was told a spawn may leave hears why.
+	kept := func(reason string) (placeAnswer, error) {
+		if ask.askHosts {
+			for i := range answer.Spawns {
+				answer.Spawns[i].Reason = reason
+			}
+		}
 		return answer, nil
 	}
 	if err := checkSyncAccess(ask.caller); err != nil {
@@ -115,17 +126,17 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 		mode = private.offload
 	}
 	if mode == offloadOnRequest {
-		return stay(`"offload" is "on_request"`)
+		return kept(`"offload" is "on_request"`)
 	}
 	// The plugin asks for every task here, so a repository whose config keeps work away answers
 	// before any host or load is asked. A config that cannot be read is told only when it matters.
 	const landsOnBranch = `"land" is "branch", so no work may reach the folder`
 	if private.keepsFromLanding() {
-		return stay(landsOnBranch)
+		return kept(landsOnBranch)
 	}
 	repo, commonRoot, repoErr := placeConfig(ctx, cwd, commonDir, private)
 	if repoErr == nil && repo.Land == landBranch {
-		return stay(landsOnBranch)
+		return kept(landsOnBranch)
 	}
 	pool, err := loadHostPool(ask.caller)
 	if err != nil {
@@ -136,7 +147,6 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	here := localMachineName()
 	// Also for spawns that stay: CPU only counts once it has been measured for a while.
 	p.sample(pool.all)
-	var moving []int
 	if mode == offloadRemoteFirst {
 		for i := range ask.spawns {
 			moving = append(moving, i)
@@ -174,7 +184,9 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 		return answer, repoErr
 	}
 	if !ask.askHosts {
-		answer.AskHosts = true
+		for _, i := range moving {
+			answer.Spawns[i].Ask = true
+		}
 		return answer, nil
 	}
 	needs := repo.Needs
@@ -229,12 +241,13 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	if broken != nil {
 		return answer, broken
 	}
+	view := viewFor(ask.caller)
 	for _, i := range moving {
 		slot, cancel := context.WithTimeout(context.Background(), placeSlotLife)
 		chosen, reserved := p.slots.reserve(slot, placementRequest{Needs: needs}, candidates[ask.spawns[i]], config.groups, s.runningAgents, time.Now())
 		if reserved == nil {
 			cancel()
-			log.Printf("place: no host takes a spawn: %v", noHostFits(chosen))
+			answer.Spawns[i].Reason = view.clean("no host fits: " + chosen.whyLeftOut())
 			continue
 		}
 		answer.Spawns[i] = spawnPlace{Machine: chosen.Machine, Slot: p.offer(reserved, cancel)}

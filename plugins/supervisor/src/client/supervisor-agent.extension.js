@@ -1647,11 +1647,8 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         return count;
     };
 
-    const staysBecause = (signal, error) => {
-        if (!signal.aborted) pi.logger?.warn?.("Supervisor offload failed; the spawns stay here", { error });
-    };
-
-    // The hub answers at once when nothing has to leave, and says when it has to ask the hosts.
+    // One entry per eligible spawn: the host it goes to, or why it stays. An entry with neither has no reason to leave.
+    // The hub answers at once when nothing has to leave, and marks the spawns it has to ask the hosts for.
     const place = async (ctx, callId, eligible, sessionId, deadline, signal) => {
         await loadAgentRegistry();
         const args = {
@@ -1660,34 +1657,34 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         };
         const ask = async (more, limit) => {
             const timeoutMs = Math.min(limit, deadline - Date.now());
-            if (signal.aborted || timeoutMs <= 0) return undefined;
+            if (signal.aborted || timeoutMs <= 0) return "the time omp gives the launch was used up before the hub was asked";
             const res = await callSupervisorTool(resolveEndpoint(), "place", { ...args, ...more }, { timeoutMs, signal });
-            if (!res.ok) staysBecause(signal, res.error);
-            return res.ok ? parseRecord(res.text) : undefined;
+            if (!res.ok) return res.error;
+            const spawns = parseRecord(res.text)?.spawns;
+            return Array.isArray(spawns) && spawns.length === eligible.length ? spawns : "the hub did not answer for each spawn";
         };
-        let answer = await ask({}, PLACE_TIMEOUT_MS);
-        if (answer?.ask_hosts) {
-            answer = await ask({ ask_hosts: true }, PLACE_ASK_TIMEOUT_MS);
-            if (answer?.reason) staysBecause(signal, answer.reason);
-        }
-        return Array.isArray(answer?.spawns) && answer.spawns.length === eligible.length ? answer.spawns : [];
+        const first = await ask({}, PLACE_TIMEOUT_MS);
+        if (typeof first === "string") return eligible.map(() => ({ reason: first }));
+        if (!first.some(spawn => spawn.ask)) return first;
+        const second = await ask({ ask_hosts: true }, PLACE_ASK_TIMEOUT_MS);
+        return typeof second === "string" ? first.map(spawn => spawn.ask ? { reason: second } : spawn) : second;
     };
 
     // Asks the hub to start one spawn. Without a clear yes, or after Esc, the launch is given up by its
-    // key, so the hub cancels what it starts, and the spawn stays here.
+    // key, so the hub cancels what it starts, and the reason the spawn stays is returned.
     const run = async (ctx, event, { item, definition }, target, position, sessionId, deadline, signal) => {
         const cwd = path.resolve(ctx.cwd || process.cwd());
         const key = `offload:${createHash("sha256").update(JSON.stringify([sessionId, cwd, event.toolCallId, position])).digest("hex")}`;
         const caller = { caller_session_id: sessionId, caller_root_session_id: sessionId };
         const giveUp = () => callSupervisorTool(resolveEndpoint(), "cancel", { idempotency_key: key, ...caller }, { timeoutMs: REVOKE_TIMEOUT_MS });
-        if (signal.aborted) return undefined;
+        if (signal.aborted) return {};
         const answered = callSupervisorTool(resolveEndpoint(), "run", {
             ...launchArgs(ctx, event.toolCallId, sessionId, {
                 prompt: [event.input.context, item.task].filter(Boolean).join("\n\n"), title: supervisorAgentName(item.name, item.task),
                 machine: target.machine, cwd, sync: { land: "apply", attached: true, slot: target.slot, agent: definition },
             }),
             idempotency_key: key,
-        }, { timeoutMs: SYNC_SPAWN_TIMEOUT_MS });
+        }, { timeoutMs: SYNC_SPAWN_TIMEOUT_MS }).catch(error => ({ ok: false, error: errorMessage(error) }));
         let timer, stop;
         const res = await Promise.race([answered, new Promise(resolve => {
             timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
@@ -1698,9 +1695,8 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         signal.removeEventListener("abort", stop);
         const receipt = res?.ok ? parseRecord(res.text) : undefined;
         if (signal.aborted || !String(receipt?.job_id || "").startsWith("sub_")) {
-            staysBecause(signal, res ? res.error || "the hub named no job" : "the launch took longer than omp waits");
             await giveUp();
-            return undefined;
+            return { host: target.machine, reason: res ? res.error || "the hub named no job" : "the launch took longer than omp waits" };
         }
         return { item, target, receipt, giveUp };
     };
@@ -1717,13 +1713,16 @@ function createTaskOffload(pi, tracker, pluginTracks) {
 
     const move = async (ctx, event, spawns, eligible, sessionId, deadline, signal, entry) => {
         const places = await place(ctx, event.toolCallId, eligible, sessionId, deadline, signal);
-        const accepted = (await Promise.all(places.map((target, i) => target?.machine && target.slot
-            ? run(ctx, event, eligible[i], target, i, sessionId, deadline, signal).catch(() => undefined)
-            : undefined))).filter(Boolean);
+        const launches = await Promise.all(places.map((target, i) => target.machine && target.slot
+            ? run(ctx, event, eligible[i], target, i, sessionId, deadline, signal).catch(error => ({ host: target.machine, reason: errorMessage(error) }))
+            : { reason: target.reason }));
+        const accepted = launches.filter(launch => launch.receipt);
         if (signal.aborted) {
             await Promise.all(accepted.map(launch => launch.giveUp()));
             return {};
         }
+        const stayed = launches.flatMap(({ host, reason }, i) => reason ? [{ spawn: supervisorAgentName(eligible[i].item.name, eligible[i].item.task), host, reason }] : []);
+        if (stayed.length) pi.logger?.warn?.("Supervisor offload failed; spawns stay here", { spawns: stayed });
         const started = await Promise.all(accepted.map(launch => adopt(ctx, event, launch, sessionId)));
         entry.jobs.push(...started.map(({ job }) => job));
         if (!started.length) return {};

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -245,14 +246,50 @@ func placedOn(out map[string]any) string {
 	return strings.Join(machines, ",")
 }
 
+// asks says whether place marked a spawn to be asked about again.
+func asks(out map[string]any) bool {
+	return slices.ContainsFunc(out["spawns"].([]any), func(spawn any) bool { return spawn.(map[string]any)["ask"] == true })
+}
+
+// reasons is each spawn's reason to stay, "|" between them.
+func reasons(out map[string]any) string {
+	var all []string
+	for _, item := range out["spawns"].([]any) {
+		reason, _ := item.(map[string]any)["reason"].(string)
+		all = append(all, reason)
+	}
+	return strings.Join(all, "|")
+}
+
+func TestPlaceSaysWhyASpawnThatShouldLeaveStays(t *testing.T) {
+	e := newOffloadEnv(t)
+	// The first spawn has room here, so only the second is one that should leave.
+	delete(e.machines, e.host.Alias)
+	e.save()
+	if got := reasons(e.askHosts(true, "", "")); got != "|machines.json has no SSH omp host" {
+		t.Fatalf("%q", got)
+	}
+	e.addHost("secret-host", map[string]any{"policy": hidden()})
+	e.addHost("jumping", nil)
+	e.write(filepath.Join(e.bin, "jumping"), "echo 'ssh: connect to host secret-host port 22: refused' >&2; exit 255\n")
+	got := reasons(e.askHosts(true, "", ""))
+	if !strings.HasPrefix(got, "|no host fits: jumping: unreachable:") || !strings.Contains(got, "another host") || strings.Contains(got, "secret-host") {
+		t.Fatalf("%q", got)
+	}
+	e.setEntry(map[string]any{"offload": "on_request"})
+	if got := reasons(e.askHosts(false, "")); got != "" {
+		t.Fatalf("%q", got)
+	}
+}
+
 func TestPlaceAsksNoHostUntilTheCallerSaysItWaits(t *testing.T) {
 	e := newOffloadEnv(t)
 	e.setEntry(map[string]any{"offload": "remote_first"})
-	if out := e.askHosts(false, ""); out["ask_hosts"] != true || placedOn(out) != "" || e.ops("hello") != 0 {
+	if out := e.askHosts(false, ""); !asks(out) || placedOn(out) != "" || e.ops("hello") != 0 {
 		t.Fatalf("%v, %d hellos", out, e.ops("hello"))
 	}
 	e.setEntry(nil)
-	if out := e.askHosts(false, ""); out["ask_hosts"] == true || placedOn(out) != "" {
+	if out := e.askHosts(false, ""); asks(out) || placedOn(out) != "" {
 		t.Fatalf("a spawn with room here: %v", out)
 	}
 }
@@ -298,7 +335,7 @@ func TestCommittedLandBranchKeepsSpawnsHereAndRefusesApply(t *testing.T) {
 	writeRepoFile(t, e.repo, ".omp-supervisor.json", `{"land": "branch"}`)
 	commitAll(t, e.repo, "config")
 	out := e.askHosts(true, "")
-	if placedOn(out) != "" || !strings.Contains(out["reason"].(string), `"land" is "branch"`) || e.ops("hello") != 0 {
+	if placedOn(out) != "" || !strings.Contains(reasons(out), `"land" is "branch"`) || e.ops("hello") != 0 {
 		t.Fatalf("%v", out)
 	}
 	if res, run := callTool(t, handleRun, e.applyArgs("never")); !res.IsError || !strings.Contains(run["__error_text"].(string), `"land" is "branch"`) {

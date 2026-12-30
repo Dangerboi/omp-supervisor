@@ -207,15 +207,44 @@ test("a call whose spawns all moved is answered with their ids, and a repeat sta
   expect(h.sent("run")).toHaveLength(6);
 });
 
-test("why the hub placed nothing is in omp's log", async () => {
-  const h = await harness(name => name === "place" ? { isError: "repos.json: unknown key offlod" } : {});
-  await unchanged(h);
-  expect(h.warnings.join()).toMatch(/Supervisor offload failed.*unknown key offlod/);
+const asked = { spawns: [{ ask: true }, { ask: true }, here] };
+const placedAll = [there(1), there(2), there(3)];
+const hang = () => new Promise<never>(() => {});
+const short = { "extensionHandlers.toolCallTimeoutMs": 3300 };
+const allThree = ["One", "Two", "Three"];
+const unnamedAgent = { agent: { kind: "main", get id(): string { throw new Error("no agent id"); } } };
 
-  const late = await harness((name, args) => name === "place" ? { spawns: [{}, {}, {}], ...args.ask_hosts ? { reason: "the hosts did not answer in time" } : { ask_hosts: true, reason: "asking" } } : {});
-  await unchanged(late);
-  expect(late.warnings).toHaveLength(1);
-  expect(late.warnings[0]).toContain("did not answer in time");
+test.each([
+  ["the hub fails", { hub: (name: string) => name === "place" ? { isError: "repos.json: unknown key offlod" } : {} }, allThree, "unknown key offlod"],
+  ["the hub answers late", { hub: (name: string, args: any) => name !== "place" ? {} : args.ask_hosts ? hang() : asked, settings: short }, ["One", "Two"], "timed out"],
+  ["the hub answers for too few spawns", { hub: hubPlacing([here]) }, allThree, "did not answer for each spawn"],
+  ["the hub answers without spawns", { hub: () => ({}) }, allThree, "did not answer for each spawn"],
+  ["the time is used up before the hub is asked", { hub: hubPlacing(placedAll), settings: { "extensionHandlers.toolCallTimeoutMs": 3050 }, context: { sessionManager: { getSessionId: () => "sess-offload", getEntries: () => [], ensureOnDisk: () => Bun.sleep(80) } } }, allThree, "used up before the hub was asked"],
+  ["no host fits", { hub: (name: string, args: any) => name !== "place" ? {} : args.ask_hosts ? { spawns: [{ reason: "no host fits: box: full" }, { reason: "no host fits: box: full" }, here] } : asked }, ["One", "Two"], "box: full"],
+  ["one launch of a batch is refused", { hub: hubPlacing(placedAll, (name, args) => name === "run" && args.title === "Two" ? { isError: "secrets found in 1 file" } : undefined) }, ["Two"], "secrets found in 1 file"],
+  ["a launch is too slow", { hub: hubPlacing(placedAll, (name, args) => name === "run" && args.title === "Two" ? hang() : undefined), settings: short }, ["Two"], "took longer than omp waits"],
+  ["a launch throws", { hub: hubPlacing(placedAll), context: unnamedAgent }, allThree, "no agent id"],
+  ["a launch is answered without a job", { hub: hubPlacing(placedAll, (name, args) => name === "run" && args.title === "Two" ? { status: "running" } : undefined) }, ["Two"], "the hub named no job"],
+] as const)("when %s, one line in omp's log names each spawn that stays and why", async (_, { hub, ...options }: any, stayed, reason) => {
+  const h = await harness(hub, options);
+  await h.task(batch());
+  expect(h.warnings).toHaveLength(1);
+  expect(h.warnings[0]).toStartWith("Supervisor offload failed");
+  const logged = JSON.parse(h.warnings[0].slice(h.warnings[0].indexOf("{"))).spawns;
+  expect(logged.map((entry: any) => entry.spawn)).toEqual(stayed);
+  for (const entry of logged) expect(entry.reason).toContain(reason);
+});
+
+test.each([
+  ["this machine has room", { spawns: [here, here, here] }, true],
+  ["the hosts were asked and this machine has room again", undefined, true],
+  ["the repo moves only on request", { spawns: [here, here, here] }, true],
+  ["the feature is off", { spawns: placedAll }, false],
+] as const)("nothing is logged when %s", async (_, placed, enabled) => {
+  configure({ enabled });
+  const h = await harness((name, args) => name !== "place" ? {} : placed ?? (args.ask_hosts ? { spawns: [here, here, here] } : asked));
+  await unchanged(h);
+  expect(h.warnings).toEqual([]);
 });
 
 test("a launch the hub refuses leaves the spawn in the call", async () => {
@@ -274,6 +303,7 @@ test("Esc before the hosts are asked, before the launch or after it leaves nothi
     expect({ at, place: h.sent("place").length, run: h.sent("run").length, started: h.started.length })
       .toEqual({ at, place: at === "definition" ? 0 : 1, run: at === "run" ? 1 : 0, started: 0 });
     expect(h.sent("cancel").map(args => args.idempotency_key)).toEqual(h.sent("run").map(args => args.idempotency_key));
+    expect(h.warnings).toEqual([]);
   }
 });
 
@@ -313,7 +343,7 @@ test("of two identical calls at once only the first launches", async () => {
 
 test("hosts are asked with more time only when the hub says a spawn may leave", async () => {
   const h = await harness(hubPlacing([], (name, args) => name !== "place" ? undefined
-    : args.ask_hosts ? Bun.sleep(3400).then(() => ({ spawns: [there()] })) : { spawns: [here], ask_hosts: true }));
+    : args.ask_hosts ? Bun.sleep(3400).then(() => ({ spawns: [there()] })) : { spawns: [{ ask: true }] }));
   const { answer } = await h.task(batch({ name: "One", agent: "task", task: "w", solutionSpace: "x" }));
   expect(h.sent("place").map(args => args.ask_hosts)).toEqual([undefined, true]);
   expect(answer.block).toBe(true);

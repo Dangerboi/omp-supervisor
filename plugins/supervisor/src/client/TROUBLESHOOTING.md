@@ -113,13 +113,18 @@ To run on a host regardless, name it as `machine`.
 
 ### `task` subagents do not move to another host
 
-The plugin says nothing when a spawn stays. Compare the call with [when a spawn moves](../../../../README.md#subagents-on-other-hosts), then check:
+The chat says nothing when a spawn stays. Compare the call with [when a spawn moves](../../../../README.md#subagents-on-other-hosts), then check:
 
 - **The repo:** `/supervisor repo show` prints whether `sync` is on and the `offload` mode.
-- **A broken or refused config, or a hub that does not answer:** `omp`'s log has `Supervisor offload failed` with the error. Fix the file it names, or start the hub.
-- **The machines:** `remote` op `machines` shows each machine's count and limits. At least one must be an SSH `omp` host.
-- **No host was chosen:** the hub's log says what kept each host out, `omp`'s log whether the hosts answered or refused the launch. A first call after a quiet time can miss a slow host; the next one has its answer.
-- **A slow launch:** a large repo can take longer than `omp`'s handler limit for its snapshot and secret scan. Raise `extensionHandlers.toolCallTimeoutMs`.
+- **The log:** when a spawn that should have moved stays, `omp`'s log has `Supervisor offload failed` with each such spawn's name, the host if a launch on it failed, and the reason:
+  - a config the hub names (`repos.json`, `machines.json`, the repo's config): fix that file.
+  - `unreachable`, `Supervisor place timed out`, `HTTP 401`: start the hub, or set its token.
+  - `machines.json has no SSH omp host`: add one; `remote` op `machines` lists what there is.
+  - `no host fits: ...`: each host's own reason follows. Free agents or memory on it, add the missing need or model login, or fix its SSH connection.
+  - `the hosts did not answer in time`: a first call after a quiet time can miss a slow host; the next one has its answer.
+  - `"offload" is "on_request"` or `"land" is "branch"`: the setting changed during the call.
+  - `the time omp gives the launch was used up`, `the launch took longer than omp waits`: a large repo can take longer than `omp`'s handler limit for its snapshot and secret scan. Raise `extensionHandlers.toolCallTimeoutMs`.
+  - any other text is the hub's refusal of the launch, such as a secret the scan found: it names what to change.
 
 ### A moved subagent's work is not in the folder
 

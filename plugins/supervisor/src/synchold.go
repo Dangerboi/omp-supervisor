@@ -295,11 +295,15 @@ func (s *JobStore) waitAgain(j *Job) {
 }
 
 func noHostFits(chosen placement) error {
-	reasons := make([]string, len(chosen.LeftOut))
-	for i, host := range chosen.LeftOut {
+	return hostSaid{fmt.Errorf("no host fits this job, so nothing was started. %s", chosen.whyLeftOut())}
+}
+
+func (p placement) whyLeftOut() string {
+	reasons := make([]string, len(p.LeftOut))
+	for i, host := range p.LeftOut {
 		reasons[i] = host.Machine + ": " + host.Reason
 	}
-	return hostSaid{fmt.Errorf("no host fits this job, so nothing was started. %s", strings.Join(reasons, "; "))}
+	return strings.Join(reasons, "; ")
 }
 
 func handleHosts(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
