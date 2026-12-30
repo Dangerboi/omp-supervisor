@@ -47,10 +47,23 @@ func TestASlowReaderGetsAnotherChanceRightBeforeTheWrite(t *testing.T) {
 	read := func() {
 		callTool(t, handleEvents, map[string]any{"job_id": job.ID, "watcher_session_id": "parent"})
 	}
-	read()
+	busy, idle := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(idle)
+		for {
+			read()
+			select {
+			case <-busy:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}()
 	back := make(chan struct{})
 	// The session is busy for longer than a look stays fresh, and then looks again.
 	onStep(t, "saved", func() {
+		close(busy)
+		<-idle
 		time.Sleep(700 * time.Millisecond)
 		go func() {
 			defer close(back)
