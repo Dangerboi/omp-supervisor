@@ -206,7 +206,7 @@ test("hello reports protocol 2 without starting omp", async () => {
 	const host = newHost('[ "$*" = "--version" ] && echo "omp/9.9.9" && exit 0\necho started > "$HOME/started"\n');
 	const { code, reply } = await host.op({ op: "hello", cwd: "\u0000" });
 	expect(code).toBe(0);
-	expect(reply).toMatchObject({ protocol: 2, features: ["sync", "agent", "launch_id", "host_load"], home: host.home, omp: "omp/9.9.9" });
+	expect(reply).toMatchObject({ protocol: 2, features: ["sync", "agent", "launch_id", "host_load", "changed_files"], home: host.home, omp: "omp/9.9.9" });
 	expect(reply.git).toMatch(/^\d/);
 	expect(fs.existsSync(path.join(host.home, "started"))).toBe(false);
 });
@@ -249,6 +249,19 @@ for (const each of KINDS)
 	describe.skipIf(each === "ovnfs" && !hasOvnfs)(`as a ${each} checkout`, () => {
 		beforeEach(() => {
 			kind = each;
+		});
+
+		test("changed_files names committed, uncommitted and new files since the base, without ignored ones", async () => {
+			const host = newHost(), source = newSource();
+			const checkout = await checkoutOf(host, source, "job");
+			const ask = async () => (await host.op({ op: "changed_files", job_id: "job", hub_id: "hub", base: source.base })).reply;
+			expect(await ask()).toEqual({ type: "changed_files", files: [] });
+			commitFile(checkout, "committed.txt", "c\n", "agent");
+			fs.writeFileSync(path.join(checkout, "kept.txt"), "edited\n");
+			fs.writeFileSync(path.join(checkout, " new file.txt"), "n\n");
+			fs.writeFileSync(path.join(checkout, "ignored.txt"), "i\n");
+			fs.rmSync(path.join(checkout, "sub", "gone.txt"));
+			expect((await ask()).files.sort()).toEqual([" new file.txt", "committed.txt", "kept.txt", "sub/gone.txt"]);
 		});
 
 		test("a binary snapshot reaches the checkout byte for byte", async () => {

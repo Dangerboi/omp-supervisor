@@ -1278,7 +1278,7 @@ const SYNC_OPS = {
             return run.status === 0 ? run.stdout.trim().split("\n")[0].trim() : "";
         };
         await sendReply({
-            type: "hello", protocol: HOST_PROTOCOL, features: ["sync", "agent", "launch_id", "host_load"], platform: process.platform, arch: process.arch, home, tools,
+            type: "hello", protocol: HOST_PROTOCOL, features: ["sync", "agent", "launch_id", "host_load", "changed_files"], platform: process.platform, arch: process.arch, home, tools,
             omp: version(binary, ["--version"]), git: version("git", ["--version"], gitEnv()).replace(/^git version /, ""), node: process.versions.node,
         });
     },
@@ -1312,6 +1312,27 @@ const SYNC_OPS = {
                 removeTree(temp);
         }
         await sendReply(reply);
+    },
+    // Read without taking the checkout: the agent is working in it.
+    async changed_files(request, { home, paths }) {
+        const jobId = ownedJob(paths, request), base = checkCommit(request, "base");
+        const marker = readMarker(paths.marker(jobId));
+        notRemoving(marker, jobId);
+        const where = checkoutOf(paths, home, jobId, marker);
+        if (!where.present?.isDirectory() || !ownGitDir(marker, where))
+            throw new HostError("unknown_checkout", `The checkout ${where.dir} is gone.`);
+        const repo = checkoutRepo(where.dir, where.gitDir);
+        const names = args => {
+            const run = tryGit([...repo, ...args], { GIT_OPTIONAL_LOCKS: "0" });
+            if (run.status !== 0)
+                throw new HostError("git_failed", gitFailure(args, run));
+            return run.stdout.split("\0").filter(Boolean);
+        };
+        const files = [...new Set([
+            ...names(["diff", "--name-only", "--no-renames", "-z", base, "--"]),
+            ...names(["ls-files", "--others", "--exclude-standard", "-z"]),
+        ])].slice(0, 5000);
+        await sendReply({ type: "changed_files", files });
     },
     async sync_collect(request, { home, paths }) {
         const jobId = ownedJob(paths, request);

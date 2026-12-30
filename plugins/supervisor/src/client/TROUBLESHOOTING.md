@@ -222,6 +222,7 @@ git fetch <sshHost>:<folder> HEAD:refs/heads/recovered
 - **`not sent: a job may send ...`**: the sender reached its limit; the message says when it is free again. `SUPERVISOR_TEAM_LIMIT` sets it.
 - **`already has 20 messages waiting`**: the receiver has not read them, usually because it is reconnecting or paused.
 - **A message for you is not in your session**: your session was not registered when it was sent. Read `sync.messages` in the job's `result`.
+- **No warning about two jobs editing one file**: both must be synced jobs of one session and repo that are working, and the host's launcher must be current (`/supervisor target add` updates it).
 
 ## Delivery is not proof of completed work
 

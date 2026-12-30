@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -100,6 +101,7 @@ type teamState struct {
 	Questions []*teamQuestion        `json:"questions,omitempty"`
 	Sent      map[string][]time.Time `json:"sent,omitempty"`
 	Asked     map[string][]time.Time `json:"asked,omitempty"`
+	Warned    map[string]bool        `json:"warned,omitempty"`
 }
 
 type teamHub struct {
@@ -113,7 +115,12 @@ type teamHub struct {
 	again   map[string]bool
 	waiters map[string]chan string
 	// watched are the parent's questions whose reply a task waits for.
-	watched map[string]bool
+	watched  map[string]bool
+	watching bool
+	// launchers is what each host's launcher was last seen to offer.
+	launchers map[string]launcherKnows
+	// ended wakes the overlap watch when a job stops.
+	ended chan struct{}
 }
 
 func (s *JobStore) teamHub() *teamHub {
@@ -121,7 +128,7 @@ func (s *JobStore) teamHub() *teamHub {
 		h := &teamHub{
 			store: s, path: filepath.Join(s.dataDir, "team", "state.json"),
 			sentOn: map[string]*rpcChild{}, pumping: map[string]bool{}, again: map[string]bool{},
-			waiters: map[string]chan string{}, watched: map[string]bool{},
+			waiters: map[string]chan string{}, watched: map[string]bool{}, ended: make(chan struct{}, 1), launchers: map[string]launcherKnows{},
 		}
 		data, err := os.ReadFile(h.path)
 		if err == nil {
@@ -399,6 +406,7 @@ func (c *rpcChild) teamOpen() {
 	c.teamOpened = true
 	c.mu.Unlock()
 	goSync(func() { h.pump(id) })
+	h.watchOverlaps()
 	c.job.mu.RLock()
 	plain := c.job.Sync == nil
 	monitor := c.job.monitorDone
@@ -571,9 +579,10 @@ func (s *JobStore) teamEnded(j *Job) {
 	}
 	id := j.ID
 	unread := map[string]int{}
-	before := len(h.st.Messages) + len(h.st.Questions) + len(h.st.Sent) + len(h.st.Asked)
+	before := len(h.st.Messages) + len(h.st.Questions) + len(h.st.Sent) + len(h.st.Asked) + len(h.st.Warned)
 	delete(h.st.Sent, id)
 	delete(h.st.Asked, id)
+	maps.DeleteFunc(h.st.Warned, func(key string, _ bool) bool { return strings.Contains(key, "\x00"+id+"\x00") })
 	asked := map[string]bool{}
 	for _, q := range h.st.Questions {
 		if q.From == id {
@@ -609,11 +618,15 @@ func (s *JobStore) teamEnded(j *Job) {
 		h.noticeLocked(from, "%s finished before it read %d of your messages.", peer.label(), n)
 		touched = append(touched, from)
 	}
-	if before != len(h.st.Messages)+len(h.st.Questions)+len(h.st.Sent)+len(h.st.Asked) {
+	if before != len(h.st.Messages)+len(h.st.Questions)+len(h.st.Sent)+len(h.st.Asked)+len(h.st.Warned) {
 		h.saveLocked()
 	}
 	for _, to := range touched {
 		goSync(func() { h.pump(to) })
+	}
+	select {
+	case h.ended <- struct{}{}:
+	default:
 	}
 }
 

@@ -270,6 +270,8 @@ A synced job can message the session that started it and the other jobs that ses
 - A job may send 30 messages and ask 10 questions in 10 minutes (`SUPERVISOR_TEAM_LIMIT`, `messages/questions`). A receiver holds at most 20 messages that it has not read. A message is at most 32 KiB.
 - A continued job stays in the same family: its old id and name reach the new one.
 
+**Edits to the same files.** While two or more jobs of your session work on one repo, the hub compares their changed files every minute, and with your folder's uncommitted edits. Each side is told once per file, as a follow-up that interrupts nothing. Nothing is blocked or landed by it.
+
 #### Let the hub choose the host
 
 With `"machine": "auto"`, a synced job runs on whichever SSH `omp` host can take it:
