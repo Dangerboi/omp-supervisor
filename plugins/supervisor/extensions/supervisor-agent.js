@@ -1613,9 +1613,9 @@ function runningSubagents() {
     }
 }
 
-function launchArgs(ctx, toolCallId, sessionId, { prompt, title, machine, cwd, sync, maxTime = REMOTE_JOB_DEFAULT_MAX_TIME }) {
+function launchArgs(ctx, toolCallId, sessionId, { prompt, title, machine, cwd, sync, maxTime }) {
     return {
-        prompt, steerable: true, max_time: maxTime, title, machine, cwd, sync,
+        prompt, steerable: true, max_time: maxTime ?? REMOTE_JOB_DEFAULT_MAX_TIME, title, machine, cwd, sync,
         parent_session_id: sessionId, root_session_id: sessionId, parent_agent_id: ctx.agent?.id || "Main", parent_tool_call_id: toolCallId,
         caller_model_policy: ompCallerModelPolicy(ctx),
     };
