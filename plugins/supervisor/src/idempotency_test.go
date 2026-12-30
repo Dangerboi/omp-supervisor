@@ -367,3 +367,29 @@ func TestRunFingerprintIgnoresLinkageButNotTheCompletionTarget(t *testing.T) {
 		t.Fatal("a different completion target kept the fingerprint")
 	}
 }
+
+func TestSameLaunchWrittenAnotherWayHasTheSameFingerprint(t *testing.T) {
+	agent := func(model, version, prompt string) map[string]any {
+		return map[string]any{"agent": map[string]any{"name": "reviewer", "system_prompt": prompt, "model": model, "omp_version": version}}
+	}
+	for name, pair := range map[string][2]any{
+		"the default from":            {map[string]any{}, map[string]any{"from": "working"}},
+		"the default land":            {map[string]any{}, map[string]any{"land": "auto", "allow_large": false}},
+		"what the session picked for": {agent("a/one", "19.8.0", "p"), agent("b/two", "19.9.0", "p")},
+	} {
+		if runFingerprint(map[string]any{"sync": pair[0]}) != runFingerprint(map[string]any{"sync": pair[1]}) {
+			t.Errorf("%s: %v and %v differ", name, pair[0], pair[1])
+		}
+	}
+	for name, pair := range map[string][2]any{
+		"no sync":          {nil, map[string]any{}},
+		"another from":     {map[string]any{}, map[string]any{"from": "commit"}},
+		"another prompt":   {agent("a/one", "19.8.0", "p"), agent("a/one", "19.8.0", "q")},
+		"large files":      {map[string]any{}, map[string]any{"allow_large": true}},
+		"work on a branch": {map[string]any{}, map[string]any{"land": "branch"}},
+	} {
+		if runFingerprint(map[string]any{"sync": pair[0]}) == runFingerprint(map[string]any{"sync": pair[1]}) {
+			t.Errorf("%s: %v and %v match", name, pair[0], pair[1])
+		}
+	}
+}

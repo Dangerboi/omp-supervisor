@@ -472,7 +472,7 @@ func TestSnapshotWarnsAboutContentItCannotCarry(t *testing.T) {
 
 	warnings := strings.Join(mustSnapshot(t, repo, "job2", false).Warnings, "\n")
 
-	for _, want := range []string{`submodule "dirty-sub"`, `nested repository "nested"`, "Git LFS"} {
+	for _, want := range []string{`submodule "dirty-sub"`, `nested repository "nested"`, "Git LFS", `"big.bin"`} {
 		if !strings.Contains(warnings, want) {
 			t.Errorf("warnings %q lack %q", warnings, want)
 		}
@@ -765,5 +765,21 @@ func TestSnapshotRemovesWhatAKilledHubLeft(t *testing.T) {
 	}
 	if _, err := os.Stat(alive); err != nil {
 		t.Errorf("the folder of a running hub went: %v", err)
+	}
+}
+
+func TestResultBranchGoesAroundABranchThatBlocksItsName(t *testing.T) {
+	for taken, want := range map[string]string{
+		"supervisor":           "supervisor-job1",
+		"supervisor/job1/mine": "supervisor/job1-2",
+	} {
+		repo := newTestRepo(t)
+		syncRepoGit(t, repo, "branch", taken)
+
+		branch, err := setResult(context.Background(), repo, "job1", syncRepoGit(t, repo, "rev-parse", "HEAD"))
+
+		if err != nil || branch != want {
+			t.Errorf("with a branch %s: branch = %q %v, want %s", taken, branch, err, want)
+		}
 	}
 }

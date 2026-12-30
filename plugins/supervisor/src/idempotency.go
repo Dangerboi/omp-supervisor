@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -310,9 +311,31 @@ func runFingerprint(args map[string]any) string {
 	}
 	// Added only when present, so keys recorded before sync existed keep matching.
 	if options := args["sync"]; options != nil {
-		fields["sync"] = options
+		fields["sync"] = canonicalSync(options)
 	}
 	return fingerprintFields(fields)
+}
+
+// canonicalSync writes equal sync options alike: without the defaults, and without what the plugin
+// takes from the caller's session and omp for an agent, which may change between two tries.
+func canonicalSync(raw any) any {
+	options, ok := raw.(map[string]any)
+	if !ok {
+		return raw
+	}
+	out := maps.Clone(options)
+	for key, standard := range map[string]any{"from": "working", "land": "auto", "allow_large": false, "agent": nil} {
+		if value, set := out[key]; set && value == standard {
+			delete(out, key)
+		}
+	}
+	if agent, ok := out["agent"].(map[string]any); ok {
+		agent = maps.Clone(agent)
+		delete(agent, "model")
+		delete(agent, "omp_version")
+		out["agent"] = agent
+	}
+	return out
 }
 
 func scheduleFingerprint(args map[string]any) string {

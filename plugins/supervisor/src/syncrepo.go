@@ -233,12 +233,16 @@ func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (_ *r
 			return nil, err
 		}
 	}
-	var lfs anyOutput
-	if err := runGit(ctx, snap.Root, indexEnv, nil, &lfs, "ls-files", "-z", "--", ":(attr:filter=lfs)"); err != nil {
+	lfs, err := gitOutput(ctx, snap.Root, indexEnv, "ls-files", "-z", "--", ":(attr:filter=lfs)")
+	if err != nil {
 		return nil, err
 	}
-	if lfs {
-		snap.Warnings = append(snap.Warnings, "Git LFS content is not carried: files using the lfs filter arrive as pointers")
+	if lfs != "" {
+		paths := strings.Split(strings.TrimSuffix(lfs, "\x00"), "\x00")
+		for i, path := range paths {
+			paths[i] = strconv.Quote(clipText(path, 200))
+		}
+		snap.Warnings = append(snap.Warnings, "Git LFS content is not carried: these files arrive as pointers: "+namedPaths(paths))
 	}
 
 	return snap, nil
@@ -715,8 +719,15 @@ func pointResultBranch(ctx context.Context, root, jobID, commit string) (string,
 	if err != nil {
 		return "", err
 	}
+	// A branch named supervisor, or one below a wanted name, keeps git from creating that name.
+	prefix := "supervisor/"
+	if blocking, err := gitCommit(ctx, root, "refs/heads/supervisor"); err != nil {
+		return "", err
+	} else if blocking != "" {
+		prefix = "supervisor-"
+	}
 	for i := 1; i <= maxSyncBranches; i++ {
-		branch := "supervisor/" + jobID
+		branch := prefix + jobID
 		if i > 1 {
 			branch = fmt.Sprintf("%s-%d", branch, i)
 		}
@@ -724,6 +735,13 @@ func pointResultBranch(ctx context.Context, root, jobID, commit string) (string,
 		old, err := gitCommit(ctx, root, ref)
 		if err != nil {
 			return "", err
+		}
+		below, err := gitOutput(ctx, root, nil, "for-each-ref", "--count=1", "--format=x", ref+"/")
+		if err != nil {
+			return "", err
+		}
+		if below != "" {
+			continue
 		}
 		if old != commit {
 			if old != "" && delivered == commit {
@@ -753,7 +771,7 @@ func pointResultBranch(ctx context.Context, root, jobID, commit string) (string,
 		}
 		return branch, nil
 	}
-	return "", fmt.Errorf("supervisor/%s and %d numbered branches are taken; delete some and collect again", jobID, maxSyncBranches-1)
+	return "", fmt.Errorf("%s%s and %d numbered branches are taken; delete some and collect again", prefix, jobID, maxSyncBranches-1)
 }
 
 func isAncestor(ctx context.Context, root, ancestor, commit string) (bool, error) {
