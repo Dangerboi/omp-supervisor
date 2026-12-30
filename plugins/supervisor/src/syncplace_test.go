@@ -91,6 +91,8 @@ func (e *placeEnv) script(path, home string, models ...string) {
 	catalog, _ := json.Marshal(map[string]any{"models": listed})
 	omp := filepath.Join(e.t.TempDir(), "omp")
 	body := strings.Replace(syncFakeOmp, `JSON.stringify({ models: [{ selector: "anthropic/claude-haiku-5-5" }] })`, "JSON.stringify("+string(catalog)+")", 1)
+	// A resumed session stays at work where the host's home says so.
+	body = strings.Replace(body, `if (text.includes("[hold]")) return;`, `if (text.includes("[hold]") || argv.includes("-r") && fs.existsSync(path.join(os.homedir(), "stay"))) return;`, 1)
 	if err := os.WriteFile(omp, []byte(body), 0700); err != nil {
 		e.t.Fatal(err)
 	}
@@ -293,16 +295,33 @@ func TestAutoPlacementLooksUpTheReposNeedsOnEachHost(t *testing.T) {
 	}
 }
 
+// slow makes a host take its time over one op.
+func (e *placeEnv) slow(script, op string) {
+	e.t.Helper()
+	data, err := os.ReadFile(script)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	wait := `IFS= read -r line
+case "$line" in *'"op":"` + op + `"'*) sleep 2 ;; esac
+{ printf '%s\n' "$line"; exec cat; } | env`
+	e.write(script, strings.Replace(strings.TrimPrefix(string(data), "#!/bin/sh\n"), "exec env", wait, 1))
+}
+
 func TestBurstOfAutoLaunchesCannotOverbook(t *testing.T) {
 	e := newPlaceEnv(t)
 	e.limit(4)
 	e.addHost("zweite", map[string]any{"limits": map[string]any{"agents": 2}})
+	// The chosen host is asked about the model again before the job exists: in that time only the
+	// reservations say that the places are taken.
+	e.slow(filepath.Join(e.host.Dir, "ssh.real"), "model_access")
+	e.slow(filepath.Join(e.bin, "zweite"), "model_access")
 
 	var burst sync.WaitGroup
 	results := make([]map[string]any, 10)
 	for i := range results {
 		args := e.args("[hold]")
-		args["machine"] = "auto"
+		args["machine"], args["model"] = "auto", placeModel
 		burst.Add(1)
 		go func() {
 			defer burst.Done()
@@ -347,6 +366,9 @@ func TestSubagentsOfAJobTakePlacesUntilTheyEnd(t *testing.T) {
 	pid := job.PID
 	job.mu.RUnlock()
 	probes := e.ops("host_load")
+	if err := os.WriteFile(filepath.Join(e.host.Home, "stay"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	killProcessGroup(pid)
 	e.until("the job to be resumed", func() bool { return len(e.prompts()) >= 2 })
 	e.until("the job to work again", func() bool {
