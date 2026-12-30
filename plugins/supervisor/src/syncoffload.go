@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log"
@@ -86,7 +87,7 @@ func handlePlace(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	if err != nil {
 		return toolError(ctx, err), nil
 	}
-	return jsonToolResult(ctx, map[string]any{"spawns": answer.Spawns, "reason": answer.Reason, "ask_hosts": answer.AskHosts})
+	return jsonToolResult(ctx, answer)
 }
 
 // placeSpawns says for each spawn whether it stays on this machine or takes a reserved place on a
@@ -191,6 +192,7 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 		candidates[ask.spawns[i]] = nil
 	}
 	wanted := slices.Collect(maps.Keys(candidates))
+	var broken error
 	done := make(chan struct{})
 	p.mu.Lock()
 	if p.ctx.Err() != nil {
@@ -214,9 +216,10 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 					HostDown: hostDownSkip, Sync: &syncSpec{}}
 				question := s.placementAsk(probing, spec, needs, syncRepoKey(hub, commonDir))
 				question.cached = true
-				found, _ := p.probeAll(probing, question, pool)
+				found, _, err := p.probeAll(probing, question, pool)
 				mu.Lock()
 				candidates[spawn] = found
+				broken = cmp.Or(broken, err)
 				mu.Unlock()
 			}()
 		}
@@ -226,6 +229,9 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	case <-done:
 	case <-ctx.Done():
 		return stay("the hosts did not answer in time")
+	}
+	if broken != nil {
+		return answer, broken
 	}
 	for _, i := range moving {
 		slot, cancel := context.WithTimeout(context.Background(), placeSlotLife)

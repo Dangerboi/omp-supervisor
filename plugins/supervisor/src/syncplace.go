@@ -250,8 +250,9 @@ func (s *JobStore) placementAsk(ctx context.Context, spec jobSpec, needs []strin
 }
 
 // probeAll asks the hosts at once, and answers in the order of pool.aliases.
-func (p *placer) probeAll(ctx context.Context, ask placementAsk, pool hostPool) ([]hostCandidate, []*hostHello) {
+func (p *placer) probeAll(ctx context.Context, ask placementAsk, pool hostPool) ([]hostCandidate, []*hostHello, error) {
 	candidates := make([]hostCandidate, len(pool.aliases))
+	errs := make([]error, len(pool.aliases))
 	hellos := make([]*hostHello, len(pool.aliases))
 	var probes sync.WaitGroup
 	for i, alias := range pool.aliases {
@@ -260,12 +261,12 @@ func (p *placer) probeAll(ctx context.Context, ask placementAsk, pool hostPool) 
 		probes.Add(1)
 		go func() {
 			defer probes.Done()
-			hellos[i] = p.probe(ctx, ask, &target, &candidates[i])
+			hellos[i], errs[i] = p.probe(ctx, ask, &target, &candidates[i])
 			candidates[i].History = p.loads.of(alias)
 		}()
 	}
 	probes.Wait()
-	return candidates, hellos
+	return candidates, hellos, cmp.Or(errs...)
 }
 
 // couldMeet reports that nothing known of a host that does not answer rules it out.
@@ -339,12 +340,10 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *preparedLaunch, err error) {
 		return nil, fmt.Errorf("cannot read this hub's id: %w", err)
 	}
 	p := s.placing()
-	candidates, hellos := p.probeAll(ctx, s.placementAsk(ctx, spec, needs, syncRepoKey(hub, placed.snap.CommonDir)), pool)
+	candidates, hellos, err := p.probeAll(ctx, s.placementAsk(ctx, spec, needs, syncRepoKey(hub, placed.snap.CommonDir)), pool)
 	p.sample(pool.all)
-	for _, c := range candidates {
-		if c.broken != nil {
-			return nil, c.broken
-		}
+	if err != nil {
+		return nil, err
 	}
 
 	chosen, slot := p.slots.reserve(ctx, placementRequest{Needs: needs}, candidates, pool.config.groups, s.runningAgents, time.Now())
@@ -382,38 +381,40 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *preparedLaunch, err error) {
 	return placed, nil
 }
 
-// launchRefusal says why policy keeps this launch off the host, without asking the host. It also
-// returns what the model check needs.
-func launchRefusal(spec jobSpec, alias string, target *remoteMachine) (modelWanted, error) {
-	spec.Machine = alias
-	raw, model, _ := askedModel(spec.RawModel, spec.Thinking)
-	want := modelWanted{Raw: raw, Model: model}
-	grant, err := authorizeOmpLaunch(spec, target, raw)
-	if agent := spec.Sync.agent; err == nil && agent != nil {
-		_, err = agentTools(agent.Name, grant.Tools, agent.Tools, len(agent.Spawns) == 0)
+// launchPolicy is what policy grants a launch on target, without asking the host: the grant, whose tools
+// are those of an agent definition, and what the model check needs.
+func launchPolicy(spec jobSpec, target *remoteMachine) (want modelWanted, thinking string, grant launchGrant, err error) {
+	want.Raw, want.Model, thinking = askedModel(spec.RawModel, spec.Thinking)
+	if grant, err = authorizeOmpLaunch(spec, target, want.Raw); err != nil {
+		return
+	}
+	if spec.Sync != nil && spec.Sync.agent != nil {
+		agent := spec.Sync.agent
+		grant.Tools, err = agentTools(agent.Name, grant.Tools, agent.Tools, len(agent.Spawns) == 0)
 	}
 	want.Rules = slices.Concat(spec.InheritedModelRules, grant.ModelRules)
-	return want, err
+	return
 }
 
 // probe fills in what c cannot know without the host, and returns the host's hello.
-func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMachine, c *hostCandidate) *hostHello {
+func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMachine, c *hostCandidate) (*hostHello, error) {
 	if err := validateRemoteCommand(target); err != nil || target.Home == "" {
 		c.Unusable = "its entry in machines.json is not usable"
-		return nil
+		return nil, nil
 	}
-	want, err := launchRefusal(ask.spec, c.Machine, target)
+	spec := ask.spec
+	spec.Machine = c.Machine
+	want, _, _, err := launchPolicy(spec, target)
 	var config configError
 	if errors.As(err, &config) {
-		c.broken = err
-		return nil
+		return nil, err
 	}
 	if err != nil {
 		c.Refused = err.Error()
-		return nil
+		return nil, nil
 	}
 	if c.Skipped = ask.skipped(c.Machine); c.Skipped {
-		return nil
+		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, probeLimit(target))
 	defer cancel()
@@ -428,13 +429,13 @@ func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMach
 		default:
 			c.Unusable = hostText(err.Error())
 		}
-		return nil
+		return nil, nil
 	}
 	c.Platform, c.Tools = hello.Platform, hello.Tools
 	want.Destination = policyForMachine(c.Machine, target)
 	if _, err := checkLaunchPolicy(c.Machine, target, want.Raw, ask.spec.Thinking); err != nil {
 		c.Refused = err.Error()
-		return hello
+		return hello, nil
 	}
 
 	var calls sync.WaitGroup
@@ -479,7 +480,7 @@ func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMach
 			c.Unusable = hostText(err.Error())
 		}
 	}
-	return hello
+	return hello, nil
 }
 
 type hostFact struct {

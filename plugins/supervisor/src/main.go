@@ -1651,23 +1651,18 @@ func startJob(spec jobSpec) (*Job, error) {
 	if remote == nil {
 		spec.Machine = localMachineName()
 	}
-	rawModel, modelName, thinking := askedModel(spec.RawModel, spec.Thinking)
-	askedName := modelName // before a destination routes it
-	grant, err := authorizeOmpLaunch(spec, remote, rawModel)
+	want, thinking, grant, err := launchPolicy(spec, remote)
 	if err != nil {
 		return nil, err
 	}
+	rawModel, modelName := want.Raw, want.Model
+	askedName := modelName // before a destination routes it
 	spec.Tools = grant.Tools
 	kept := spec.kept()
 	agent := kept.Agent
 	// A first launch carries the definition itself; every later one what the job kept of it.
-	switch {
-	case spec.Sync != nil && spec.Sync.agent != nil:
-		defined := spec.Sync.agent
-		if spec.Tools, err = agentTools(defined.Name, grant.Tools, defined.Tools, len(defined.Spawns) == 0); err != nil {
-			return nil, err
-		}
-	case agent != nil:
+	// A definition the launch carries is already in the grant's tools.
+	if agent != nil && (spec.Sync == nil || spec.Sync.agent == nil) {
 		if spec.Tools, err = agentTools(agent.Name, grant.Tools, nil, agent.NoSpawn); err != nil {
 			return nil, err
 		}
@@ -1689,7 +1684,7 @@ func startJob(spec jobSpec) (*Job, error) {
 			return nil, err
 		}
 	}
-	modelRules := append(append([]modelRule(nil), spec.InheritedModelRules...), grant.ModelRules...)
+	modelRules := want.Rules
 	if len(modelRules) > 0 {
 
 		spec.Steerable = true
