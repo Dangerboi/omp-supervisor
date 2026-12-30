@@ -408,6 +408,140 @@ func TestTeamSendToAnUnregisteredParentIsShownWithTheJob(t *testing.T) {
 	}
 }
 
+func TestTeamMessagesAreKeptForAReceiverThatIsNotThereAndDeliveredOnce(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "reconnect", true: "hub restart"}[restart], func(t *testing.T) {
+			e := newTeamEnv(t)
+			one := e.start("one", nil)
+			two := e.start("two", nil)
+			// The receiver's connection drops: it is reconnecting and cannot be reached.
+			e.cut("job_state", "gone")
+			e.cut("launch", "gone")
+			e.drop(two)
+			e.until("the reconnect", func() bool { _, phase := syncState(two); return phase == syncReconnecting })
+			for _, message := range []string{"first", "second"} {
+				if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": message}); failed || !strings.Contains(text, "kept") {
+					t.Fatalf("%q %v", text, failed)
+				}
+			}
+			_ = one
+			if restart {
+				e.restart()
+			}
+			e.uncut("job_state")
+			e.uncut("launch")
+			e.until("both messages", func() bool { return len(e.received("two")) >= 2 })
+			time.Sleep(200 * time.Millisecond)
+			got := e.received("two")
+			if len(got) != 2 || !strings.HasSuffix(got[0], "> first") || !strings.HasSuffix(got[1], "> second") {
+				t.Fatalf("delivered = %q", got)
+			}
+		})
+	}
+}
+
+func TestTeamMessageAcknowledgedButNeverTakenUpIsSentAgain(t *testing.T) {
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	two := e.start("two", nil)
+	e.flag("swallow-two")
+	if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "once"}); failed {
+		t.Fatal(text)
+	}
+	e.until("the send", func() bool { return len(e.received("two")) == 1 })
+	_ = os.Remove(filepath.Join(e.host.Home, "swallow-two"))
+	e.drop(two)
+	e.until("the resume", func() bool { return e.started("two") == 2 && two.teamReachable() })
+	e.until("the message again", func() bool { return len(e.received("two")) == 2 })
+}
+
+func TestTeamMessageTakenUpIsNotSentAgain(t *testing.T) {
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	two := e.start("two", nil)
+	if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "once"}); failed {
+		t.Fatal(text)
+	}
+	e.until("the send", func() bool { return len(e.received("two")) == 1 })
+	// A message omp has taken up no longer waits, and so no longer counts against the receiver's limit.
+	e.until("it to be taken up", func() bool {
+		h := globalStore.teamHub()
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.waitingLocked(two.ID) == 0
+	})
+	e.drop(two)
+	e.until("the resume", func() bool { return e.started("two") == 2 && two.teamReachable() })
+	time.Sleep(200 * time.Millisecond)
+	if got := e.received("two"); len(got) != 1 {
+		t.Fatalf("delivered = %q", got)
+	}
+}
+
+func TestTeamMessageStoredButNotHeardOfIsNotSentAgain(t *testing.T) {
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	two := e.start("two", nil)
+	e.flag("unheard-two")
+	if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "once"}); failed {
+		t.Fatal(text)
+	}
+	e.until("the send", func() bool { return len(e.received("two")) == 1 })
+	e.drop(two)
+	e.until("the resume", func() bool { return e.started("two") == 2 && two.teamReachable() })
+	time.Sleep(200 * time.Millisecond)
+	if got := e.received("two"); len(got) != 1 {
+		t.Fatalf("delivered = %q", got)
+	}
+}
+
+func TestTeamMessageForAJobStillInSetupIsKept(t *testing.T) {
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	gate := filepath.Join(e.host.Home, "setup-done")
+	repos := os.Getenv("SUPERVISOR_REPOS_FILE")
+	entry, _ := json.Marshal(map[string]any{e.repo: map[string]any{"enabled": true, "secret_scan": false, "land": "branch",
+		"setup": "while [ ! -e " + gate + " ]; do sleep 0.02; done"}})
+	if err := os.WriteFile(repos, entry, 0600); err != nil {
+		t.Fatal(err)
+	}
+	spec := e.args("[as two] work")
+	spec["title"], spec["root_session_id"], spec["parent_session_id"] = "two", teamRoot, teamRoot
+	_, receipt := callTool(t, handleRun, spec)
+	two := e.job(receipt)
+	e.until("setup", func() bool { _, phase := syncState(two); return phase == syncSetup })
+	text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "early"})
+	if failed || !strings.Contains(text, "kept") {
+		t.Fatalf("%q %v", text, failed)
+	}
+	e.flag("setup-done")
+	e.until("the message", func() bool { return len(e.received("two")) == 1 })
+	// It follows the prompt the job was started with.
+	var order []string
+	for _, frame := range e.records("frames.jsonl") {
+		command := frame["command"].(map[string]any)
+		if message, ok := command["message"].(string); ok && frame["name"] == "two" {
+			order = append(order, message[:min(len(message), 1)])
+		}
+	}
+	if len(order) != 2 || order[1] != "[" || order[0] == "[" {
+		t.Fatalf("order = %q", order)
+	}
+}
+
+func TestTeamCollectingCountsAsFinished(t *testing.T) {
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	two := e.start("two", nil)
+	e.cut("sync_collect", "hang")
+	e.flag("end-two")
+	e.until("the collection", func() bool { _, phase := syncState(two); return phase == syncCollecting })
+	text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "?"})
+	if failed || !strings.Contains(text, "has finished") || !strings.Contains(text, "still being collected") {
+		t.Fatalf("%q %v", text, failed)
+	}
+}
+
 func TestTeamToolIsRefusedToAJobThatWasNotGivenIt(t *testing.T) {
 	e := newTeamEnv(t)
 	e.start("one", nil)
@@ -434,7 +568,7 @@ func TestTeamFinishedSiblingGivesItsResultAndIsNotWoken(t *testing.T) {
 	e.flag("end-two")
 	e.final(two)
 	frames := len(e.records("frames.jsonl"))
-	for _, op := range []string{"send"} {
+	for _, op := range []string{"send", "ask"} {
 		text, failed := e.call("one", map[string]any{"op": op, "to": "two", "message": "wake up"})
 		if failed || !strings.Contains(text, "has finished") || !strings.Contains(text, "status: done") || !strings.Contains(text, "finished two") {
 			t.Fatalf("%s = %q %v", op, text, failed)
@@ -486,6 +620,47 @@ func TestTeamResultOfASiblingHidesHostsTheCallerMayNotUse(t *testing.T) {
 	}
 }
 
+func TestTeamLimits(t *testing.T) {
+	t.Setenv("SUPERVISOR_TEAM_LIMIT", "2/1")
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	e.start("two", nil)
+	for i := range 2 {
+		if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "m"}); failed {
+			t.Fatal(i, text)
+		}
+	}
+	text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "m"})
+	if !failed || !strings.Contains(text, "free again at ") {
+		t.Fatalf("%q %v", text, failed)
+	}
+	e.begin("one", map[string]any{"op": "ask", "to": "two", "message": "q", "wait_seconds": 30})
+	e.until("the question", func() bool { return len(e.received("two")) == 3 })
+	text, failed = e.call("one", map[string]any{"op": "ask", "to": "two", "message": "q", "wait_seconds": 30})
+	if !failed || !strings.Contains(text, "free again at ") {
+		t.Fatalf("%q %v", text, failed)
+	}
+}
+
+func TestTeamKeepsOnlyTwentyMessagesForAReceiver(t *testing.T) {
+	t.Setenv("SUPERVISOR_TEAM_LIMIT", "100/10")
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	two := e.start("two", nil)
+	e.cut("job_state", "gone")
+	e.cut("launch", "gone")
+	e.drop(two)
+	e.until("the reconnect", func() bool { _, phase := syncState(two); return phase == syncReconnecting })
+	for i := range teamKeptPerReceiver {
+		if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "m"}); failed {
+			t.Fatal(i, text)
+		}
+	}
+	if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "m"}); !failed || !strings.Contains(text, "20 messages") {
+		t.Fatalf("%q %v", text, failed)
+	}
+}
+
 func TestTeamSenderIsToldWhatItsReceiverNeverRead(t *testing.T) {
 	e := newTeamEnv(t)
 	e.start("one", nil)
@@ -515,6 +690,213 @@ func TestTeamHostWithoutHostToolsIsNamedInAWarning(t *testing.T) {
 		one.mu.RLock()
 		defer one.mu.RUnlock()
 		return len(one.Sync.Warnings) > 0 && strings.Contains(strings.Join(one.Sync.Warnings, " "), "team tool")
+	})
+}
+
+func TestTeamAnswer(t *testing.T) {
+	e := newTeamEnv(t)
+	one := e.start("one", nil)
+	e.start("two", nil)
+	asked := e.begin("one", map[string]any{"op": "ask", "to": "two", "message": "which?", "wait_seconds": 30})
+	question := e.questionSentTo("two")
+	if text, failed := e.call("one", map[string]any{"op": "answer", "question": question, "message": "mine"}); !failed {
+		t.Fatalf("the asker answered its own question: %s", text)
+	}
+	if text, failed := e.call("two", map[string]any{"op": "answer", "question": question, "message": "the second"}); failed {
+		t.Fatal(text)
+	}
+	text, failed := e.answer(asked)
+	if failed || !strings.Contains(text, "> the second") || !strings.Contains(text, "agent, not the user") {
+		t.Fatalf("%q %v", text, failed)
+	}
+	if text, failed := e.call("two", map[string]any{"op": "answer", "question": question, "message": "again"}); !failed {
+		t.Fatalf("answered twice: %s", text)
+	}
+	_ = one
+}
+
+func (e teamEnv) questionSentTo(name string) string {
+	e.t.Helper()
+	var id string
+	e.until("the question to reach "+name, func() bool {
+		for _, message := range e.received(name) {
+			if _, rest, ok := strings.Cut(strings.SplitN(message, "\n", 2)[0], "question q_"); ok {
+				id = "q_" + strings.SplitN(rest, ".", 2)[0]
+				return true
+			}
+		}
+		return false
+	})
+	return id
+}
+
+func TestTeamLateAnswerArrivesAsAMessage(t *testing.T) {
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	e.start("two", nil)
+	old := teamSecond
+	teamSecond = time.Millisecond
+	t.Cleanup(func() { teamSecond = old })
+	text, failed := e.call("one", map[string]any{"op": "ask", "to": "two", "message": "which?", "wait_seconds": 200})
+	if !failed || !strings.Contains(text, "No answer within") {
+		t.Fatalf("%q %v", text, failed)
+	}
+	question := e.questionSentTo("two")
+	if text, failed := e.call("two", map[string]any{"op": "answer", "question": question, "message": "late"}); failed {
+		t.Fatal(text)
+	}
+	e.until("the late answer", func() bool {
+		got := e.received("one")
+		return len(got) == 1 && strings.Contains(got[0], question) && strings.HasSuffix(got[0], "> late")
+	})
+}
+
+func TestTeamQuestionThatWouldCloseARingIsRefused(t *testing.T) {
+	e := newTeamEnv(t)
+	one := e.start("one", nil)
+	two := e.start("two", nil)
+	three := e.start("three", nil)
+	e.begin("one", map[string]any{"op": "ask", "to": "two", "message": "a", "wait_seconds": 60})
+	e.questionSentTo("two")
+	text, failed := e.call("two", map[string]any{"op": "ask", "to": "one", "message": "b"})
+	if !failed || !strings.Contains(text, one.ID) || !strings.Contains(text, two.ID) {
+		t.Fatalf("ring of two: %q %v", text, failed)
+	}
+	e.begin("two", map[string]any{"op": "ask", "to": "three", "message": "c", "wait_seconds": 60})
+	e.questionSentTo("three")
+	text, failed = e.call("three", map[string]any{"op": "ask", "to": "one", "message": "d"})
+	if !failed || !strings.Contains(text, one.ID) || !strings.Contains(text, two.ID) || !strings.Contains(text, three.ID) {
+		t.Fatalf("ring of three: %q %v", text, failed)
+	}
+}
+
+func TestTeamQuestionEndsWithItsReceiverOrAsker(t *testing.T) {
+	t.Run("receiver canceled", func(t *testing.T) {
+		e := newTeamEnv(t)
+		e.start("one", nil)
+		two := e.start("two", nil)
+		asked := e.begin("one", map[string]any{"op": "ask", "to": "two", "message": "a", "wait_seconds": 60})
+		e.questionSentTo("two")
+		callTool(t, handleCancel, map[string]any{"job_id": two.ID})
+		text, failed := e.answer(asked)
+		if failed || !strings.Contains(text, "without answering") || !strings.Contains(text, "status: canceled") {
+			t.Fatalf("%q %v", text, failed)
+		}
+	})
+	t.Run("asker canceled", func(t *testing.T) {
+		e := newTeamEnv(t)
+		one := e.start("one", nil)
+		e.start("two", nil)
+		e.begin("one", map[string]any{"op": "ask", "to": "two", "message": "a", "wait_seconds": 60})
+		question := e.questionSentTo("two")
+		callTool(t, handleCancel, map[string]any{"job_id": one.ID})
+		e.final(one)
+		e.until("the question to be dropped", func() bool {
+			h := globalStore.teamHub()
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.questionLocked(question) == nil
+		})
+		text, failed := e.call("two", map[string]any{"op": "answer", "question": question, "message": "x"})
+		if !failed {
+			t.Fatalf("an answer to a dropped question was taken: %s", text)
+		}
+	})
+}
+
+func TestTeamAnswerAfterTheAskersTurnWasCanceledArrivesAsAMessage(t *testing.T) {
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	e.start("two", nil)
+	asked := e.begin("one", map[string]any{"op": "ask", "to": "two", "message": "a", "wait_seconds": 60})
+	question := e.questionSentTo("two")
+	e.begin("one", map[string]any{"abort": asked})
+	// The cancel is read before the next call of the same omp.
+	if text, failed := e.call("one", map[string]any{"op": "list"}); failed {
+		t.Fatal(text)
+	}
+	if text, failed := e.call("two", map[string]any{"op": "answer", "question": question, "message": "after"}); failed {
+		t.Fatal(text)
+	}
+	e.until("the answer as a message", func() bool {
+		got := e.received("one")
+		return len(got) == 1 && strings.HasSuffix(got[0], "> after")
+	})
+	if result, ok := e.result(asked); ok {
+		t.Fatalf("the canceled call was answered: %v", result)
+	}
+}
+
+func TestTeamQuestionSurvivesTheAskersReconnectAndAHubRestart(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "asker reconnects", true: "hub restarts"}[restart], func(t *testing.T) {
+			e := newTeamEnv(t)
+			one := e.start("one", nil)
+			two := e.start("two", nil)
+			e.begin("one", map[string]any{"op": "ask", "to": "two", "message": "a", "wait_seconds": 60})
+			question := e.questionSentTo("two")
+			if restart {
+				e.restart()
+				one = globalStore.get(one.ID)
+				two = globalStore.get(two.ID)
+			} else {
+				e.drop(one)
+			}
+			e.until("both to work again", func() bool { return e.started("one") == 2 && one.teamReachable() && two.teamReachable() })
+			if text, failed := e.call("two", map[string]any{"op": "answer", "question": question, "message": "still"}); failed {
+				t.Fatal(text)
+			}
+			e.until("the answer as a message", func() bool {
+				for _, message := range e.received("one") {
+					if strings.HasSuffix(message, "> still") {
+						return true
+					}
+				}
+				return false
+			})
+		})
+	}
+}
+
+func TestTeamAskTheParent(t *testing.T) {
+	e := newTeamEnv(t)
+	parent := e.parent("peer_reply_v1")
+	e.start("one", nil)
+	asked := e.begin("one", map[string]any{"op": "ask", "to": "parent", "message": "may I?", "wait_seconds": 60})
+	var queued []*Delivery
+	e.until("the delivery", func() bool { queued = globalAgents.claimQueue(parent); return len(queued) == 1 })
+	if d := queued[0]; d.Mode != "follow_up" || !d.ReplyRequested || !strings.HasSuffix(d.Text, "> may I?") {
+		t.Fatalf("delivery = %+v", d)
+	}
+	if err := globalAgents.ack(parent, queued[0].ID, "ok", "yes you may", ""); err != nil {
+		t.Fatal(err)
+	}
+	text, failed := e.answer(asked)
+	if failed || !strings.Contains(text, "> yes you may") {
+		t.Fatalf("%q %v", text, failed)
+	}
+}
+
+func TestTeamParentsReplyAfterAHubRestartArrivesAsAMessage(t *testing.T) {
+	e := newTeamEnv(t)
+	parent := e.parent("peer_reply_v1")
+	one := e.start("one", nil)
+	e.begin("one", map[string]any{"op": "ask", "to": "parent", "message": "may I?", "wait_seconds": 60})
+	var queued []*Delivery
+	e.until("the delivery", func() bool { queued = globalAgents.claimQueue(parent); return len(queued) == 1 })
+	e.restart()
+	one = globalStore.get(one.ID)
+	e.until("the job to work again", func() bool { return e.started("one") == 2 && one.teamReachable() })
+	if err := globalAgents.ack(parent, queued[0].ID, "ok", "go on", ""); err != nil {
+		t.Fatal(err)
+	}
+	e.until("the reply as a message", func() bool {
+		for _, message := range e.received("one") {
+			if strings.HasSuffix(message, "> go on") {
+				return true
+			}
+		}
+		return false
 	})
 }
 

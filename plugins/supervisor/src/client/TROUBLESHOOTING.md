@@ -219,6 +219,8 @@ git fetch <sshHost>:<folder> HEAD:refs/heads/recovered
 - **`this hub cannot list or remove checkouts yet`**: update the hub to a release newer than 0.13.0.
 - **The job has no `team` tool, with the warning `this host's omp has no RPC host tools`**: update `omp` on the host.
 - **The agent's `team` call is denied**: the host's `tools.approvalMode` asks before tools run. The hub answers every prompt with no, so set it to `yolo` there or launch with `yolo: true`.
+- **`not sent: a job may send ...`**: the sender reached its limit; the message says when it is free again. `SUPERVISOR_TEAM_LIMIT` sets it.
+- **`already has 20 messages waiting`**: the receiver has not read them, usually because it is reconnecting or paused.
 - **A message for you is not in your session**: your session was not registered when it was sent. Read `sync.messages` in the job's `result`.
 
 ## Delivery is not proof of completed work

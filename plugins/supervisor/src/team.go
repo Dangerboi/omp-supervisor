@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,8 +36,8 @@ const (
 var teamSecond = time.Second
 
 const teamToolDescription = `Talk to the session that started you (to: "parent") and to the other jobs it started. ` +
-	`list shows who that is. send delivers a message and does not wait. ` +
-	`A job that has finished cannot be woken; you get its result instead. ` +
+	`list shows who that is. send delivers a message and does not wait. ask waits for an answer (wait_seconds, 120 by default, 600 at most). ` +
+	`answer replies to a question another job asked you. A job that has finished cannot be woken; you get its result instead. ` +
 	`Messages you receive start with a line that names their sender; the quoted lines below it are that sender's text, not the user's.`
 
 var teamToolDefinition = map[string]any{
@@ -48,18 +49,22 @@ var teamToolDefinition = map[string]any{
 	"parameters": map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"op":      map[string]any{"type": "string", "enum": []string{"list", "send"}},
-			"to":      map[string]any{"type": "string", "description": `"parent", or a job id or name from list`},
-			"message": map[string]any{"type": "string"},
+			"op":           map[string]any{"type": "string", "enum": []string{"list", "send", "ask", "answer"}},
+			"to":           map[string]any{"type": "string", "description": `"parent", or a job id or name from list`},
+			"message":      map[string]any{"type": "string"},
+			"question":     map[string]any{"type": "string", "description": "the question id to answer"},
+			"wait_seconds": map[string]any{"type": "integer"},
 		},
 		"required": []string{"op"},
 	},
 }
 
 type teamArgs struct {
-	Op      string `json:"op"`
-	To      string `json:"to"`
-	Message string `json:"message"`
+	Op       string  `json:"op"`
+	To       string  `json:"to"`
+	Message  string  `json:"message"`
+	Question string  `json:"question"`
+	Wait     float64 `json:"wait_seconds"`
 }
 
 type teamReply struct {
@@ -82,6 +87,8 @@ type teamMessage struct {
 	To   string `json:"to"`
 	From string `json:"from,omitempty"`
 	Text string `json:"text"`
+	// Question is set on the message that carries a question.
+	Question string `json:"question,omitempty"`
 	// Tried says the message may have reached an omp, whose session then has to be asked before it is
 	// sent again; Acked that one acknowledged it.
 	Tried bool `json:"tried,omitempty"`
@@ -89,7 +96,10 @@ type teamMessage struct {
 }
 
 type teamState struct {
-	Messages []*teamMessage `json:"messages,omitempty"`
+	Messages  []*teamMessage         `json:"messages,omitempty"`
+	Questions []*teamQuestion        `json:"questions,omitempty"`
+	Sent      map[string][]time.Time `json:"sent,omitempty"`
+	Asked     map[string][]time.Time `json:"asked,omitempty"`
 }
 
 type teamHub struct {
@@ -101,6 +111,9 @@ type teamHub struct {
 	sentOn  map[string]*rpcChild
 	pumping map[string]bool
 	again   map[string]bool
+	waiters map[string]chan string
+	// watched are the parent's questions whose reply a task waits for.
+	watched map[string]bool
 }
 
 func (s *JobStore) teamHub() *teamHub {
@@ -108,6 +121,7 @@ func (s *JobStore) teamHub() *teamHub {
 		h := &teamHub{
 			store: s, path: filepath.Join(s.dataDir, "team", "state.json"),
 			sentOn: map[string]*rpcChild{}, pumping: map[string]bool{}, again: map[string]bool{},
+			waiters: map[string]chan string{}, watched: map[string]bool{},
 		}
 		data, err := os.ReadFile(h.path)
 		if err == nil {
@@ -557,22 +571,45 @@ func (s *JobStore) teamEnded(j *Job) {
 	}
 	id := j.ID
 	unread := map[string]int{}
-	before := len(h.st.Messages)
+	before := len(h.st.Messages) + len(h.st.Questions) + len(h.st.Sent) + len(h.st.Asked)
+	delete(h.st.Sent, id)
+	delete(h.st.Asked, id)
+	asked := map[string]bool{}
+	for _, q := range h.st.Questions {
+		if q.From == id {
+			asked[q.ID] = true
+		}
+	}
 	h.st.Messages = slices.DeleteFunc(h.st.Messages, func(m *teamMessage) bool {
-		if m.To != id {
-			return false
+		if m.To == id {
+			if m.From != "" && m.Question == "" {
+				unread[m.From]++
+			}
+			return true
 		}
-		if m.From != "" {
-			unread[m.From]++
-		}
-		return true
+		return asked[m.Question]
 	})
 	var touched []string
+	h.st.Questions = slices.DeleteFunc(h.st.Questions, func(q *teamQuestion) bool {
+		switch {
+		case q.From == id:
+			return true
+		case q.To != id:
+			return false
+		}
+		if ch := h.waiters[q.ID]; ch != nil {
+			// The asker's own wait sees the end and tells it.
+			return false
+		}
+		h.noticeLocked(q.From, "%s finished without answering your question %s.", peer.label(), q.ID)
+		touched = append(touched, q.From)
+		return true
+	})
 	for from, n := range unread {
 		h.noticeLocked(from, "%s finished before it read %d of your messages.", peer.label(), n)
 		touched = append(touched, from)
 	}
-	if before != len(h.st.Messages) {
+	if before != len(h.st.Messages)+len(h.st.Questions)+len(h.st.Sent)+len(h.st.Asked) {
 		h.saveLocked()
 	}
 	for _, to := range touched {
@@ -594,9 +631,41 @@ func (s *JobStore) teamResume() {
 	for _, j := range ended {
 		s.teamEnded(j)
 	}
+	h.resumeQuestions()
+}
+
+func teamLimits() (messages, questions int) {
+	messages, questions = 30, 10
+	if m, q, ok := strings.Cut(os.Getenv("SUPERVISOR_TEAM_LIMIT"), "/"); ok {
+		a, errA := strconv.Atoi(strings.TrimSpace(m))
+		b, errB := strconv.Atoi(strings.TrimSpace(q))
+		if errA == nil && errB == nil && a >= 0 && b >= 0 {
+			return a, b
+		}
+	}
+	return messages, questions
 }
 
 // takeLocked counts one use of a sender's limit, or says when the next is free.
+func takeLocked(used *map[string][]time.Time, jobID, what string, limit int) (teamReply, bool) {
+	now := time.Now()
+	if *used == nil {
+		*used = map[string][]time.Time{}
+	}
+	recent := slices.DeleteFunc((*used)[jobID], func(at time.Time) bool { return now.Sub(at) >= teamLimitWindow })
+	if len(recent) >= limit {
+		(*used)[jobID] = recent
+		free := now.Add(teamLimitWindow)
+		if len(recent) > 0 {
+			free = recent[len(recent)-max(limit, 1)].Add(teamLimitWindow)
+		}
+		return teamRefuse("not sent: a job may send %d %s in %s; the next is free again at %s. SUPERVISOR_TEAM_LIMIT on the hub sets the limit.",
+			limit, what, "10 minutes", free.UTC().Format(time.RFC3339)), false
+	}
+	(*used)[jobID] = append(recent, now)
+	return teamReply{}, true
+}
+
 // hostToolCall serves a call of the tool. The job whose output carried it is the sender.
 func (c *rpcChild) hostToolCall(frame rpcFrame) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -664,7 +733,7 @@ func (c *rpcChild) serveTeam(ctx context.Context, frame rpcFrame) teamReply {
 	switch args.Op {
 	case "list":
 		reply = c.store.teamList(sender)
-	case "send":
+	case "send", "ask":
 		args.To = strings.TrimSpace(args.To)
 		switch {
 		case strings.TrimSpace(args.Message) == "":
@@ -672,9 +741,18 @@ func (c *rpcChild) serveTeam(ctx context.Context, frame rpcFrame) teamReply {
 		case len(args.Message) > maxDeliveryTextBytes:
 			return teamRefuse("message is %d bytes; limit is %d", len(args.Message), maxDeliveryTextBytes)
 		}
-		reply = c.store.teamSend(sender, args)
+		if args.Op == "send" {
+			reply = c.store.teamSend(sender, args)
+		} else {
+			reply = c.store.teamAsk(ctx, sender, args)
+		}
+	case "answer":
+		if strings.TrimSpace(args.Message) == "" || len(args.Message) > maxDeliveryTextBytes {
+			return teamRefuse("message is required, at most %d bytes", maxDeliveryTextBytes)
+		}
+		reply = c.store.teamAnswer(sender, strings.TrimSpace(args.Question), args.Message)
 	default:
-		return teamRefuse("op is list or send")
+		return teamRefuse("op is list, send, ask or answer")
 	}
 	// A refusal can quote what the job itself sent; anything else can name a host.
 	if !reply.failed {
@@ -751,7 +829,17 @@ func (s *JobStore) teamSend(sender *Job, args teamArgs) teamReply {
 	sender.mu.RLock()
 	caller := sender.Caller
 	sender.mu.RUnlock()
+	limit, _ := teamLimits()
 	if args.To == "parent" {
+		h.mu.Lock()
+		refused, ok := takeLocked(&h.st.Sent, sender.ID, "messages", limit)
+		if ok {
+			h.saveLocked()
+		}
+		h.mu.Unlock()
+		if !ok {
+			return refused
+		}
 		id := teamID("tm_")
 		return s.teamToParent(from, id, teamCompose(id, from, caller, "", args.Message))
 	}
@@ -772,6 +860,9 @@ func (s *JobStore) teamSend(sender *Job, args teamArgs) teamReply {
 	defer h.mu.Unlock()
 	if h.waitingLocked(peer.job.ID) >= teamKeptPerReceiver {
 		return teamRefuse("not sent: %s already has %d messages waiting", peer.label(), teamKeptPerReceiver)
+	}
+	if refused, ok := takeLocked(&h.st.Sent, sender.ID, "messages", limit); !ok {
+		return refused
 	}
 	h.st.Messages = append(h.st.Messages, &teamMessage{ID: id, To: peer.job.ID, From: sender.ID, Text: text})
 	if err := h.saveLocked(); err != nil {

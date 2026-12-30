@@ -260,11 +260,14 @@ A synced job can message the session that started it and the other jobs that ses
 | --- | --- |
 | `{"op": "list"}` | The parent and the jobs, with their state. |
 | `{"op": "send", "to": "parent", "message": "..."}` | Queued for your session as an aside, or as a follow-up where the session takes no asides. If your session is not registered, the message stays with the job and `result` shows it as `sync.messages`. |
-| `{"op": "send", "to": "<job id or name>", "message": "..."}` | Sent as a follow-up. |
+| `{"op": "send", "to": "<job id or name>", "message": "..."}` | Sent as a follow-up. For a job that is still preparing, in setup, reconnecting or paused it is kept, also across a hub restart, and delivered when the job works. |
+| `{"op": "ask", "to": "...", "message": "...", "wait_seconds": 60}` | Waits for the answer, 120 seconds by default and 600 at most. A question that would close a ring of jobs waiting for each other is refused. |
+| `{"op": "answer", "question": "q_...", "message": "..."}` | The reply to a question. Your session answers a job's question with its normal reply. An answer that comes after the limit arrives as a message. |
 
 - Every message starts with a line that names the sender and says that an agent wrote it, not you. The sender's text is quoted line by line below, so it cannot imitate that line.
 - A job that has finished is not woken by a sibling, which gets its status, report and branch instead. Only you can wake it, with `steer`.
-- A message is at most 32 KiB.
+- A question ends when it is answered, when its limit passes, or when the job asked finishes (the asker is told, with the result). If the asker is cancelled it is dropped. If the asker's connection drops or the hub restarts, the answer arrives as a message.
+- A job may send 30 messages and ask 10 questions in 10 minutes (`SUPERVISOR_TEAM_LIMIT`, `messages/questions`). A receiver holds at most 20 messages that it has not read. A message is at most 32 KiB.
 - A continued job stays in the same family: its old id and name reach the new one.
 
 #### Let the hub choose the host
@@ -1119,6 +1122,7 @@ Registrations persist under `<SUPERVISOR_DATA_DIR>/agents/`. Without a heartbeat
 | `SUPERVISOR_REMOTE_MACHINES_FILE` | `~/.omp/supervisor/machines.json` | Server, plugin | Path to the launch machines allowlist. |
 | `SUPERVISOR_REPOS_FILE` | `~/.omp/supervisor/repos.json` | Server, plugin | Path to the private [`sync` config](#config-files). |
 | `SUPERVISOR_GITLEAKS` | `gitleaks` on `PATH` | Server | Path to the `gitleaks` binary that scans snapshots for secrets. |
+| `SUPERVISOR_TEAM_LIMIT` | `30/10` | Server | Messages and questions a synced job may send in 10 minutes. |
 | `SUPERVISOR_SYNC_RECONNECT_MINUTES` | `30` | Server | Minutes (`1..1440`) a synced job tries to reach its host again after a lost connection. |
 | `SUPERVISOR_CHECKOUT_DAYS` | `7` | Server | Days (`1..36500`) a finished synced job keeps its checkout on the host. |
 | `SUPERVISOR_AUTH_BROKER_URL`, `OMP_AUTH_BROKER_URL` | omp's `auth.broker.url`, else `http://127.0.0.1:8765` when a broker bearer exists | Server | omp auth broker serving omp logins to `devin`, `factory`, `kimi-agents`, `gemini-agents`, and `antigravity`, and to synced jobs on [hosts without a model login](#hosts-without-a-model-login). |
