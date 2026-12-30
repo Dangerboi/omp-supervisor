@@ -3,9 +3,10 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -291,28 +292,73 @@ func TestQuotaResumeThatCannotReachTheHostReconnects(t *testing.T) {
 	old, delay := syncReconnectDelay, syncReconnectDelayMax
 	t.Cleanup(func() { syncReconnectDelay, syncReconnectDelayMax = old, delay })
 	syncReconnectDelay, syncReconnectDelayMax = 20*time.Millisecond, 50*time.Millisecond
-	e := newSyncEnv(t)
-	runAgentOmp(t, e, syncFakeOmp)
-	job := startAgentJob(t, e, agentLaunch(e, "[quota]", map[string]any{"name": "helper", "system_prompt": "p", "model": accessTask}))
-	e.until("the quota pause", func() bool {
-		job.mu.RLock()
-		defer job.mu.RUnlock()
-		return job.quotaPausedLocked() && job.monitorDone == nil
+	// The op that fails is the first one the resume sends to the host.
+	for name, c := range map[string]struct {
+		cut              string
+		continued, agent bool
+	}{
+		"a job":                            {cut: "launch"},
+		"a job with an agent":              {cut: "agent_prompt", agent: true},
+		"a continuation":                   {cut: "launch", continued: true},
+		"a continuation of an agent's job": {cut: "agent_prompt", continued: true, agent: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSyncEnv(t)
+			runAgentOmp(t, e, syncFakeOmp)
+			prompt := "[quota]"
+			if c.continued {
+				prompt = "hello"
+			}
+			args := e.args(prompt)
+			if c.agent {
+				args = agentLaunch(e, prompt, map[string]any{"name": "helper", "system_prompt": "p", "model": accessTask})
+			}
+			job := startAgentJob(t, e, args)
+			if c.continued {
+				e.final(job)
+				res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[quota]"})
+				if res.IsError {
+					t.Fatalf("steer: %v", out)
+				}
+				job = e.job(out)
+			}
+			e.until("the quota pause", func() bool {
+				job.mu.RLock()
+				defer job.mu.RUnlock()
+				return job.quotaPausedLocked() && job.monitorDone == nil
+			})
+			e.cut(c.cut, "connection refused")
+			e.cut("job_state", "connection refused")
+			globalStore.resumeAfterQuota(job)
+			e.until("the reconnect", func() bool {
+				stillRunning(t, job)
+				_, phase := syncState(job)
+				return phase == syncReconnecting
+			})
+			e.uncut(c.cut)
+			e.uncut("job_state")
+			result := e.final(job)
+			prompts := e.prompts()
+			if result["status"] != "done" || !strings.Contains(prompts[len(prompts)-1]["text"], quotaResumePrompt) {
+				t.Fatalf("result: %v, prompts: %v", result, prompts)
+			}
+		})
+	}
+}
+
+func TestFirstLaunchThatDropsReconnectsAndRunsTheTask(t *testing.T) {
+	e := newReconnectEnv(t)
+	e.cut("launch", "connection refused")
+	job := e.run("[write kept.txt]")
+	e.until("the reconnect", func() bool {
+		stillRunning(t, job)
+		_, phase := syncState(job)
+		return phase == syncReconnecting
 	})
-	for _, op := range []string{"agent_prompt", "job_state"} {
-		e.cut(op, "connection refused")
-	}
-	globalStore.resumeAfterQuota(job)
-	stillRunning(t, job)
-	if _, phase := syncState(job); phase != syncReconnecting {
-		t.Fatalf("phase: %s", phase)
-	}
-	e.uncut("agent_prompt")
-	e.uncut("job_state")
+	e.uncut("launch")
 	result := e.final(job)
-	prompts := e.prompts()
-	if result["status"] != "done" || !strings.Contains(prompts[len(prompts)-1]["text"], quotaResumePrompt) {
-		t.Fatalf("result: %v, prompts: %v", result, prompts)
+	if result["status"] != "done" || e.branchFile(job, "kept.txt") != "kept.txt" {
+		t.Fatalf("result: %v", result)
 	}
 }
 
@@ -403,7 +449,7 @@ func TestCollectionStopsAnOmpTheHostMayStillRun(t *testing.T) {
 		e.ready(job, 1)
 		fronts := e.pids("fronts")
 		// A frozen ssh of this test: it neither answers nor exits.
-		if err := syscall.Kill(fronts[len(fronts)-1], syscall.SIGSTOP); err != nil {
+		if err := exec.Command("kill", "-STOP", strconv.Itoa(fronts[len(fronts)-1])).Run(); err != nil {
 			t.Fatal(err)
 		}
 		callTool(t, handleCancel, map[string]any{"job_id": job.ID})
@@ -486,10 +532,11 @@ func TestSyncedJobOnTheDefaultMachineFindsItsHostCopy(t *testing.T) {
 		t.Fatalf("run: %v", receipt)
 	}
 	job := e.job(receipt)
-	view := syncOf(t, e.final(job))
-	if view["host"] != e.host.Alias || e.requests("sync_receive")[0]["host_copy"] != "/no/such/copy" {
+	e.until("the checkout to be asked for", func() bool { return len(e.requests("sync_receive")) > 0 })
+	if view := syncOf(t, receipt); view["host"] != e.host.Alias || e.requests("sync_receive")[0]["host_copy"] != "/no/such/copy" {
 		t.Fatalf("view: %v, receive: %v", view, e.requests("sync_receive"))
 	}
+	e.final(job)
 }
 
 func TestTwoSetupsRunAtOnceOnAHostByDefault(t *testing.T) {
@@ -549,5 +596,44 @@ func TestRemovedMachineEndsTheReconnect(t *testing.T) {
 	result := e.final(job)
 	if report, _ := result["report"].(string); result["status"] != "error" || !strings.Contains(report, "no longer configured") {
 		t.Fatalf("result: %v", result)
+	}
+}
+
+// The second cancel could not reach the host, so the hourly run has the omp to stop before it collects.
+func TestLateCollectionStopsTheOmpASecondCancelCouldNot(t *testing.T) {
+	e := newReconnectEnv(t)
+	job := e.run("[write kept.txt] [hold]")
+	e.ready(job, 1)
+	for _, op := range []string{"job_state", "job_stop"} {
+		e.cut(op, "connection refused")
+	}
+	e.lose("hold")
+	e.reconnecting(job)
+	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
+	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
+	e.awaitTasks()
+	omp := e.omps()[0].PID
+	job.mu.RLock()
+	live, failed := job.Sync.HostLive, job.Sync.Error
+	job.mu.RUnlock()
+	if !live || failed == "" || !isProcessAlive(omp) {
+		t.Fatalf("after the second cancel: host_live=%v error=%q omp alive=%v", live, failed, isProcessAlive(omp))
+	}
+	e.uncut("job_state")
+	e.uncut("job_stop")
+	stops := e.ops("job_stop")
+
+	globalStore.cleanCheckouts()
+
+	sent := e.requests("job_stop")
+	if e.ops("job_stop") != stops+1 || sent[len(sent)-1]["launch_id"] != e.requests("launch")[0]["launch_id"] {
+		t.Fatalf("job_stop: %v", sent)
+	}
+	e.allGone()
+	job.mu.RLock()
+	live, failed = job.Sync.HostLive, job.Sync.Error
+	job.mu.RUnlock()
+	if live || failed != "" || e.branchFile(job, "kept.txt") != "kept.txt" {
+		t.Fatalf("host_live=%v error=%q", live, failed)
 	}
 }

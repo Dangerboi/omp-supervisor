@@ -394,7 +394,7 @@ func TestAgentNeedsALauncherThatStoresItsPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := filepath.Join(t.TempDir(), "omp-rpc-host.mjs")
-	if err := os.WriteFile(old, bytes.Replace(launcher, []byte(`["sync", "agent"]`), []byte(`["sync"]`), 1), 0700); err != nil {
+	if err := os.WriteFile(old, bytes.Replace(launcher, []byte(`["sync", "agent", "launch_id"]`), []byte(`["sync", "launch_id"]`), 1), 0700); err != nil {
 		t.Fatal(err)
 	}
 	onHost(t, e, `'[^']*/omp-rpc-host\.mjs'`, shellQuote(old))

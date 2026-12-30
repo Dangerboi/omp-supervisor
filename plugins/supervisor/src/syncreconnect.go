@@ -240,10 +240,9 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 	if j.SessionID == "" && validSessionID(state.SessionID) {
 		j.SessionID = state.SessionID
 	}
-	// A finished turn counts when it is the last launch's. A launcher that names none is trusted only
-	// once its omp acknowledged the prompt. A refused prompt is never acknowledged, and another one
+	// A finished turn counts when it is the last launch's. A refused prompt is never acknowledged, and another one
 	// would be refused too.
-	ours := state.LaunchID == st.LaunchID || state.LaunchID == "" && st.Unsent == ""
+	ours := state.LaunchID == st.LaunchID
 	if state.State == "finished" && ours || state.Code == costCapReason {
 		s.finishFromRecordLocked(j, state)
 		j.mu.Unlock()

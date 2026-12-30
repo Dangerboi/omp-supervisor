@@ -17,7 +17,7 @@ const syncFakeOmp = `#!/usr/bin/env node
 const fs = require("fs"), os = require("os"), path = require("path");
 const argv = process.argv.slice(2);
 if (argv.includes("--version")) {
-  console.log(argv.includes("--parent-session-id") ? "--parent-session-id requires a value" : "omp 0.0.0");
+  console.log(argv.includes("--parent-session-id") ? "--parent-session-id requires a value" : "omp/0.0.0");
   process.exit(0);
 }
 if (argv[0] === "models") {

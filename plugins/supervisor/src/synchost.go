@@ -373,7 +373,7 @@ func probeHost(ctx context.Context, alias string, target *remoteMachine) (*hostH
 		}
 		return nil, err
 	}
-	if hello.Protocol < hostProtocol || !slices.Contains(hello.Features, "sync") {
+	if hello.Protocol < hostProtocol || !slices.Contains(hello.Features, "sync") || !slices.Contains(hello.Features, "launch_id") {
 		return nil, oldLauncher(alias, target)
 	}
 	return &hello, nil

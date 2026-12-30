@@ -434,7 +434,7 @@ func (s *JobStore) collectLateOne(key checkoutKey) error {
 }
 
 func stopLateAgent(ctx context.Context, target *remoteMachine, st jobSync) error {
-	return stopHostAgent(ctx, target, st.CheckoutID)
+	return stopHostAgent(ctx, target, st.CheckoutID, st.LaunchID)
 }
 
 // recordCollected saves the jobs of a checkout after a collection. The newest job's result holds the
