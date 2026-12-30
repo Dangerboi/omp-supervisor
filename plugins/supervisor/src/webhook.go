@@ -663,3 +663,32 @@ func armCompletionNotification(job *Job) {
 		globalCompletionOutbox.wake()
 	}
 }
+
+// deliverNote brings a note about a job to whoever launched it, once it is in the job's record.
+func (s *JobStore) deliverNote(j *Job, note hostNote, event string) {
+	j.mu.Lock()
+	id, parent, caller := j.ID, j.ParentSessionID, j.Caller
+	durable, ended := j.CompletionNotify != nil, j.Status != "running"
+	if durable && ended {
+		// The completion notice goes out again, and carries the note.
+		j.resetCompletionNotificationLocked()
+	}
+	j.mu.Unlock()
+	s.save(j)
+	switch {
+	case durable:
+		// A job that still runs sends its notice when it ends.
+		if ended {
+			armCompletionNotification(j)
+		}
+	case completionAgent(parent) != nil:
+		err := checkCompletionAgentPermission(parent, callerIdentity{Name: caller})
+		if err == nil {
+			text := viewFor(callerIdentity{Name: caller}).text(note)
+			_, err = deliverToAgent(parent, id, fmt.Sprintf("Supervisor job %s: %s", id, text), id+":"+event)
+		}
+		if err != nil {
+			log.Printf("job %s: its parent was not told: %v", id, err)
+		}
+	}
+}
