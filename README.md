@@ -259,11 +259,13 @@ With `"machine": "auto"`, a synced job runs on whichever SSH `omp` host can take
 
 `auto` needs `sync`, and never picks the hub's own machine. The answer names the chosen host, why it was chosen, and why each other host was left out. The same text is in the receipt as `placement: {machine, reason, left_out}`. When no host fits, the launch is refused with every reason, and nothing is started. `auto` is a reserved machine name.
 
+A host the access policy keeps the caller from using is not considered and not named, as in the `machines` list. Its agents still count toward its group.
+
 A host is left out when it:
 
 - does not answer in 30 seconds (a host behind a proxy gets 80 seconds more);
 - is full: its agent limit or its group's limit is reached, less than 4096 MB of memory is available, or its CPU was above 80% for the last 30 seconds;
-- is refused by the access or model policy. It is named in `left_out` also for a caller whose `machines` list hides it;
+- is refused by the model, tool or option policy;
 - lacks a need;
 - has no login for the job's model while the hub machine has none it can pass on;
 - runs a launcher too old to report its load. Update it with `/supervisor target add`.
