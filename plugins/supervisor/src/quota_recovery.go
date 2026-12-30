@@ -30,6 +30,8 @@ type workerAttach struct {
 	reconnect bool
 	// unsaved marks a resume of a session the host has no file of yet.
 	unsaved bool
+	// retold marks a reconnect that gives the agent its task again, as it may remember none of it.
+	retold bool
 }
 
 func frameQuotaResetAt(frame rpcFrame, now time.Time) time.Time {
@@ -287,16 +289,14 @@ func (s *JobStore) failQuotaResume(j *Job, attempt int, err error) {
 
 func (s *JobStore) endAfterQuotaLocked(j *Job, report string) {
 	if j.Sync != nil {
-		j.hostReportLocked(report)
-		j.reportPinned = true
+		j.pinHostReportLocked(report)
 		s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: 1})
 		j.mu.Unlock()
 		log.Printf("job %s: %s", j.ID, report)
 		return
 	}
 	j.Status, j.ExitCode = "error", 1
-	j.hostReportLocked(report)
-	j.reportPinned = true
+	j.pinHostReportLocked(report)
 	if j.EndTime.IsZero() {
 		j.EndTime = time.Now()
 	}

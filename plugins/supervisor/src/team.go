@@ -42,8 +42,6 @@ var teamSecond = time.Second
 // teamAckTimeout bounds the wait for omp to say it took a message.
 var teamAckTimeout = rpcAckTimeout
 
-const teamAddedLine = "--- added while answering a message that was not from the parent ---"
-
 const teamToolDescription = `Talk to the session that started you (to: "parent") and to the other jobs it started. ` +
 	`list shows who that is. send delivers a message and does not wait. ask waits for an answer (wait_seconds, 120 by default, 600 at most). ` +
 	`answer replies to a question another job asked you. A job that has finished cannot be woken; you get its result instead. ` +
@@ -353,170 +351,6 @@ func (s *JobStore) parentAgent(j *Job) *Agent {
 	return ag
 }
 
-const teamFromParent = " from the session that started you"
-
-// teamAside reports a message the hub sent that asks nothing of the job's task: any but the parent's.
-func teamAside(text string) bool {
-	rest, ok := strings.CutPrefix(text, teamHeader)
-	id, from, _ := strings.Cut(rest, " ")
-	return ok && id != "" && !strings.HasPrefix(" "+from, teamFromParent)
-}
-
-// resumes reports the hub's prompt that only takes a cut off turn up again.
-func resumes(text string) bool {
-	return !strings.HasPrefix(text, teamHeader) && (strings.HasSuffix(text, syncResumePrompt) || strings.HasSuffix(text, quotaResumePrompt))
-}
-
-// noteAsked records on the job whether what it answers now is of its task. What is said to anything
-// else is kept beside the report. One reply to such a message and to a prompt together is the report.
-func (c *rpcChild) noteAsked(message rpcMessage) {
-	text := userText(message.Content)
-	// A resumed turn answers what the cut off one did, also when a message joins it before its reply.
-	if resumes(text) {
-		added := c.job.turnAdded()
-		c.mu.Lock()
-		c.taskAsked = !added
-		c.mu.Unlock()
-		return
-	}
-	c.mu.Lock()
-	added := teamAside(text) && !c.taskAsked
-	c.taskAsked = !added
-	c.mu.Unlock()
-	c.job.mu.Lock()
-	changed := c.job.TurnAdded != added
-	c.job.TurnAdded = added
-	c.job.mu.Unlock()
-	if changed && c.store != nil {
-		c.store.save(c.job)
-	}
-}
-
-// noteTaken records that omp has the launch's prompt in the session: its own message of it has passed,
-// or omp replied after answering the prompt, which holds when it changed the text. The answer comes
-// before omp stores the prompt, and a cut in between loses it.
-func (c *rpcChild) noteTaken(message rpcMessage) {
-	c.mu.Lock()
-	prompt, accepted := strings.TrimSpace(c.initialPrompt), c.promptAccepted
-	c.mu.Unlock()
-	switch message.Role {
-	case "user":
-		if prompt == "" || !strings.Contains(userText(message.Content), prompt) {
-			return
-		}
-	case "assistant":
-		if !accepted {
-			return
-		}
-	default:
-		return
-	}
-	c.job.mu.Lock()
-	taken := c.job.Sync != nil && c.job.Sync.Unsent != ""
-	if taken {
-		c.job.Sync.Unsent = ""
-	}
-	c.job.mu.Unlock()
-	if taken && c.store != nil {
-		c.store.save(c.job)
-	}
-}
-
-// noteReplied marks that what was asked so far has had a reply.
-func (c *rpcChild) noteReplied() {
-	c.mu.Lock()
-	c.taskAsked = false
-	c.mu.Unlock()
-}
-
-// noteFailureLocked records why a turn failed, where that turn's text goes. pin keeps a report as it
-// is from then on.
-func (j *Job) noteFailureLocked(text string, pin bool) {
-	if j.TurnAdded {
-		j.Added = text
-		return
-	}
-	j.Report, j.reportPinned = text, j.reportPinned || pin
-}
-
-// takeRecordLocked takes what the host recorded of the last launch, its turns finished or cut off.
-func (j *Job) takeRecordLocked(state hostRun) {
-	if state.LaunchID != j.Sync.LaunchID {
-		return
-	}
-	// The host knows better than a hub that went before it heard of its prompt.
-	if state.PromptAccepted {
-		j.Sync.busySince = time.Time{}
-	}
-	if state.PromptTaken {
-		j.Sync.Unsent = ""
-	}
-	if report := sanitizeSecretString(state.Report); report != "" && !j.reportPinned && !cutCopy(j.Report, state.Report) {
-		j.Report = report
-	}
-	if added := sanitizeSecretString(state.Added); added != "" && !cutCopy(j.Added, state.Added) {
-		j.Added = added
-	}
-	j.TurnAdded = state.AddedTurn
-}
-
-// recordTextLimit is the length the launcher cuts a text in its record to, WATCH_TEXT_LIMIT there.
-const recordTextLimit = 64 << 10
-
-// cutCopy reports that the host's record, as it came, holds only the start of full.
-func cutCopy(full, record string) bool {
-	if len(record) < recordTextLimit {
-		return false
-	}
-	// A cut through a pair of UTF-16 units leaves a replacement character.
-	record = strings.TrimRight(record, "\uFFFD")
-	// full is as omp said it, or already masked by an earlier reading of a record.
-	return strings.HasPrefix(full, record) || strings.HasPrefix(sanitizeSecretString(full), sanitizeSecretString(record))
-}
-
-// lastSaidLocked is what the last turn left, such as why it failed.
-func (j *Job) lastSaidLocked() string {
-	if j.TurnAdded && !j.reportPinned && j.Added != "" {
-		return j.Added
-	}
-	return j.Report
-}
-
-// withAdded is a report with what was said beside it below.
-func withAdded(report, added string) string {
-	if added == "" {
-		return report
-	}
-	if report != "" {
-		report += "\n\n"
-	}
-	return report + teamAddedLine + "\n" + added
-}
-
-func (j *Job) shownReportLocked() string { return withAdded(j.Report, j.Added) }
-
-func (j *Job) turnAdded() bool {
-	j.mu.RLock()
-	defer j.mu.RUnlock()
-	return j.TurnAdded
-}
-
-func userText(content json.RawMessage) string {
-	var text string
-	if json.Unmarshal(content, &text) == nil {
-		return text
-	}
-	var blocks []rpcContent
-	if json.Unmarshal(content, &blocks) != nil {
-		return ""
-	}
-	parts := make([]string, len(blocks))
-	for i, block := range blocks {
-		parts[i] = block.Text
-	}
-	return strings.Join(parts, "\n")
-}
-
 func teamSource(from teamPeer) *PromptSource {
 	return &PromptSource{Kind: "agent", From: "job " + from.job.ID, Name: from.name, Route: "omp"}
 }
@@ -625,13 +459,12 @@ func (c *rpcChild) teamHeld() (map[string]bool, error) {
 }
 
 // teamSeen drops the messages omp says it has taken into its session.
-func (c *rpcChild) teamSeen(message json.RawMessage) {
-	var msg rpcMessage
-	if c.store == nil || json.Unmarshal(message, &msg) != nil || msg.Role != "user" {
+func (c *rpcChild) teamSeen(text string) {
+	if c.store == nil {
 		return
 	}
 	found := map[string]bool{}
-	teamMessageIDs(userText(msg.Content), found)
+	teamMessageIDs(text, found)
 	if len(found) == 0 {
 		return
 	}

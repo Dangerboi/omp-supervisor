@@ -753,8 +753,10 @@ func (s *JobStore) beginLaunch(attach *workerAttach, launchID, prompt string) er
 		return fmt.Errorf("job %s ended before omp started", j.ID)
 	}
 	j.Sync.LaunchID, j.Sync.Unsent = launchID, prompt
-	// Any prompt but a resume starts a turn of the task, whether or not omp's frame of it is heard.
-	if !resumes(prompt) {
+	// Only a launch that takes a cut off turn up again goes on with it: a quota resume, or a reconnect
+	// that does not give the task anew. Any other starts a turn of the task, whether or not omp's frame
+	// of its prompt is heard.
+	if attach.attempt == 0 && (!attach.reconnect || attach.retold) {
 		j.TurnAdded = false
 	}
 	if !attach.reconnect && attach.attempt == 0 && (j.Sync.Phase == syncPreparing || j.Sync.Phase == syncSetup) {
@@ -775,8 +777,7 @@ func (s *JobStore) settlePrepare(j *Job, err error) {
 	// A start that fails as the hub stops, say for its closed gateway, is no failure of the job: the next
 	// start judges it, and ends one that is not held as interrupted while preparing.
 	if err != nil && !claimsNothing() && j.Status == "running" && j.Sync.Pending == nil {
-		j.hostReportLocked(fmt.Sprintf("The synced job could not start on %s: %s", j.Machine, sanitizeSecretString(err.Error())))
-		j.reportPinned = true
+		j.pinHostReportLocked(fmt.Sprintf("The synced job could not start on %s: %s", j.Machine, sanitizeSecretString(err.Error())))
 		log.Printf("job %s: %s", j.ID, j.Report)
 		s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})
 	}
@@ -958,13 +959,13 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 		// What the turn said answers the repair and is read now, once: a follow-up's too, and also
 		// when the repair was collected before or never reached the checkout.
 		if good {
-			turn.confirm(turn.keptAsGiven(j.shownReportLocked()))
+			turn.confirm(turn.keptAsGiven(j.saidLocked().shown()))
 		}
 		if turn.Open {
 			turn.Done = good
 			// What the job said before its repair comes back where nothing replaced it.
 			if good && turn.Job == j.ID {
-				j.Report, j.Added = turn.saidOr(j.Report, j.Added)
+				j.setSaidLocked(j.saidLocked().or(turn.Said))
 			}
 		}
 		st.Repair = &turn

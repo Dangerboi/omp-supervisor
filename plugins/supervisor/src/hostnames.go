@@ -39,6 +39,12 @@ func (j *Job) hostReportLocked(report string) {
 	j.Report, j.ReportFrom = report, j.Machine
 }
 
+// pinHostReportLocked sets such a report as the last word: nothing its omp says replaces it.
+func (j *Job) pinHostReportLocked(report string) {
+	j.hostReportLocked(report)
+	j.reportPinned = true
+}
+
 const withheldHostText = "(withheld: the Supervisor cannot read its machines or policy file, so it cannot tell which host names you may see)"
 
 // hostView shows the host texts of one answer to a caller. It reads nothing until a text needs it.
