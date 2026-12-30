@@ -238,9 +238,6 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 	if result.onlyHere {
 		onlyHere = fmt.Errorf("the checkout holds work that cannot be brought back: %s", hostText(strings.Join(result.warnings, " ")))
 	}
-	for i, warning := range result.warnings {
-		result.warnings[i] = hostText(warning)
-	}
 	j.mu.Lock()
 	late = j.Sync.Error.Text != ""
 	closed := j.recordResultLocked(result)

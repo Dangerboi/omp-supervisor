@@ -535,7 +535,7 @@ func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remot
 		// Its command runs on the host until the host's answer says otherwise, also across a restart.
 		j.Sync.Phase, j.Sync.HostLive = syncSetup, true
 	}
-	j.Sync.addWarningsLocked(j.Machine, checkout.Warnings...)
+	j.hostWarnsLocked(checkout.Warnings)
 	j.CWD = checkout.CWD
 	j.mu.Unlock()
 	// Saved before anything runs: a restart from here on collects the checkout.

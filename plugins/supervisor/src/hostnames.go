@@ -31,6 +31,13 @@ type hostNote struct {
 	Text    string `json:"text,omitempty"`
 }
 
+// hostWarnsLocked keeps warnings the job's host worded, which may quote file names and git.
+func (j *Job) hostWarnsLocked(warnings []string) {
+	for _, text := range warnings {
+		j.Sync.addWarningsLocked(j.Machine, hostText(text))
+	}
+}
+
 // addWarningsLocked keeps what was said about machine, each text once.
 func (s *jobSync) addWarningsLocked(machine string, warnings ...string) {
 	for _, text := range warnings {

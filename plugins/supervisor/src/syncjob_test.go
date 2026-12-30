@@ -41,6 +41,7 @@ function act(text, id) {
   streaming = true;
   for (const match of text.matchAll(/\[write ([\w.-]+)\]/g)) fs.writeFileSync(match[1], match[1] + "\n");
   if (text.includes("[reset]")) require("child_process").execSync("git reset -q --hard HEAD~1");
+  for (const match of text.matchAll(/\[nested ([^\]]+)\]/g)) require("child_process").execFileSync("sh", ["-c", 'git init -q "$1" && git -C "$1" commit -q --allow-empty -m nested', "sh", match[1]]);
   if (text.includes("[side]")) require("child_process").execSync("git checkout -q -b side && git commit -q --allow-empty -m side-work && git checkout -q -");
   if (text.includes("[env]")) {
     // Not NAME=value, which the hub would mask by a rule of its own.
@@ -587,6 +588,14 @@ func TestSyncedJobBringsBackACommitItsResultDoesNotReach(t *testing.T) {
 	warnings, _ := json.Marshal(view["warnings"])
 	if view["extras"] != float64(1) || !strings.Contains(string(warnings), "side-work") {
 		t.Fatalf("extras %v and warnings %s do not tell of the commit", view["extras"], warnings)
+	}
+}
+
+func TestAWarningOfTheHostCarriesNoSecret(t *testing.T) {
+	e := newSyncEnv(t)
+	warnings, _ := json.Marshal(syncOf(t, e.final(e.run("[nested password=hunter22]")))["warnings"])
+	if !strings.Contains(string(warnings), "is a git repository of its own") || strings.Contains(string(warnings), "hunter22") {
+		t.Fatalf("warnings: %s", warnings)
 	}
 }
 

@@ -195,7 +195,7 @@ func (j *Job) recordResultLocked(result syncResult) (closed bool) {
 			j.Sync.ResultBranch = result.branch
 		}
 	}
-	j.Sync.addWarningsLocked(j.Machine, result.warnings...)
+	j.hostWarnsLocked(result.warnings)
 	return closed
 }
 
