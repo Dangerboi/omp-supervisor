@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"maps"
 	"regexp"
 	"slices"
@@ -214,29 +213,6 @@ func loadHostPool(caller callerIdentity) (hostPool, error) {
 	return pool, nil
 }
 
-// placedLaunch is a launch whose host has been chosen, with what startSyncJob takes over.
-type placedLaunch struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	jobID, machine string
-	hello          *hostHello
-	snap           *repoSnapshot
-	chosen         placement
-	slot           *reservation
-	// down lists the hosts that did not answer, and held is set when the job waits for one.
-	down []hostDownInfo
-	held *heldLaunch
-}
-
-// done frees what the launch still holds. A job it started is counted by now.
-func (p *placedLaunch) done() {
-	if p.slot != nil {
-		p.slot.release()
-	}
-	p.snap.discard()
-	p.cancel()
-}
-
 // placementAsk is what every candidate is asked about.
 type placementAsk struct {
 	spec      jobSpec
@@ -315,53 +291,32 @@ func (p *placer) couldMeet(c hostCandidate, target *remoteMachine, needs []strin
 }
 
 // placeSyncJob chooses the host of a synced job and reserves its place there.
-func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
+func (s *JobStore) placeSyncJob(spec jobSpec) (_ *preparedLaunch, err error) {
 	release := spec.release
 	switch {
 	case spec.Sync == nil:
 		return nil, fmt.Errorf(`machine "auto" chooses the host of a synced job; add sync, or name a machine`)
 	case spec.Continue || normalizeSessionID(spec.SessionID) != "":
 		return nil, fmt.Errorf(`machine "auto" starts a new job, and a session stays on its host; name that machine, or drop session_id and continue`)
-	case release == nil && strings.TrimSpace(spec.CWD) == "":
-		return nil, fmt.Errorf("sync needs cwd: the folder on the Supervisor host of the repository to copy")
 	}
-	if err := checkSyncAccess(spec.Caller); err != nil {
-		return nil, err
-	}
-	base, jobID, cwd := context.Background(), "", ""
+	var jobID string
 	if release != nil {
-		base, jobID = release.ctx, release.job.ID
+		jobID = release.job.ID
 	} else {
-		if cwd, err = resolveJobCwd(spec.CWD); err != nil {
-			return nil, err
-		}
 		jobID = generateJobID()
 	}
 	// The choice and the launch that follows share the launch's one limit.
-	ctx, cancel := context.WithTimeout(base, syncLaunchLimit)
-	placed := &placedLaunch{ctx: ctx, cancel: cancel, jobID: jobID}
+	placed, err := openLaunch(spec, jobID)
+	if err != nil {
+		return nil, err
+	}
 	defer func() {
-		if err == nil {
-			return
+		if err != nil {
+			err = placed.late(err)
+			placed.done()
 		}
-		if ctx.Err() != nil {
-			err = fmt.Errorf("the launch did not finish within %s, so nothing was started: %w", syncLaunchLimit, err)
-		}
-		if placed.snap != nil {
-			placed.snap.discard()
-		}
-		cancel()
 	}()
-	var commonDir string
-	if release != nil {
-		placed.snap = release.snapshot()
-		commonDir = placed.snap.CommonDir
-	} else if commonDir, err = repoCommonDir(ctx, cwd); err != nil {
-		return nil, err
-	}
-	if err := repoEnabled(commonDir); err != nil {
-		return nil, err
-	}
+	ctx := placed.ctx
 	pool, err := loadHostPool(spec.Caller)
 	if err != nil {
 		return nil, err
@@ -370,7 +325,7 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 		return nil, fmt.Errorf(`machine "auto" needs an SSH omp host, and machines.json has none`)
 	}
 	if release == nil {
-		if placed.snap, err = takeSnapshot(ctx, cwd, placed.jobID, spec.Sync.From == "commit"); err != nil {
+		if placed.snap, err = takeSnapshot(ctx, placed.cwd, placed.jobID, spec.Sync.From == "commit"); err != nil {
 			return nil, err
 		}
 	}
@@ -392,45 +347,37 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 		}
 	}
 
-	placed.chosen, placed.slot = p.slots.reserve(ctx, placementRequest{Needs: needs}, candidates, pool.config.groups, s.runningAgents, time.Now())
-	var could, away []string
+	chosen, slot := p.slots.reserve(ctx, placementRequest{Needs: needs}, candidates, pool.config.groups, s.runningAgents, time.Now())
+	placed.placement, placed.slot = &chosen, slot
+	var could []string
 	if spec.canAnswer() && release == nil {
 		for i, c := range candidates {
 			if c.Unreachable == "" {
 				continue
 			}
-			info := hostDownInfo{Machine: c.Machine, Reason: c.Unreachable, Via: hostVia(ctx, pool.hosts[c.Machine])}
-			if spec.HostDown == hostDownSkip {
-				info.Skipped = true
-				if err := s.skips().set(sessionKey(spec.Caller, spec.RootSessionID), c.Machine, true); err != nil {
-					log.Printf("the skip of %s could not be saved: %v", c.Machine, err)
-				}
-			}
-			placed.down, away = append(placed.down, info), append(away, c.Machine)
+			placed.down = append(placed.down, s.noteHostDown(ctx, spec, c.Machine, c.Unreachable, pool.hosts[c.Machine]))
 			if p.couldMeet(candidates[i], pool.hosts[c.Machine], needs) {
 				could = append(could, c.Machine)
 			}
 		}
 	}
-	full := placed.chosen.leftFor(leftFull)
-	if placed.slot == nil && release != nil && (full || placed.chosen.leftFor(leftUnreachable)) {
+	full := chosen.leftFor(leftFull)
+	if placed.slot == nil && release != nil && (full || chosen.leftFor(leftUnreachable)) {
 		// A host that is full or away takes the job later.
 		return nil, errStillWaiting
 	}
 	if placed.slot == nil {
 		// Held only for a job that no host could take even with room, but one that is away.
-		if spec.HostDown == hostDownAsk && len(could) > 0 && !full {
-			placed.held = &heldLaunch{Auto: true, Hosts: could, Down: placed.down}
-			placed.machine = could[0]
-			return placed, nil
+		if full {
+			could = nil
 		}
-		err := noHostFits(placed.chosen)
-		if spec.HostDown == hostDownSkip && len(away) > 0 {
-			err = fmt.Errorf("%w. Skipped for this session from now on: %s", err, strings.Join(away, ", "))
+		if placed.held, err = heldOrRefused(spec, true, could, placed.down, noHostFits(chosen)); err != nil {
+			return nil, err
 		}
-		return nil, err
+		placed.machine = could[0]
+		return placed, nil
 	}
-	placed.machine = placed.chosen.Machine
+	placed.machine = chosen.Machine
 	placed.hello = hellos[slices.Index(pool.aliases, placed.machine)]
 	return placed, nil
 }

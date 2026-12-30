@@ -1566,8 +1566,8 @@ type jobSpec struct {
 	ctx context.Context
 	// lease is the one the launch chose its model access with, for the first omp start.
 	lease *gatewayLease
-	// placed is set for a launch whose host was chosen.
-	placed *placedLaunch
+	// prepared is set for a launch whose host was chosen.
+	prepared *preparedLaunch
 	// HostDown says what the caller does about a host that does not answer.
 	HostDown string
 	// asked is the launch before a host's rules were applied to it, which a held job keeps.
@@ -1614,7 +1614,7 @@ func startJob(spec jobSpec) (*Job, error) {
 			return nil, err
 		}
 		defer placed.done()
-		spec.Machine, spec.placed = placed.machine, placed
+		spec.Machine, spec.prepared = placed.machine, placed
 	}
 	if b, alias, err := resolveBackend(spec.Machine); err != nil {
 		return nil, err
@@ -1680,7 +1680,7 @@ func startJob(spec jobSpec) (*Job, error) {
 			return nil, fmt.Errorf("sync starts in a new checkout, which has no previous session to continue; drop continue or sync")
 		case spec.attach == nil && spec.Sync.prior == nil && normalizeSessionID(spec.SessionID) != "":
 			return nil, fmt.Errorf("sync starts in a new checkout, and a session_id resumes a session of another folder; drop session_id or sync")
-		case spec.attach == nil && spec.placed == nil && spec.release == nil && len(spec.Sync.Needs) > 0:
+		case spec.attach == nil && spec.prepared == nil && spec.release == nil && len(spec.Sync.Needs) > 0:
 			return nil, fmt.Errorf(`sync.needs chooses a host, so it only works with machine "auto"`)
 		case spec.attach == nil && spec.Sync.prior != nil && spec.Sync.prior.Checkout == "":
 			return nil, fmt.Errorf("the job ended before a checkout was made on the host; start a new run with sync")
@@ -1745,17 +1745,26 @@ func startJob(spec jobSpec) (*Job, error) {
 		switch {
 		case spec.release != nil:
 			jobID = spec.release.job.ID
-		case spec.placed != nil:
-			jobID = spec.placed.jobID
+		case spec.prepared != nil:
+			jobID = spec.prepared.jobID
 		default:
 			jobID = generateJobID()
 		}
 		logPath = filepath.Join(store.logsDir, fmt.Sprintf("%s.log", jobID))
 	}
 
+	// decide writes on a job what this launch, for this host, says of it. A held job gets it again when
+	// it is released, so what depends on the host is set here.
+	decide := func(job *Job) {
+		job.Machine, job.Steerable = spec.Machine, spec.Steerable
+		job.Model, job.ModelResolved, job.ThinkingRequested = rawModel, "", thinking
+		job.FallbackPolicy, job.AllowedModels = plan.Policy, plan.Allowed
+		job.Tools, job.ModelRules = spec.Tools, modelRules
+		job.PolicyViolations = append(nonEmpty(policyViolation), grant.Reports...)
+	}
+
 	newJob := func() *Job {
-		return &Job{
-			Machine:            spec.Machine,
+		job := &Job{
 			ID:                 jobID,
 			SessionID:          sessionID,
 			ParentSessionID:    spec.ParentSessionID,
@@ -1768,17 +1777,10 @@ func startJob(spec jobSpec) (*Job, error) {
 			IdempotencyScope:   spec.IdempotencyScope,
 			SecondaryParents:   mergeSecondaryParents(nil, spec.SecondaryParents, spec.RootSessionID),
 			MetadataVersion:    metadataVersion,
-			Model:              rawModel,
 			ModelRequested:     rawModel,
 			Fallback:           false,
-			FallbackPolicy:     plan.Policy,
-			AllowedModels:      plan.Allowed,
-			ModelRules:         modelRules,
 			Caller:             grant.Caller.Name,
-			Tools:              spec.Tools,
 			MaxCost:            spec.MaxCost,
-			ThinkingRequested:  thinking,
-			PolicyViolations:   append(nonEmpty(policyViolation), grant.Reports...),
 			Prompt:             spec.Prompt,
 			Source:             spec.Source,
 			Title:              title,
@@ -1787,12 +1789,13 @@ func startJob(spec jobSpec) (*Job, error) {
 			MaxTime:            maxTime,
 			LogPath:            logPath,
 			Status:             "running",
-			Steerable:          spec.Steerable,
 			StartTime:          time.Now(),
 		}
+		decide(job)
+		return job
 	}
 	if spec.Sync != nil && spec.Sync.prior == nil && spec.attach == nil {
-		return startSyncJob(spec, remote, newJob(), limit, modelWanted{
+		return startSyncJob(spec, remote, newJob(), decide, limit, modelWanted{
 			Raw: rawModel, Model: askedName, Thinking: thinking, Plan: plan, Rules: modelRules,
 			Destination: policyForMachine(spec.Machine, remote),
 		})
@@ -2348,7 +2351,7 @@ func launchRun(spec jobSpec, resumeJobID string) (*Job, error) {
 	job, err := startJob(spec)
 	if err != nil && spec.Sync != nil && spec.Sync.Slot != "" {
 		// A launch for no machine gives its reserved place back.
-		globalStore.takeSlot(spec.Sync.Slot, "")
+		globalStore.takeSlot(spec.Sync.Slot, "", "")
 	}
 	return job, err
 }

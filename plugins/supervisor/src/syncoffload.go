@@ -276,8 +276,8 @@ func (p *placer) offer(r *reservation, cancel context.CancelFunc) string {
 	return id
 }
 
-// takeSlot gives the launch on machine the place that place reserved for it, or nil.
-func (s *JobStore) takeSlot(id, machine string) *reservation {
+// takeSlot gives job jobID on machine the place that place reserved for its launch, or nil.
+func (s *JobStore) takeSlot(id, machine, jobID string) *reservation {
 	if id == "" {
 		return nil
 	}
@@ -294,7 +294,7 @@ func (s *JobStore) takeSlot(id, machine string) *reservation {
 		slot.r.release()
 		return nil
 	}
-	slot.r.keep()
+	slot.r.attach(jobID)
 	return slot.r
 }
 

@@ -253,8 +253,8 @@ func (s *JobStore) releaseHeld(ctx context.Context, j *Job, held heldLaunch, hos
 	return err
 }
 
-// startReleased moves what the launch decided for the host onto the held job, and starts it.
-func (s *JobStore) startReleased(spec jobSpec, decided *Job, remote *remoteMachine) error {
+// startReleased hands what the launch decided for the host to the held job, and starts it.
+func (s *JobStore) startReleased(spec jobSpec, decided *jobSync, decide func(*Job), slot *reservation, remote *remoteMachine) error {
 	release := spec.release
 	j := release.job
 	// The stop may have begun while the host was asked.
@@ -267,10 +267,9 @@ func (s *JobStore) startReleased(spec jobSpec, decided *Job, remote *remoteMachi
 		hubGateway().Revoke(j.ID)
 		return errStillWaiting
 	}
-	if placed := spec.placed; placed != nil {
+	if slot != nil {
 		// Before the job is counted, so that no other choice counts it twice.
-		placed.slot.attach(j.ID)
-		decided.Sync.Placement = &placed.chosen
+		slot.attach(j.ID)
 	}
 	j.mu.Lock()
 	if j.agentOverLocked() {
@@ -279,7 +278,7 @@ func (s *JobStore) startReleased(spec jobSpec, decided *Job, remote *remoteMachi
 		return nil
 	}
 	st := j.Sync
-	next := *decided.Sync
+	next := *decided
 	next.Root, next.cancel, next.launched, next.Held = st.Root, st.cancel, st.launched, st.Held
 	added := next.Warnings
 	next.Warnings = st.Warnings
@@ -290,15 +289,14 @@ func (s *JobStore) startReleased(spec jobSpec, decided *Job, remote *remoteMachi
 		next.Placement = st.Placement
 	}
 	*st = next
-	j.Machine, j.Tools, j.ModelRules, j.Steerable = decided.Machine, decided.Tools, decided.ModelRules, decided.Steerable
-	j.FallbackPolicy, j.AllowedModels, j.PolicyViolations = decided.FallbackPolicy, decided.AllowedModels, decided.PolicyViolations
-	j.Model, j.ModelResolved, j.ThinkingRequested = decided.Model, decided.ModelResolved, decided.ThinkingRequested
+	decide(j)
+	j.reportAccessModel(next.Access)
 	j.mu.Unlock()
 	if err := s.save(j); err != nil {
 		return err
 	}
 	// From here the job is started as every other is.
-	spec.release, spec.placed = nil, nil
+	spec.release, spec.prepared = nil, nil
 	return s.sendAndStart(release.ctx, j, spec, remote)
 }
 

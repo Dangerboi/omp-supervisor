@@ -243,13 +243,6 @@ func (r *reservation) attach(jobID string) {
 	r.set.held[r] = struct{}{}
 }
 
-// keep takes the place off the context it was reserved with, for a launch that now owns it.
-func (r *reservation) keep() {
-	r.set.mu.Lock()
-	defer r.set.mu.Unlock()
-	r.ctx = context.Background()
-}
-
 // release frees the place. A job that ends calls it too, in case it was never counted.
 func (r *reservation) release() {
 	r.set.mu.Lock()
