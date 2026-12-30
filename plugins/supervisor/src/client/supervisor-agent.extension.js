@@ -1570,8 +1570,11 @@ function taskSpawns(input) {
     return new Set(names).size === names.length ? input.tasks : null;
 }
 
-const needsThisMachine = item => item.isolated === true || item.tools?.length > 0 || item.outputSchema !== undefined
-    || item.schemaMode !== undefined || item.effort !== undefined || item.model !== undefined;
+// A spawn may move only with these keys set, so that a parameter the hub does not carry is not lost.
+// solutionSpace only helps omp pick an effort, and i is omp's note of what the call is for.
+const MOVABLE_KEYS = new Set(["name", "agent", "task", "solutionSpace", "wake", "context", "tasks", "i"]);
+const needsThisMachine = input => Object.entries(input).some(([key, value]) => value !== undefined && !MOVABLE_KEYS.has(key)
+    && !(key === "isolated" && !value) && !(key === "tools" && !value?.length));
 
 // The hub is asked nothing about a folder whose private entry is not on.
 async function repoTurnedOn(cwd) {
@@ -1742,7 +1745,7 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         if (!sessionId || await taskNeedsApproval(pi, ctx, input)) return;
         const eligible = [];
         for (const item of spawns) {
-            if (needsThisMachine(item) || tracker.keptHere.has(spawnKey(item.agent, item.task))) continue;
+            if (needsThisMachine(input) || needsThisMachine(item) || tracker.keptHere.has(spawnKey(item.agent, item.task))) continue;
             const found = await remoteAgentDefinition(pi, ctx, item.agent || "task", {});
             if (!found.error && !found.blocking && !found.structured) eligible.push({ item, ...found });
         }
@@ -2472,7 +2475,10 @@ async function targetAdd(tokens, endpoint) {
         return `${out.join("\n")}\nCannot read ${machinesFilePath()}: ${errorMessage(error)}`;
     }
     const previous = machines[name] && typeof machines[name] === "object" ? machines[name] : {};
+    // How the old entry was reached, and what backend it named, are this command's to say.
+    const { proxyCommand: _proxy, factoryComputer: _factory, sshOptions: _options, kind: _kind, options: _backend, ...kept } = previous;
     machines[name] = {
+        ...kept,
         sshHost,
         description: typeof previous.description === "string" && previous.description ? previous.description : `${probe.hostname} (${probe.platform}/${probe.arch}), added by /supervisor target add`,
         hostname: probe.hostname,
@@ -2482,10 +2488,7 @@ async function targetAdd(tokens, endpoint) {
         ...(proxyCommand ? { proxyCommand } : {}),
         ...(factoryComputer ? { factoryComputer } : {}),
         ...(sshOptions.length ? { sshOptions } : {}),
-        ...(previous.maxCommands ? { maxCommands: previous.maxCommands } : {}),
-        ...Object.fromEntries(["limits", "group", "tags", "via"].filter(key => previous[key] !== undefined).map(key => [key, previous[key]])),
         home: toPosix(probe.home),
-        ...(previous.default === true ? { default: true } : {}),
     };
     writeJsonFile(machinesFilePath(), machines);
     out.push(`${previous.sshHost ? "replaced" : "added"} ${name} in ${machinesFilePath()}: ${command}`);

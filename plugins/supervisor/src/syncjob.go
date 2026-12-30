@@ -134,6 +134,9 @@ type syncRun struct {
 	busySince time.Time
 }
 
+// starting says that the host may be preparing the checkout or running setup, and omp has not started.
+func (s *jobSync) starting() bool { return s.Phase == syncPreparing || s.Phase == syncSetup }
+
 // syncLink is what is known of the connection to the host's omp. A new run replaces it whole.
 type syncLink struct {
 	// HostLive marks that the host may still run this job's omp or command: it is stopped before collecting.
@@ -391,14 +394,14 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 	}
 	preparing := st.Phase == syncPreparing || st.Phase == syncWaiting
 	// No omp of this checkout's first job was started, so the id the hub picked names no session.
-	if (preparing || st.Phase == syncSetup) && st.CheckoutID == j.ID {
+	if (st.starting() || st.Phase == syncWaiting) && st.CheckoutID == j.ID {
 		j.SessionID, st.Unstarted = "", true
 	}
 	if st.cancel != nil {
 		st.cancel()
 	}
 	// No omp runs in these phases: nothing else closes the capture.
-	if preparing || st.Phase == syncSetup || st.Phase == syncReconnecting {
+	if st.starting() || st.Phase == syncWaiting || st.Phase == syncReconnecting {
 		j.finishCaptureLocked()
 	}
 	// The first end is that of the author's turn: a later cancel does not undo a finished repair.
@@ -788,7 +791,7 @@ func (s *JobStore) recoverSync(j *Job) {
 func (s *JobStore) settleUnstarted(j *Job) {
 	j.mu.Lock()
 	phase := j.Sync.Phase
-	if j.Status != "running" || phase != syncPreparing && phase != syncSetup {
+	if j.Status != "running" || !j.Sync.starting() {
 		j.mu.Unlock()
 		return
 	}

@@ -487,3 +487,12 @@ test("a repeat of a moved call names the agents that have finished", async () =>
   expect(answer.reason).toContain("Still running: Two, Three");
   expect(h.sent("run")).toHaveLength(3);
 });
+
+test("a spawn with a parameter the hub cannot carry stays here", async () => {
+  const h = await harness(hubPlacing([there()]));
+  const work = (name: string, extra: object = {}) => ({ name, agent: "task", task: name, solutionSpace: "x", ...extra });
+  const input = batch(work("Later", { priority: "high" }), work("Plain", { isolated: false, tools: [] }));
+  const { answer } = await h.task(input);
+  expect(h.sent("run").map(args => args.title)).toEqual(["Plain"]);
+  expect(answer.input.tasks.map((item: any) => item.name)).toEqual(["Later"]);
+});

@@ -148,11 +148,11 @@ test.skipIf(process.platform === "win32")("target add over an existing entry kee
   process.env.PATH = `${bin}:${process.env.PATH}`;
   const machines = join(home, ".omp", "supervisor", "machines.json");
   mkdirSync(join(home, ".omp", "supervisor"), { recursive: true });
-  writeFileSync(machines, JSON.stringify({ box: { sshHost: "old", description: "build box", maxCommands: 5, limits: { agents: 4 }, group: "rack", tags: ["gpu"], via: "bastion" } }));
+  writeFileSync(machines, JSON.stringify({ box: { sshHost: "old", description: "build box", maxCommands: 5, limits: { agents: 4 }, group: "rack", tags: ["gpu"], via: "bastion", policy: { callers: ["me"] } } }));
   globalThis.fetch = async () => Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "{\"machines\":[{\"id\":\"box\"}]}" }] } });
   const { run } = load(shippedAgent);
   expect(await run("target add box box.example")).toContain(`replaced box in ${machines}`);
-  expect(JSON.parse(readFileSync(machines, "utf8")).box).toMatchObject({ sshHost: "box.example", description: "build box", maxCommands: 5, limits: { agents: 4 }, group: "rack", tags: ["gpu"], via: "bastion" });
+  expect(JSON.parse(readFileSync(machines, "utf8")).box).toMatchObject({ sshHost: "box.example", description: "build box", maxCommands: 5, limits: { agents: 4 }, group: "rack", tags: ["gpu"], via: "bastion", policy: { callers: ["me"] } });
 }, 30000);
 
 test("on waits while the hub rewrites the file, and takes over a lock a killed writer left", async () => {

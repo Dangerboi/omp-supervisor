@@ -677,3 +677,33 @@ func TestCleanerAsksForNoSizes(t *testing.T) {
 		t.Errorf("requests: %s", got)
 	}
 }
+
+func TestARefusedRemovalDoesNotNameAHiddenHost(t *testing.T) {
+	e := newCleanupEnv(t)
+	job := e.run("[write mine.txt]")
+	e.final(job)
+	machines := os.Getenv("SUPERVISOR_REMOTE_MACHINES_FILE")
+	data, err := os.ReadFile(machines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries map[string]any
+	if err := json.Unmarshal(data, &entries); err != nil {
+		t.Fatal(err)
+	}
+	entries["bastion"] = map[string]any{"sshHost": "bastion", "command": "true", "home": "/home/x", "policy": hidden()}
+	writeMachines, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(machines, writeMachines, 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeFake(t, filepath.Join(e.host.Dir, "ssh"), "#!/bin/sh\n[ \"$1\" = -G ] && exit 0\necho 'ssh: connect to host bastion port 22: Connection refused' >&2\nexit 255\n")
+	sshResolutions.Clear()
+
+	res, out := callTool(t, handleCheckouts, map[string]any{"remove": job.ID})
+	if text := errText(out); !res.IsError || !strings.Contains(text, "stays") || strings.Contains(text, "bastion") {
+		t.Fatalf("remove: %v", out)
+	}
+}

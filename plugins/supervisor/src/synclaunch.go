@@ -451,7 +451,7 @@ func (s *JobStore) beginLaunch(attach *workerAttach, launchID, prompt string) er
 	// that does not give the task anew. Any other starts a turn of the task, whether or not omp's frame
 	// of its prompt is heard.
 	j.beginTurnLocked(launchID, prompt, attach.attempt == 0 && (!attach.reconnect || attach.retold))
-	if !attach.reconnect && attach.attempt == 0 && (j.Sync.Phase == syncPreparing || j.Sync.Phase == syncSetup) {
+	if !attach.reconnect && attach.attempt == 0 && j.Sync.starting() {
 		j.Sync.Phase = syncWorking
 	}
 	j.mu.Unlock()

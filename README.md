@@ -198,7 +198,7 @@ You need:
 
 - A hub newer than 0.13.0, and a session on the hub's own machine, because the hub reads your files.
 - `git` 2.40 or newer and [`gitleaks`](https://github.com/gitleaks/gitleaks) on the hub's machine.
-- An SSH `omp` host with `git` and the current launcher. Update the launcher by running `/supervisor target add <name> <sshHost>` again on the hub host, with the same flags as before. This rewrites the host's entry in `machines.json` without its `policy`, so copy that first and put it back. `limits`, `group`, `tags`, `via` and `maxCommands` are kept.
+- An SSH `omp` host with `git` and the current launcher. Update the launcher by running `/supervisor target add <name> <sshHost>` again on the hub host, with the same flags as before. This rewrites the host's entry in `machines.json` and keeps the other settings in it, `policy` included.
 
 #### Turn a repo on
 

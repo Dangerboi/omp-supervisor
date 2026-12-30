@@ -20,8 +20,9 @@ const (
 	maxTipChecks  = 256
 )
 
-// checkFailure is the step of a check that failed and what to say of it. Zero means both passed.
-type checkFailure struct{ step, why string }
+// checkFailure is the step of a check that failed, what to say of it and what to tell an author who has
+// to fix it. Zero means both passed.
+type checkFailure struct{ step, why, task string }
 
 func dropCheckRef(ctx context.Context, root, jobID string) {
 	if err := dropSnapshot(context.WithoutCancel(ctx), root, landCheckStem+jobID); err != nil {
@@ -89,7 +90,7 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 		return fail("%s, and %s fails without the job's change too, so no repair was tried%s", bad.why, st.Branch, strings.TrimPrefix(reason, bad.why))
 	}
 	full, _ := tailCut(said, maxRepairOutput)
-	out := repairable(repairFailure{reason: reason, detail: bad.why + "; its last output:\n" + full, tip: tip, tree: tree})
+	out := repairable(repairFailure{reason: reason, detail: bad.why + "; its last output:\n" + full, task: bad.task, tip: tip, tree: tree})
 	return &out, false
 }
 
@@ -176,7 +177,8 @@ func (s *JobStore) runCheckSteps(ctx context.Context, j *Job, st *jobSync, targe
 		default:
 			continue
 		}
-		failed = checkFailure{step.step, fmt.Sprintf("%s %s on %s", step.what, why, machine)}
+		failed = checkFailure{step.step, fmt.Sprintf("%s %s on %s", step.what, why, machine),
+			fmt.Sprintf("%s%s is this command:\n%s\n\n", strings.ToUpper(step.what[:1]), step.what[1:], step.command)}
 		return failed, sanitizeSecretString(strings.TrimSpace(tail.String())), nil
 	}
 	return failed, "", nil
