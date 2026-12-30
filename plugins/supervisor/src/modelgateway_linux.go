@@ -8,7 +8,7 @@ import (
 )
 
 // Linux ends the servers with the hub, so none is left to stop later.
-const gatewayLeavesOrphans = false
+var gatewayLeavesOrphans = false
 
 var gatewaySpawner struct {
 	once  sync.Once

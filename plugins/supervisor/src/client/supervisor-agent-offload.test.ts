@@ -476,7 +476,7 @@ test("a repeat of a moved call whose agents have finished says so and starts not
 });
 
 test("a message that continues a moved job is followed by this session, which reads it", async () => {
-  const h = await harness(hubPlacing([there()], (name, args) => name === "message" ? { job_id: "sub_next", continued: true, continued_job_id: args.job_id }
+  const h = await harness(hubPlacing([there()], (name, args) => name === "message" ? { job_id: "sub_next", continued: true, continued_job_id: args.job_id, sync: { phase: "preparing" } }
     : name === "events" ? { job_id: args.job_id, ...page("done") } : name === "result" ? { status: "done", report: "r" } : undefined));
   await h.task(batch({ name: "One", agent: "task", task: "w", solutionSpace: "x" }));
   const sent = await h.tool("remote").execute("call-msg", { op: "message", to: "sub_1", message: "and more" }, undefined, undefined, h.ctx);
@@ -484,4 +484,37 @@ test("a message that continues a moved job is followed by this session, which re
   expect(h.started.map(({ spec }) => [spec.name, spec.task])).toEqual([["One", "w"], ["One", "w"]]);
   await h.started[1].run(signal());
   expect(h.sent("events").filter(args => args.job_id === "sub_next")[0]).toMatchObject({ watcher_session_id: "sess-offload" });
+});
+
+test("a moved job settled before the session was resumed is continued with this session reading", async () => {
+  const entries: unknown[] = [];
+  const hub = hubPlacing([there()], (name, args) => name === "message" ? { job_id: "sub_next", continued: true, continued_job_id: args.job_id, sync: { phase: "preparing" } }
+    : name === "events" ? { job_id: args.job_id, ...page("done") } : name === "result" ? { status: "done", report: "r" } : undefined);
+  const first = await harness(hub, { entries });
+  await first.task(batch({ name: "One", agent: "task", task: "w", solutionSpace: "x" }));
+  await first.started[0].run(signal());
+  const h = await harness(hub, { entries });
+  await h.tool("remote").execute("call-msg", { op: "message", to: "sub_1", message: "and more" }, undefined, undefined, h.ctx);
+  expect(h.started.map(({ spec }) => [spec.name, spec.task])).toEqual([["One", "w"]]);
+  await h.started[0].run(signal());
+  expect(h.sent("events").filter(args => args.job_id === "sub_next")[0]).toMatchObject({ watcher_session_id: "sess-offload" });
+});
+
+test("continuing a plain job answers with what the hub said and follows nothing", async () => {
+  const receipt = { job_id: "sub_next", continued: true, continued_job_id: "sub_old" };
+  const h = await harness(hubPlacing([], name => name === "message" ? receipt : undefined));
+  const sent = await h.tool("remote").execute("call-msg", { op: "message", to: "sub_old", message: "and more" }, undefined, undefined, h.ctx);
+  expect(sent.content).toEqual([{ type: "text", text: JSON.stringify(receipt) }]);
+  expect([h.started.length, h.sent("events").length, h.entries.length]).toEqual([0, 0, 0]);
+});
+
+test("a repeat of a moved call names the agents that have finished", async () => {
+  const h = await harness(hubPlacing([there(1), there(2), there(3)], (name, args) => name === "events" ? { job_id: args.job_id, ...page("done") }
+    : name === "result" ? { status: "done", report: "r" } : undefined));
+  await h.task(batch());
+  await h.started[0].run(signal());
+  const { answer } = await h.task(batch());
+  expect(answer.reason).toContain("Finished: One");
+  expect(answer.reason).toContain("Still running: Two, Three");
+  expect(h.sent("run")).toHaveLength(3);
 });

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -450,5 +452,61 @@ func runShell(t *testing.T, command string) {
 	t.Helper()
 	if out, err := exec.Command("sh", "-c", command).CombinedOutput(); err != nil {
 		t.Fatalf("%s: %v: %s", command, err, out)
+	}
+}
+
+func TestACancelWhileTheSessionIsAwaitedIsNotTooLate(t *testing.T) {
+	old, wait, step := applyWatchFresh, applyWatchWait, landStep
+	t.Cleanup(func() { applyWatchFresh, applyWatchWait, landStep = old, wait, step })
+	applyWatchWait = 3 * time.Second
+	e := newLandEnv(t)
+	args := e.args("[write added.txt]")
+	args["sync"] = map[string]any{"land": "apply", "attached": true}
+	args["root_session_id"], args["parent_session_id"] = "parent", "parent"
+	job := e.applying(args)
+	answered := make(chan map[string]any, 1)
+	// The session stops looking once the result is merged, and the caller cancels while it is awaited.
+	landStep = func(at string) {
+		if at != "merged" {
+			return
+		}
+		job.mu.Lock()
+		job.Sync.seen = time.Time{}
+		job.mu.Unlock()
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			_, out := callTool(t, handleCancel, map[string]any{"job_id": job.ID})
+			answered <- out
+		}()
+	}
+	e.until("the job to end", func() bool {
+		callTool(t, handleEvents, map[string]any{"job_id": job.ID, "watcher_session_id": "parent"})
+		status, phase := syncState(job)
+		return status != "running" || phase == syncLanding
+	})
+	out := <-answered
+	if reason, _ := out["reason"].(string); strings.Contains(reason, "too late") {
+		t.Fatalf("nothing was written yet, but: %s", reason)
+	}
+	e.final(job)
+	if e.read("added.txt") != "missing" {
+		t.Fatalf("added %q", e.read("added.txt"))
+	}
+}
+
+// A hub killed between linking its lock into place and removing the draft leaves one file under two
+// names.
+func TestADraftLeftByAKilledHubDoesNotReachTheLock(t *testing.T) {
+	dir := t.TempDir()
+	lock, draft := filepath.Join(dir, "index.lock"), filepath.Join(dir, "draft")
+	if err := os.WriteFile(draft, []byte("held"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(draft, lock); err != nil {
+		t.Skip("no hard links here")
+	}
+	err := placeLock(lock, draft, []byte("new"))
+	if held, _ := os.ReadFile(lock); !errors.Is(err, fs.ErrExist) || string(held) != "held" {
+		t.Fatalf("lock holds %q, %v", held, err)
 	}
 }

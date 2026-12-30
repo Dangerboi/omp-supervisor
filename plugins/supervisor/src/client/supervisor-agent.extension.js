@@ -1376,7 +1376,7 @@ function createJobTracker(pi, onUnstarted = () => {}) {
                 else if (data.state === "settled") {
                     pending.delete(data.jobId);
                     settled.add(data.jobId);
-                    known.set(data.jobId, { jobId: data.jobId, name: data.name, machine: data.machine, startedAt: Number(data.startedAt) || Date.now(), finalStatus: data.status });
+                    known.set(data.jobId, { jobId: data.jobId, name: data.name, machine: data.machine, startedAt: Number(data.startedAt) || Date.now(), finalStatus: data.status, ...(data.offload ? { offload: data.offload, agent: data.agent, assignment: data.assignment } : {}) });
                 }
             }
             for (const data of pending.values()) {
@@ -1755,9 +1755,12 @@ function createTaskOffload(pi, tracker, pluginTracks) {
             if (Date.now() - earlier.at < OFFLOAD_WINDOW_MS && !earlier.jobs.some(ended)) {
                 const reason = await earlier.reason;
                 if (reason && !earlier.jobs.some(ended)) {
-                    if (!earlier.jobs.every(finished)) return { block: true, reason };
-                    const names = earlier.jobs.map(job => job.agentId || job.jobId).join(", ");
-                    return { block: true, reason: `This same call already ran on other hosts and its agents finished (${names}), so nothing was started now. Read them with history://<id>. To run it again, change the call or wait ${OFFLOAD_WINDOW_MS / 60000} minutes.` };
+                    const done = earlier.jobs.filter(finished);
+                    if (!done.length) return { block: true, reason };
+                    const names = jobs => jobs.map(job => job.agentId || job.jobId).join(", ");
+                    const again = `To run it again, change the call or wait ${OFFLOAD_WINDOW_MS / 60000} minutes.`;
+                    if (done.length === earlier.jobs.length) return { block: true, reason: `This same call already ran on other hosts and its agents finished (${names(done)}), so nothing was started now. Read them with history://<id>. ${again}` };
+                    return { block: true, reason: `This same call already moved to other hosts, so nothing was started now. Finished: ${names(done)}; read them with history://<id>. Still running: ${names(earlier.jobs.filter(job => !finished(job)))}; their results arrive on their own. ${again}` };
                 }
             }
             if (moved.get(key) === earlier) moved.delete(key);
@@ -2068,7 +2071,8 @@ function createRemoteTool(pi, tracker, identity, hostQuestions) {
                 const { source } = callerSource(ctx);
                 const sent = await call(op, pick([["job_id", jobId], ["text", text], ["source", source], ["mode", params.mode], ["sender_session_id", callerSid], ...callerProof]), params, signal, jobId);
                 const receipt = sent.details.payload;
-                if (!receipt?.continued || !String(receipt.job_id || "").startsWith("sub_")) return sent;
+                // A plain job's continuation is only answered; a synced one's work is wanted back here.
+                if (!receipt?.continued || !receipt.sync || !String(receipt.job_id || "").startsWith("sub_")) return sent;
                 // Followed like any job of this session: the hub applies a moved job's work only while it is read.
                 const old = tracker.lookup(jobId);
                 const job = await tracker.adopt({

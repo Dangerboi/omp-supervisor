@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -890,4 +891,35 @@ func TestQuotaPauseWinsOverReconnecting(t *testing.T) {
 		t.Fatalf("result: %v", result)
 	}
 	e.noOverlap()
+}
+
+// The extension arrives after the reconnect saw the deadline passed and before it ends the job.
+func TestAnExtensionWhileAReconnectEndsTheJobKeepsItTried(t *testing.T) {
+	step := landStep
+	t.Cleanup(func() { landStep = step })
+	e := newReconnectEnv(t)
+	job := e.run("[write kept.txt] [hold]")
+	e.ready(job, 1)
+	e.cut("job_state", "connection refused")
+	e.lose("hold")
+	e.reconnecting(job)
+	var once sync.Once
+	landStep = func(at string) {
+		if at == "past deadline" {
+			once.Do(func() {
+				job.mu.Lock()
+				job.Deadline = time.Now().Add(time.Hour)
+				job.mu.Unlock()
+			})
+		}
+	}
+	job.mu.Lock()
+	job.Deadline = time.Now()
+	job.mu.Unlock()
+	if err := os.Remove(filepath.Join(e.host.Dir, "cut-job_state")); err != nil {
+		t.Fatal(err)
+	}
+	e.until("the job to be resumed", func() bool { return e.ops("launch") == 2 })
+	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
+	e.final(job)
 }

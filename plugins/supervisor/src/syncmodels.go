@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -373,15 +374,32 @@ func hubGateway() *modelGateway {
 	return globalModelGateway
 }
 
-// closeGatewayOnStop ends the gateway's servers when the hub is told to stop. Linux ends them with
-// the hub anyway; elsewhere they would run on.
+var (
+	hubStopping atomic.Bool
+	// hubStopLimit bounds what stopping the gateway may take.
+	hubStopLimit = 3 * time.Second
+)
+
+// closeGatewayOnStop ends the gateway's servers when the hub is told to stop, on a system where they
+// would outlive it. It does not take longer than hubStopLimit or wait past a second signal, and
+// nothing is launched meanwhile.
 func closeGatewayOnStop(stopped <-chan os.Signal, exit func(int)) {
 	<-stopped
 	modelGatewayMu.Lock()
-	gateway := globalModelGateway
+	gateway, orphans := globalModelGateway, gatewayLeavesOrphans
 	modelGatewayMu.Unlock()
-	if gateway != nil {
-		gateway.Close()
+	if gateway != nil && orphans {
+		hubStopping.Store(true)
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			gateway.Close()
+		}()
+		select {
+		case <-closed:
+		case <-stopped:
+		case <-time.After(hubStopLimit):
+		}
 	}
 	exit(0)
 }

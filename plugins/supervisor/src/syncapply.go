@@ -35,16 +35,17 @@ var (
 )
 
 // watched notes that the session that started the job read its events, or says that it is ending.
-// A job its session reads is attached to it from then on, as a continuation is not at its start.
+// A job its session reads is attached to it from then on, and from a continuation's first read the
+// limit on an unread job runs.
 func (s *JobStore) watched(j *Job, session string, gone bool) {
 	j.mu.Lock()
 	if j.Sync == nil || session == "" || session != j.RootSessionID {
 		j.mu.Unlock()
 		return
 	}
-	attach := !j.Sync.Attached && j.Sync.Land == landApply && j.Status == "running"
+	attach := (!j.Sync.Attached || j.Sync.Unread) && j.Sync.Land == landApply && j.Status == "running"
 	if attach {
-		j.Sync.Attached = true
+		j.Sync.Attached, j.Sync.Unread = true, false
 	}
 	j.Sync.seen, j.Sync.gone = time.Now(), gone
 	j.mu.Unlock()
@@ -143,6 +144,9 @@ func holdIndex(ctx context.Context, root, jobID string) (release func(), err err
 // there half written. It fails with fs.ErrExist while the lock is taken.
 func placeLock(lock, draft string, mine []byte) error {
 	defer os.Remove(draft)
+	// A draft a killed hub left may still be the lock under its other name: writing into it would
+	// write into the lock.
+	_ = os.Remove(draft)
 	if err := os.WriteFile(draft, mine, 0o644); err != nil {
 		return err
 	}
@@ -160,6 +164,16 @@ func placeLock(lock, draft string, mine []byte) error {
 		_ = os.Remove(lock)
 	}
 	return err
+}
+
+// noSession says why no session is there to take an attached job's work.
+func (j *Job) noSession() string {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	if j.Sync.Unread {
+		return "no session has read this job"
+	}
+	return landSessionEnded
 }
 
 // applyStop says why nothing may be written any more, "" when it may. It is asked right before the
@@ -197,8 +211,18 @@ func (s *JobStore) applyTree(ctx context.Context, j *Job, t *target, env []strin
 		return landWait("the combined files could not be kept: %v", err), false
 	}
 
+	landStep("merged")
+	// A session that has not looked for a while gets the time to, before a cancel is too late and
+	// before the folder is locked.
+	j.mu.RLock()
+	attached := j.Sync.Attached
+	j.mu.RUnlock()
+	there := !attached || sessionThere(ctx, j)
 	if why := j.applyStop(ctx); why != "" {
 		return landWait("%s, so nothing was changed in %s", why, root), false
+	}
+	if !there {
+		return landWait("%s, so nothing was changed in %s", j.noSession(), root), false
 	}
 	j.mu.Lock()
 	l := j.Sync.Landing
@@ -217,14 +241,6 @@ func (s *JobStore) applyTree(ctx context.Context, j *Job, t *target, env []strin
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), landMoveLimit)
 	defer cancel()
 	landStep("saved")
-	// A session that has not looked for a while gets the time to, before the folder is locked.
-	j.mu.RLock()
-	attached := j.Sync.Attached
-	j.mu.RUnlock()
-	if attached && !sessionThere(ctx, j) {
-		unmoved()
-		return landWait("%s, so nothing was changed in %s", landSessionEnded, root), false
-	}
 	release, err := holdIndex(writeCtx, root, j.ID)
 	if err != nil {
 		unmoved()

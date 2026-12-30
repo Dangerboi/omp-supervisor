@@ -508,28 +508,114 @@ func TestModelGatewayRefusals(t *testing.T) {
 	}
 }
 
-func TestModelGatewayStopsWithTheHub(t *testing.T) {
-	f := newGatewayFixture(t)
-	m := f.gateway(t)
+// hubGatewayIs makes m the hub's gateway, on a system whose servers outlive the hub or end with it.
+func hubGatewayIs(t *testing.T, m *modelGateway, orphans bool) {
 	modelGatewayMu.Lock()
-	old := globalModelGateway
-	globalModelGateway = m
+	old, left := globalModelGateway, gatewayLeavesOrphans
+	globalModelGateway, gatewayLeavesOrphans = m, orphans
 	modelGatewayMu.Unlock()
 	t.Cleanup(func() {
 		modelGatewayMu.Lock()
-		globalModelGateway = old
+		globalModelGateway, gatewayLeavesOrphans = old, left
 		modelGatewayMu.Unlock()
+		hubStopping.Store(false)
 	})
+}
+
+// exited runs the hub's stop and is closed once it reaches its exit, which must be with 0.
+func exited(t *testing.T, stopped <-chan os.Signal) <-chan struct{} {
+	done := make(chan struct{})
+	go closeGatewayOnStop(stopped, func(code int) {
+		if code != 0 {
+			t.Errorf("exit %d", code)
+		}
+		close(done)
+	})
+	return done
+}
+
+func within(done <-chan struct{}, limit time.Duration) bool {
+	select {
+	case <-done:
+		return true
+	case <-time.After(limit):
+		return false
+	}
+}
+
+func TestModelGatewayStopsWithTheHub(t *testing.T) {
+	f := newGatewayFixture(t)
+	m := f.gateway(t)
+	hubGatewayIs(t, m, true)
 	acquireGateway(t, m, "job_a")
 	stopped := make(chan os.Signal, 1)
 	stopped <- os.Interrupt
-	code := -1
-	closeGatewayOnStop(stopped, func(c int) { code = c })
-	if code != 0 {
-		t.Fatalf("exit %d", code)
+	if !within(exited(t, stopped), 10*time.Second) {
+		t.Fatal("no exit")
 	}
 	f.await(t, "stopped auth-gateway")
 	f.await(t, "stopped auth-broker")
+}
+
+func TestStoppingTheHubDoesNotWaitForASlowGateway(t *testing.T) {
+	limit := hubStopLimit
+	t.Cleanup(func() { hubStopLimit = limit })
+	for _, c := range []struct {
+		name    string
+		orphans bool
+		limit   time.Duration
+		signals int
+	}{
+		{"the limit", true, 200 * time.Millisecond, 1},
+		{"a second signal", true, time.Hour, 2},
+		{"the servers end with the hub", false, time.Hour, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newGatewayFixture(t)
+			m := f.gateway(t)
+			hubGatewayIs(t, m, c.orphans)
+			hubStopLimit = c.limit
+			// Held, the gateway cannot close, as while a server of it will not end.
+			m.procMu.Lock()
+			t.Cleanup(m.procMu.Unlock)
+			stopped := make(chan os.Signal, 2)
+			done := exited(t, stopped)
+			for range c.signals {
+				stopped <- os.Interrupt
+			}
+			if !within(done, 5*time.Second) {
+				t.Fatal("still running")
+			}
+		})
+	}
+}
+
+func TestAHubThatIsStoppingLaunchesNothing(t *testing.T) {
+	limit := hubStopLimit
+	t.Cleanup(func() { hubStopLimit = limit })
+	hubStopLimit = time.Hour
+	f := newGatewayFixture(t)
+	m := f.gateway(t)
+	hubGatewayIs(t, m, true)
+	m.procMu.Lock()
+	stopped := make(chan os.Signal, 2)
+	done := exited(t, stopped)
+	t.Cleanup(func() {
+		m.procMu.Unlock()
+		<-done
+	})
+	stopped <- os.Interrupt
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := startJob(jobSpec{Prompt: "x", Machine: "nowhere"})
+		if err != nil && strings.Contains(err.Error(), "stopping") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("launch while stopping: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func TestModelGatewayStopsWhenIdle(t *testing.T) {

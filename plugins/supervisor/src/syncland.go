@@ -247,7 +247,7 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		root = st.CommonDir
 	}
 	if st.Land == landApply && st.Attached && !sessionThere(ctx, j) {
-		return landWait("%s, so nothing was changed in %s", landSessionEnded, st.Root)
+		return landWait("%s, so nothing was changed in %s", j.noSession(), st.Root)
 	}
 	marked, err := markedFiles(ctx, root, l.FrameBase, l.FrameResult)
 	if err != nil {

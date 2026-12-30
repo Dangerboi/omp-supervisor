@@ -421,7 +421,15 @@ func TestOldKeysOfMovedSpawnsAreForgotten(t *testing.T) {
 		keys.records[idempotencyRecordID(idempotencyRun, "", key.name)].UpdatedAt = time.Now().Add(-key.age)
 	}
 	stop := startCheckoutCleaner()
-	time.Sleep(200 * time.Millisecond)
+	old := idempotencyRecordID(idempotencyRun, "", "offload:old")
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		keys.mu.Lock()
+		kept := keys.records[old] != nil
+		keys.mu.Unlock()
+		if !kept {
+			break
+		}
+	}
 	stop()
 	var left []string
 	for _, rec := range keys.records {

@@ -155,6 +155,33 @@ func TestAnAttachedJobNobodyReadsIsEnded(t *testing.T) {
 		read(next)
 		unread(t, e, next)
 	})
+	t.Run("a follow-up nobody reads is not applied", func(t *testing.T) {
+		wait := applyWatchWait
+		t.Cleanup(func() { applyWatchWait = wait })
+		applyWatchWait = time.Second
+		e := newLandEnv(t)
+		args := e.args("[write first.txt]")
+		args["sync"] = map[string]any{"land": "apply", "attached": true}
+		args["root_session_id"], args["parent_session_id"] = "parent", "parent"
+		job := e.applying(args)
+		e.until("the first agent to be done", func() bool {
+			callTool(t, handleEvents, map[string]any{"job_id": job.ID, "watcher_session_id": "parent"})
+			status, _ := syncState(job)
+			return status != "running"
+		})
+		res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[write second.txt]", "mode": "follow_up"})
+		if res.IsError {
+			t.Fatalf("steer: %v", out)
+		}
+		next := e.job(out)
+		result := e.final(next)
+		if e.read("second.txt") != "missing" {
+			t.Fatalf("applied with no session there: %q", e.read("second.txt"))
+		}
+		if reason := fmt.Sprint(result["sync"]); !strings.Contains(reason, "no session has read this job") {
+			t.Fatalf("result: %v", result)
+		}
+	})
 	t.Run("asleep", func(t *testing.T) {
 		e, job := start(t, true)
 		e.held(job, 1)

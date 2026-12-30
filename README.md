@@ -370,7 +370,7 @@ A job with `sync.land: "apply"` (which moved subagents use) merges its change on
 
 A moved subagent's work is applied only while the session that started it is running. If the session ended first, nothing is written, and the resumed session reports the branch. A cancel during the write is too late.
 
-The two commands work until the job's checkout is removed (see [Cleaning up checkouts](#cleaning-up-checkouts)). git keeps writing when the hub stops, and the next start waits for it: a finished write is applied, also when you edited files since, and one that wrote nothing is done again. Anything between is left as it is: `sync.landing.partial` lists the files and two commands, one to finish and one to undo. They are `git` commands and work in any shell.
+git keeps writing when the hub stops, and the next start waits for it: a finished write is applied, also when you edited files since, and one that wrote nothing is done again. Anything between is left as it is: `sync.landing.partial` lists the files and two commands, one to finish and one to undo. They are `git` commands and work in any shell. The two commands work until the job's checkout is removed (see [Cleaning up checkouts](#cleaning-up-checkouts)).
 
 #### When a host does not answer
 
