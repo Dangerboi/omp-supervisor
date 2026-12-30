@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,9 +15,12 @@ import (
 const repairHook = `streaming = true;
   if (text.includes("could not be landed") || text.includes("you have been resumed")) {
     const run = require("child_process").spawnSync("sh", [path.join(os.homedir(), "repair.sh")], { stdio: "ignore" });
+    const report = path.join(os.homedir(), "report.txt");
+    const said = fs.existsSync(report) ? fs.readFileSync(report, "utf8") : "";
     if (run.status === 9) return;
     if (run.status === 8) { streaming = false; end(); return refuse(id); }
-    if (run.status === 7) { streaming = false; say("", "error", "the model broke"); return end(); }
+    if (run.status === 7) { streaming = false; say("", "error", said || "the model broke"); return end(); }
+    if (said) { streaming = false; say(said); return end(); }
   }`
 
 func newRepairEnv(t *testing.T) *syncEnv {
@@ -473,5 +477,224 @@ func TestNoRepairOnceLandingIsTurnedOff(t *testing.T) {
 	e.waits(job, "no repair was tried", "exit code 3")
 	if len(e.repairPrompts()) != 0 || e.ops("sync_set") != 0 {
 		t.Fatalf("%d repair prompts, %d checkouts set", len(e.repairPrompts()), e.ops("sync_set"))
+	}
+}
+
+// loseSet starts a conflicted job whose checkout is set for a repair without the hub ever hearing so.
+func (e *syncEnv) loseSet(start func() (*Job, string)) (*Job, string) {
+	e.t.Helper()
+	e.cut("sync_set", "lose")
+	job, theirs := start()
+	e.until("the checkout to be set", func() bool { return e.hung("sync_set") > 0 })
+	return job, theirs
+}
+
+// cleaned collects the checkout once more and removes it.
+func (e *syncEnv) cleaned(job *Job) {
+	e.t.Helper()
+	e.awaitTasks()
+	job.mu.Lock()
+	job.Sync.Landed = true
+	job.mu.Unlock()
+	globalStore.cleanCheckouts()
+	if _, err := os.Stat(e.hostCheckout(job.ID)); !os.IsNotExist(err) {
+		job.mu.RLock()
+		defer job.mu.RUnlock()
+		e.t.Fatalf("the checkout stays: %s", job.Sync.Kept)
+	}
+}
+
+func TestRestartBeforeARepairIsSavedKeepsTheBranch(t *testing.T) {
+	e := newRepairEnv(t)
+	writeRepoFile(t, e.repo, "shared.txt", "one\n")
+	commitAll(t, e.repo, "start")
+	job, _ := e.loseSet(func() (*Job, string) {
+		job, theirs := e.conflicted()
+		e.release(job)
+		return job, theirs
+	})
+	record := e.stop(job)
+	e.uncut("sync_set")
+	e.configure(map[string]any{"land": "branch"})
+	reloaded := e.restart(record)
+	e.waits(reloaded, "branch")
+	e.cleaned(reloaded)
+	if got := e.branchFile(job, "shared.txt"); got != "shared.txt" {
+		t.Fatalf("the job's branch moved to the unfinished repair: %q", got)
+	}
+}
+
+func TestFinishedRepairCollectedLateReachesTheBranch(t *testing.T) {
+	e := newRepairEnv(t)
+	syncCollectLimit = 2 * time.Second
+	e.configure(map[string]any{"check": `test ! -e new.txt || test -e extra.txt || exit 3`})
+	cut := shellQuote(filepath.Join(e.host.Dir, "cut-sync_collect"))
+	e.onRepair(`echo more > extra.txt; echo 'connection reset' > ` + cut)
+	job := e.run("[write new.txt]")
+	result := e.final(job)
+	if reason, _ := landView(t, result)["reason"].(string); !strings.Contains(reason, "could not be collected") {
+		t.Fatalf("result: %v", result)
+	}
+	e.awaitTasks()
+	e.uncut("sync_collect")
+	globalStore.cleanCheckouts()
+	if files := e.git("ls-tree", "--name-only", "supervisor/"+job.ID); !strings.Contains(files, "extra.txt") {
+		t.Fatalf("the job's branch holds %q", files)
+	}
+}
+
+// binaryAndText starts a job that changes a binary file, which conflicts at once, and a text file.
+func (e *syncEnv) binaryAndText() (job *Job, theirs string) {
+	e.t.Helper()
+	writeRepoFile(e.t, e.repo, ".gitattributes", "*.bin binary\n")
+	writeRepoFile(e.t, e.repo, "data.bin", "one\n")
+	writeRepoFile(e.t, e.repo, "shared.txt", "one\n")
+	commitAll(e.t, e.repo, "start")
+	job = e.heldJob("[write data.bin] [write shared.txt]")
+	writeRepoFile(e.t, e.repo, "data.bin", "theirs\n")
+	theirs = commitAll(e.t, e.repo, "theirs")
+	e.release(job)
+	return job, theirs
+}
+
+func TestASecondConflictKeepsTheUndecidedFile(t *testing.T) {
+	e := newRepairEnv(t)
+	repo := shellQuote(e.repo)
+	// The first repair leaves the binary file, and the branch moves into a second conflict.
+	e.onRepair(`if [ ! -e "$HOME/moved" ]; then : > "$HOME/moved"
+printf 'again\n' > ` + repo + `/shared.txt; git -C ` + repo + ` commit -qam again; echo x >> notes.txt
+else printf 'both\n' > shared.txt; fi`)
+	job, _ := e.binaryAndText()
+	e.handed(job, 2, "data.bin")
+	if got := e.git("show", "main:shared.txt"); got != "again" {
+		t.Fatalf("landed: shared.txt is %q", got)
+	}
+}
+
+func TestACancelledRepairKeepsTheUndecidedFile(t *testing.T) {
+	e := newRepairEnv(t)
+	e.onRepair(`echo x >> notes.txt`)
+	job, theirs := e.loseSet(e.binaryAndText)
+	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
+	e.final(job)
+	e.awaitTasks()
+	e.uncut("sync_set")
+	res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[write other.txt]"})
+	if res.IsError {
+		t.Fatalf("steer: %v", out)
+	}
+	e.handed(e.job(out), 2, "data.bin")
+	if e.git("rev-parse", "main") != theirs {
+		t.Fatalf("main moved: %s", e.git("log", "-p", "-1", "main"))
+	}
+}
+
+func TestAConflictedPathThatIsGoneIsNotUndecided(t *testing.T) {
+	e := newRepairEnv(t)
+	writeRepoFile(t, e.repo, "a.txt", "one\ntwo\nthree\n")
+	commitAll(t, e.repo, "start")
+	job := e.heldJob("[write new.txt]")
+	job.mu.RLock()
+	checkout := job.Sync.Checkout
+	job.mu.RUnlock()
+	syncRepoGit(t, checkout, "mv", "a.txt", "mine.txt")
+	e.git("mv", "a.txt", "theirs.txt")
+	commitAll(t, e.repo, "theirs")
+	e.onRepair(`rm -f mine.txt; printf 'one\ntwo\nthree\nfour\n' > theirs.txt`)
+	e.release(job)
+	e.lands(job)
+}
+
+func TestAFileConfirmedAsGivenLands(t *testing.T) {
+	for name, c := range map[string]struct {
+		report string
+		lands  bool
+	}{
+		"confirmed":            {"Checked it.\nKEEP AS GIVEN: data.bin\n", true},
+		"another path":         {"KEEP AS GIVEN: shared.txt\nKEEP AS GIVEN: nothing.bin\n", false},
+		"mentioned in passing": {"I would KEEP AS GIVEN: data.bin if asked.\n", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newRepairEnv(t)
+			writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
+			writeRepoFile(t, e.repo, "data.bin", "one\n")
+			commitAll(t, e.repo, "start")
+			e.hostFile("report.txt", c.report)
+			job := e.heldJob("[write data.bin] [write new.txt]")
+			writeRepoFile(t, e.repo, "data.bin", "theirs\n")
+			theirs := commitAll(t, e.repo, "theirs")
+			e.release(job)
+			if c.lands {
+				e.lands(job)
+				if e.git("show", "main:data.bin") != "theirs" || e.git("show", "main:new.txt") != "new.txt" {
+					t.Fatalf("main: %s", e.git("log", "-p", "-1", "main"))
+				}
+			} else {
+				e.handed(job, 2, "data.bin")
+				if e.git("rev-parse", "main") != theirs {
+					t.Fatal("main moved")
+				}
+			}
+			if prompt := e.repairPrompts()[0]; !strings.Contains(prompt, "KEEP AS GIVEN: <path>") {
+				t.Fatalf("prompt: %s", prompt)
+			}
+		})
+	}
+}
+
+func TestAnUnfinishedRepairKeepsTheEndOfTheCheckOutput(t *testing.T) {
+	e := newRepairEnv(t)
+	e.configure(map[string]any{"check": `test ! -e new.txt && exit 0; i=0; while [ $i -lt 100 ]; do echo "line $i of the output"; i=$((i+1)); done; echo last words; exit 3`})
+	e.hostFile("report.txt", strings.Repeat("the model broke ", 100))
+	e.onRepair(`exit 7`)
+	e.handed(e.run("[write new.txt]"), 1, "the model broke", "exit code 3", "last words")
+}
+
+func TestRepairTriesAreReadAgainBeforeARepair(t *testing.T) {
+	e := newRepairEnv(t)
+	check := `if [ -e new.txt ]; then : > "$HOME/checking"; while [ ! -e "$HOME/go" ]; do sleep 0.02; done; exit 3; fi`
+	e.configure(map[string]any{"check": check})
+	job := e.run("[write new.txt]")
+	e.waitFile("checking")
+	e.configure(map[string]any{"check": check, "repair_tries": 0})
+	e.hostFile("go", "")
+	e.handed(job, 0, "exit code 3")
+	if len(e.repairPrompts()) != 0 {
+		t.Fatalf("%d repair prompts", len(e.repairPrompts()))
+	}
+}
+
+func TestAContinuationAfterARepairRepairsItsOwnConflict(t *testing.T) {
+	e := newRepairEnv(t)
+	writeRepoFile(t, e.repo, "mine.txt", "one\n")
+	commitAll(t, e.repo, "start")
+	writeRepoFile(t, e.repo, "mine.txt", "uncommitted\n")
+	e.configure(map[string]any{"check": `test ! -e new.txt || test -e extra.txt || exit 3`})
+	e.onRepair(`if grep -q '^<<<<<<<' mine.txt; then echo resolved > mine.txt; else echo more > extra.txt; fi`)
+	first := e.run("[write new.txt]")
+	e.lands(first)
+	res, out := callTool(t, handleSteer, map[string]any{"job_id": first.ID, "text": "[write mine.txt] [hold]"})
+	if res.IsError {
+		t.Fatalf("steer: %v", out)
+	}
+	next := e.job(out)
+	e.held(next, 3)
+	writeRepoFile(t, e.repo, "mine.txt", "theirs\n")
+	e.git("commit", "-qm", "theirs", "mine.txt")
+	e.release(next)
+	e.lands(next)
+	if got := e.git("show", "main:mine.txt"); got != "resolved" {
+		t.Fatalf("mine.txt %q", got)
+	}
+}
+
+func TestTipCheckAnswersAreBounded(t *testing.T) {
+	for i := range maxTipChecks * 3 {
+		keepTipCheck(t.Name()+strconv.Itoa(i), "broken")
+	}
+	kept := 0
+	tipChecks.Range(func(any, any) bool { kept++; return true })
+	if kept > maxTipChecks {
+		t.Fatalf("%d answers kept", kept)
 	}
 }

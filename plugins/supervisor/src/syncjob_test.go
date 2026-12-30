@@ -110,6 +110,17 @@ process.stdin.on("data", function first(chunk) {
     fs.writeFileSync(path.join(dir, "hung-" + op), String(process.pid));
     return setInterval(() => {}, 1000);
   }
+  // The host does the op and the hub never hears its answer.
+  if (rule === "lose") {
+    const child = cp.spawn(path.join(dir, "ssh.real"), [], { stdio: ["pipe", "ignore", "inherit"] });
+    child.stdin.on("error", () => {});
+    child.stdin.write(buffered);
+    process.stdin.pipe(child.stdin);
+    return child.on("exit", () => {
+      fs.writeFileSync(path.join(dir, "hung-" + op), String(process.pid));
+      setInterval(() => {}, 1000);
+    });
+  }
   // A rule that is a JSON line is the host's refusal.
   if (rule.startsWith("{")) {
     process.stdout.write(rule + "\n");

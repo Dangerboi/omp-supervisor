@@ -24,14 +24,12 @@ const (
 type repoConfig struct {
 	Setup, Check, EnvFile string
 	// Land is "branch" for a repository whose work always waits on its branch.
-	Land  string
-	Needs []string
-	// RepairTries is how often a job's author may repair a failed landing; nil takes the default.
-	RepairTries *int
-	SecretScan  bool
-	HostCopies  map[string]string
-	MaxNewMB    int
-	Source      string
+	Land       string
+	Needs      []string
+	SecretScan bool
+	HostCopies map[string]string
+	MaxNewMB   int
+	Source     string
 }
 
 var commandPlatforms = []string{"linux", "darwin", "win32", "default"}
@@ -330,9 +328,6 @@ func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*
 		}
 		if keys.secretScan != nil {
 			cfg.SecretScan = *keys.secretScan
-		}
-		if keys.repairTries != nil {
-			cfg.RepairTries = keys.repairTries
 		}
 		if keys.maxNewMB != nil {
 			cfg.MaxNewMB = *keys.maxNewMB

@@ -1031,8 +1031,12 @@ function setCheckout(paths, home, request, bundle, bundleBytes) {
         if (tryGit([...repo, "merge-base", "--is-ancestor", head, commit]).status !== 0
             && tryGit([managedDir, "rev-parse", "-q", "--verify", last]).stdout.trim() !== head)
             throw new HostError("checkout_moved", `The checkout ${checkout} has commits that the job's result does not hold, so it was left as it is.`);
-        if (git([...repo, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=dirty"]))
-            throw new HostError("checkout_moved", `The checkout ${checkout} has uncommitted changes, so it was left as it is.`);
+        if (git([...repo, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=dirty"])) {
+            // HEAD below the last commit set here means that the git that was to move it there did not finish.
+            const set = tryGit([managedDir, "rev-parse", "-q", "--verify", last]).stdout.trim();
+            const cutOff = set && tryGit([...repo, "merge-base", "--is-ancestor", set, head]).status !== 0;
+            throw new HostError("checkout_moved", `The checkout ${checkout} has uncommitted changes${cutOff ? ", which an earlier request to set it left when it was cut off" : ""}, so it was left as it is.`);
+        }
         git([managedDir, "update-ref", last, commit]);
         const branch = tryGit([...repo, "symbolic-ref", "-q", "HEAD"]).stdout.trim();
         const onto = branch.startsWith("refs/heads/") ? ["-B", branch.slice("refs/heads/".length)] : ["--detach"];

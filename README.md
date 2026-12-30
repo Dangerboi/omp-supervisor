@@ -371,9 +371,9 @@ The first job that would land in a repo where neither config file has a `check` 
 After a merge conflict or a failed check, the job's agent is resumed in its session to fix its own change, and the result is landed again.
 
 - **What it gets:** its checkout moves to the tip of the start branch merged with its change, with conflict markers after a conflict. It is told the conflicting files or the last output of the check. Your uncommitted edits are not there; ignored files stay.
-- **Conflicts without markers:** for a binary file, or a file one side deleted, git leaves one side and no markers. The agent is told which files these are. One it leaves as it got it counts as unsolved.
+- **Conflicts without markers:** for a binary file, or a file one side deleted, git leaves one side and no markers. The agent is told which files these are. One it leaves as it got it counts as unsolved, also after a later repair or a follow-up, unless the agent confirms it with a line `KEEP AS GIVEN: <path>` in its final report.
 - **Its branch:** after a finished repair, `supervisor/<job id>` moves on to the new result, with the earlier commits and the branch tip in its history. A repair that is cancelled or does not finish leaves the branch as it was; what the checkout held then comes back as an extra commit.
-- **Tries:** 2 by default (`repair_tries`). They count toward the job's `maxTime` and `maxCost`. A repair that ends in an error, at the deadline or at the cost limit leaves the job `done` with its work waiting. `cancel` ends it as `canceled`.
+- **Tries:** 2 by default (`repair_tries`, read again before each repair). They count toward the job's `maxTime` and `maxCost`. A repair that ends in an error, at the deadline or at the cost limit leaves the job `done` with its work waiting. `cancel` ends it as `canceled`.
 - **No repair:** when the check also fails on the branch without the job's change, or a conflict is in files you had uncommitted when the job started.
 - **After that:** `sync.landing.handed` is `true` and the result asks the calling session to fix and merge the branch, and to ask you if it cannot. The same happens when the agent cannot be resumed: no session, no time left, or no checkout.
 

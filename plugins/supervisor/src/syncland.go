@@ -57,20 +57,8 @@ type landState struct {
 	// Worktree is where the move of Commit writes files, "" where the branch is checked out
 	// nowhere. A restart looks there.
 	Worktree string `json:"worktree,omitempty"`
-	// Tries counts the repairs by the job's author, and Given is the conflicted commit the last one got.
-	Tries int    `json:"tries,omitempty"`
-	Given string `json:"given,omitempty"`
-	// Failed is the conflict or failed check the author was last asked to fix, and FailedDetail what
-	// it was told of it.
-	Failed       string `json:"failed,omitempty"`
-	FailedDetail string `json:"failed_detail,omitempty"`
-	// Since is the frame of the result on the job's branch.
-	Since string `json:"since,omitempty"`
 	// Handed says the parent session has to take the work from here.
 	Handed bool `json:"handed,omitempty"`
-	// Aside says the checkout may hold the unfinished work of a repair, and Report is the job's from before it.
-	Aside  bool   `json:"aside,omitempty"`
-	Report string `json:"report,omitempty"`
 	// Held says the branch already holds the job's change, so a continuation starts from it.
 	Held bool `json:"held,omitempty"`
 
@@ -92,15 +80,21 @@ type landOutcome struct {
 	distrusted bool
 }
 
-func landWait(format string, args ...any) landOutcome {
-	reason := sanitizeSecretString(fmt.Sprintf(format, args...))
-	if len(reason) > maxLandReason {
-		// The end of what a command or a hook printed says the most.
-		head, _ := headCut(reason, maxLandReason/5)
-		tail, _ := tailCut(reason, maxLandReason-len(head)-len(" … "))
-		reason = head + " … " + tail
+// cutReason bounds a reason, keeping its start and, above all, its end: the last words of a
+// command or a hook say the most.
+func cutReason(reason string) string { return cutMiddle(reason, maxLandReason) }
+
+func cutMiddle(reason string, limit int) string {
+	if len(reason) <= limit {
+		return reason
 	}
-	return landOutcome{reason: reason}
+	head, _ := headCut(reason, limit/5)
+	tail, _ := tailCut(reason, limit-len(head)-len(" … "))
+	return head + " … " + tail
+}
+
+func landWait(format string, args ...any) landOutcome {
+	return landOutcome{reason: cutReason(sanitizeSecretString(fmt.Sprintf(format, args...)))}
 }
 
 func landDir() string { return filepath.Join(syncDataDir(), "landing") }
@@ -115,13 +109,11 @@ func (s *JobStore) startLandingLocked(j *Job) func() {
 	st := j.Sync
 	st.cancel, st.Phase = cancel, syncLanding
 	frame := firstNonEmpty(st.FrameBase, st.SetupBase, st.Base)
-	next := &landState{State: landMerging, FrameBase: frame, FrameResult: st.Result, Since: frame}
+	next := &landState{State: landMerging, FrameBase: frame, FrameResult: st.Result}
 	if st.Landing != nil {
 		// A move a restart cut off, which runLanding takes up first; too late to cancel.
 		next.Commit, next.Worktree, next.moving = st.Landing.Commit, st.Landing.Worktree, st.Landing.Commit != ""
 		next.Verified, next.HooksChanged = st.Landing.Verified, st.Landing.HooksChanged
-		next.Tries, next.Given = st.Landing.Tries, st.Landing.Given
-		next.Failed, next.FailedDetail = st.Landing.Failed, st.Landing.FailedDetail
 	}
 	st.Landing = next
 	wait := landLineOf(st.CommonDir)
@@ -194,6 +186,11 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	j.mu.RLock()
 	st := *j.Sync
 	l := *st.Landing
+	var repair repairRecord
+	if st.Repair != nil {
+		repair = *st.Repair
+	}
+	tries := repair.triesOf(j.ID)
 	title := firstNonEmpty(j.Title, j.SessionTitle)
 	j.mu.RUnlock()
 
@@ -208,7 +205,7 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	if len(st.Unfinished) > 0 {
 		out := landWait("the agent left an unfinished %s", strings.Join(st.Unfinished, " and "))
 		// After a repair that is the parent's to sort out.
-		out.handed = l.Tries > 0
+		out.handed = tries > 0
 		return out
 	}
 	root := st.Root
@@ -220,13 +217,19 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		return landWait("the result could not be read: %v", err)
 	}
 	// Markers an author left after a repair are a failed try; those of its first turn never land.
-	if len(marked) > 0 && l.Tries == 0 {
+	if len(marked) > 0 && tries == 0 {
 		return landWait("the result holds conflict markers in %s", namedPaths(marked))
 	}
 
 	if private.untrusted(st.Platform, "check", st.Check) || private.untrusted(st.Platform, "setup", st.Setup) {
 		st.Check = ""
 	}
+	// What no one decided about, of an earlier repair's markerless conflicts.
+	untouched, err := s.pruneUndecided(ctx, j, root, l.FrameResult)
+	if err != nil {
+		return landWait("the repaired result could not be read: %v", err)
+	}
+
 	verified := false
 	for moves := 0; ; moves++ {
 		if moves > maxLandMoves {
@@ -246,26 +249,27 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 			return landWait("the merge could not be made: %v", err)
 		}
 		if len(conflicts) > 0 {
-			return s.landConflicted(ctx, root, &st, t.Tip, tree, conflicts)
+			return s.landConflicted(ctx, root, &st, t.Tip, tree, conflicts, untouched)
 		}
-		untouched, err := st.Unsolved.untouched(ctx, root, l.FrameResult)
+		// A file that the tip no longer has either is nothing to decide.
+		open, err := pathsIn(ctx, root, tree, untouched)
 		if err != nil {
-			return landWait("the repaired result could not be read: %v", err)
+			return landWait("the merged files could not be read: %v", err)
 		}
 		var what string
 		switch {
-		case l.Tries > 0 && l.Given == l.FrameResult:
+		case tries > 0 && repair.Conflicts && !repair.Confirmed && l.FrameResult == repair.Commit:
 			what = "the repair changed nothing"
-		case l.Tries > 0 && len(marked) > 0:
+		case tries > 0 && len(marked) > 0:
 			what = "the result still holds conflict markers in " + namedPaths(marked)
-		case len(untouched) > 0:
-			what = "a conflict git left no markers for is unsolved: " + namedPaths(untouched) + " is as the repair was given it"
+		case len(open) > 0:
+			what = "a conflict git left no markers for is unsolved: " + namedPaths(open) + " is as the repair was given it"
 		}
 		if what != "" {
 			return repairable(repairFailure{
-				reason: what + ", after this: " + l.Failed, detail: what + ". Before it, " + l.FailedDetail,
-				failed: l.Failed, failedDetail: l.FailedDetail,
-				tip: t.Tip, tree: tree, conflicts: true, markerless: untouched,
+				reason: what + ", after this: " + repair.Failed, detail: what + ". Before it, " + repair.Detail,
+				failed: repair.Failed, failedDetail: repair.Detail,
+				tip: t.Tip, tree: tree, conflicts: true, markerless: open,
 			})
 		}
 		tipTree, err := gitOutput(ctx, root, nil, "rev-parse", t.Tip+"^{tree}")
@@ -332,13 +336,13 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 }
 
 // landConflicted tells a conflict the user's own uncommitted edits cause from one the author can solve.
-func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync, tip, tree string, conflicts []landConflict) landOutcome {
+func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync, tip, tree string, conflicts []landConflict, undecided []string) landOutcome {
 	paths := make([]string, len(conflicts))
 	for i, c := range conflicts {
 		paths[i] = c.Path
 	}
-	// A repair starts from the branch tip, which has none of those edits.
-	if st.Landing.Tries == 0 && st.Head != "" && st.Head != st.Base {
+	// A repair starts from the branch tip, which has none of those edits, and so does what builds on it.
+	if (st.Repair == nil || !st.Repair.Based) && st.Head != "" && st.Head != st.Base {
 		uncommitted, err := landChangedPaths(ctx, root, st.Head, st.Base)
 		if err != nil {
 			return landWait("the conflict could not be read: %v", err)
@@ -348,7 +352,7 @@ func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync,
 			return landWait("the work depends on uncommitted edits you had when it started, in %s", namedPaths(both))
 		}
 	}
-	f, err := conflictFailure(ctx, root, st.Branch, tip, tree, conflicts)
+	f, err := conflictFailure(ctx, root, st.Branch, tip, tree, conflicts, undecided)
 	if err != nil {
 		return landWait("the conflict could not be read: %v", err)
 	}
@@ -570,7 +574,7 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 		case err != nil:
 			return unknown(err)
 		}
-		tipChecks.Store(key, tipWhy)
+		keepTipCheck(key, tipWhy)
 	}
 	if tipWhy != "" {
 		if s.distrust(j, st, tipWhy) {

@@ -161,6 +161,18 @@ for (const each of KINDS)
 			expect(job.head()).toBe(job.result);
 		});
 
+		test("a checkout an earlier request left half set says so", async () => {
+			const job = await finishedJob();
+			const earlier = job.combine({ "earlier.txt": "earlier\n" });
+			expect((await job.set(earlier)).type).toBe("sync_set");
+			// As after a git that was killed: HEAD is back, and a file is half written.
+			git(job.checkout, "reset", "-q", "--hard", job.result);
+			fs.writeFileSync(path.join(job.checkout, "work.txt"), "half");
+			const reply = await job.set(job.combine());
+			expect(reply).toMatchObject({ type: "error", code: "checkout_moved" });
+			expect(reply.message).toContain("cut off");
+		});
+
 		test("nothing moves while something runs in the checkout", async () => {
 			const job = await finishedJob();
 			const commit = job.combine();

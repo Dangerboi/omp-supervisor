@@ -130,10 +130,8 @@ type jobSync struct {
 	// Unfinished names what the agent left half done, which keeps the work from landing.
 	Unfinished []string   `json:"unfinished,omitempty"`
 	Landing    *landState `json:"landing,omitempty"`
-	// RepairTries is how often the author may repair a failed landing; nil takes the default.
-	RepairTries *int `json:"repair_tries,omitempty"`
-	// Unsolved outlives the job: a continuation must not land what nobody decided either.
-	Unsolved *unsolvedConflict `json:"unsolved,omitempty"`
+	// Repair is replaced, never changed, so that a copy of jobSync can be read without the lock.
+	Repair *repairRecord `json:"repair,omitempty"`
 	// LandCheckout says the host may still hold the checkout the check ran in.
 	LandCheckout bool `json:"land_checkout,omitempty"`
 	// Landed marks work the user's branch has taken, so the checkout is not needed any more.
@@ -221,12 +219,21 @@ func (spec jobSpec) childPrompt() string {
 }
 
 func (s *jobSync) next() *jobSync {
-	frame, unsolved := s.FrameBase, s.Unsolved
+	frame := s.FrameBase
+	var repair *repairRecord
+	if s.Repair != nil {
+		carried := *s.Repair
+		carried.Done, carried.Confirmed = false, false
+		repair = &carried
+	}
 	if s.Landing != nil && s.Landing.Held {
-		frame, unsolved = s.Landing.FrameResult, nil
+		frame = s.Landing.FrameResult
+		if repair != nil {
+			repair.Undecided = nil
+		}
 	}
 	return &jobSync{
-		SetupBase: s.SetupBase, FrameBase: frame, Land: s.Land, RepairTries: s.RepairTries, Unsolved: unsolved,
+		SetupBase: s.SetupBase, FrameBase: frame, Land: s.Land, Repair: repair,
 		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
 		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind, HostCopy: s.HostCopy,
 		Setup: s.Setup, Check: s.Check, Platform: s.Platform, EnvFile: s.EnvFile, Agent: s.Agent, Access: s.Access, PickID: s.PickID,
@@ -308,11 +315,12 @@ func (j *Job) syncViewLocked() map[string]any {
 		if l.Reason != "" {
 			landed["reason"] = l.Reason
 		}
-		if l.Tries > 0 {
-			landed["tries"] = l.Tries
+		if tries := st.Repair.triesOf(j.ID); tries > 0 {
+			landed["tries"] = tries
 		}
 		if l.Handed {
-			landed["handed"], landed["since"] = true, l.Since
+			// The frame of what the job's branch holds.
+			landed["handed"], landed["since"] = true, firstNonEmpty(st.FrameBase, st.SetupBase, st.Base)
 		}
 		view["landing"] = landed
 	}
@@ -480,7 +488,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		RepoKey: syncRepoKey(hub, snap.CommonDir), CheckoutID: job.ID,
 		Setup: config.Setup, Check: config.Check, Platform: hello.Platform, EnvFile: config.EnvFile, HostCopy: config.HostCopies[spec.Machine],
 		Proposal: spec.Sync.propose,
-		Land:     land, RepairTries: config.RepairTries,
+		Land:     land,
 		Warnings: warnings,
 		Agent:    kept,
 		Access:   access,
@@ -737,6 +745,12 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 	if preparing || st.Phase == syncSetup || st.Phase == syncReconnecting {
 		j.finishCaptureLocked()
 	}
+	// The first end is that of the author's turn: a later cancel does not undo a finished repair.
+	if r := st.Repair; r != nil && r.Open {
+		turn := *r
+		turn.Done = end.Status == "done"
+		st.Repair = &turn
+	}
 	st.Pending, st.Phase = &end, syncCollecting
 	if preparing {
 		// A continuation's checkout holds the work of the jobs before it.
@@ -941,7 +955,7 @@ func stopProcessGroup(pid int) {
 
 type syncResult struct {
 	commit, branch, setup string
-	changed, aside        bool
+	changed, aside, built bool
 	extras                int
 	warnings, unfinished  []string
 }
@@ -969,6 +983,7 @@ func (s *JobStore) collectSync(j *Job) {
 		j.Sync.Result, j.Sync.ResultBranch = result.commit, result.branch
 	}
 	if err == nil {
+		j.closeRepairLocked(result.built)
 		changed := result.changed || result.aside
 		j.Sync.Changed, j.Sync.Extras = &changed, result.extras
 		for _, warning := range result.warnings {
@@ -1014,7 +1029,7 @@ func (s *JobStore) collectSync(j *Job) {
 
 func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (syncResult, error) {
 	var result syncResult
-	aside := st.setsAsideLocked()
+	aside := st.setsAside(j.ID)
 	target, err := syncTarget(machine)
 	if err != nil {
 		return result, err
@@ -1064,7 +1079,11 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 			return result, err
 		}
 	}
-	return syncResult{aside: aside, commit: collected.Commit, branch: branch, setup: collected.SetupBase, changed: collected.Changed, extras: len(collected.Extras), warnings: collected.Warnings, unfinished: collected.Unfinished}, nil
+	built, err := st.Repair.buildsOn(ctx, root, collected.Commit)
+	if err != nil {
+		return result, err
+	}
+	return syncResult{built: built, aside: aside, commit: collected.Commit, branch: branch, setup: collected.SetupBase, changed: collected.Changed, extras: len(collected.Extras), warnings: collected.Warnings, unfinished: collected.Unfinished}, nil
 }
 
 // readCollected fetches what a collection's bundle holds, and returns the branch it made for the result.

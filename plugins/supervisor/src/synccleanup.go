@@ -251,7 +251,7 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 		return false, fmt.Errorf("the source repository %s is gone: %w", st.Root, err)
 	}
 	var branch string
-	aside := st.setsAsideLocked()
+	aside := st.setsAside(j.ID)
 	collected, err := hostSyncCollect(ctx, target, st.RepoKey, st.CheckoutID, st.Base, func(found hostCollected, bundle io.Reader) error {
 		if aside {
 			found, _ = setAside(found, st.Result)
@@ -313,7 +313,12 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 		return false, fmt.Errorf("commit %s of the checkout is under no ref in %s", clipText(missing, 80), root)
 	}
 	changed := collected.Changed || aside
+	built, err := st.Repair.buildsOn(ctx, root, collected.Commit)
+	if err != nil {
+		return false, err
+	}
 	j.mu.Lock()
+	closed := j.closeRepairLocked(built)
 	late = j.Sync.Error != ""
 	j.Sync.Changed, j.Sync.Extras, j.Sync.Error = &changed, len(collected.Extras), ""
 	j.Sync.SetupBase, j.Sync.Unfinished = collected.SetupBase, collected.Unfinished
@@ -330,6 +335,9 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 	}
 	if late {
 		j.collectedLateLocked()
+		if l := j.Sync.Landing; closed && l != nil && l.State == landWaiting {
+			l.Reason = cutReason("collected late, after " + l.Reason)
+		}
 	}
 	j.mu.Unlock()
 	if collected.OnlyHere {

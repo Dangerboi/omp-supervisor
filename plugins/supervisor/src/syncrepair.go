@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,7 +21,10 @@ const (
 	// repairStem marks the ref of the commit that a repair's checkout is set to.
 	repairStem            = "repair-"
 	maxRepairOutput       = 8000
-	maxRepairEndedMessage = 500
+	maxRepairEndedMessage = 300
+	// keepAsGiven starts a line of the author's final report that decides a file it left unchanged.
+	keepAsGiven  = "KEEP AS GIVEN: "
+	maxTipChecks = 256
 )
 
 // repairFailure is a conflict or a failed check that the job's author can be asked to fix.
@@ -35,43 +39,150 @@ type repairFailure struct {
 	markerless []string
 }
 
-// unsolvedConflict are files git left no markers in: one that stays as Given holds it was not
-// decided by anyone, so it must not land.
-type unsolvedConflict struct {
-	Given string   `json:"given"`
-	Paths []string `json:"paths"`
+// repairRecord is all a job keeps of its last repair. It is written before the checkout is
+// touched; closeRepairLocked alone ends it being open.
+type repairRecord struct {
+	// Job is whose repair it is: a continuation keeps the record, and its own tries.
+	Job string `json:"job"`
+	// Commit is what the checkout was set to, and Frame the branch tip in it.
+	Commit    string `json:"commit"`
+	Frame     string `json:"frame"`
+	Conflicts bool   `json:"conflicts,omitempty"`
+	// Undecided are conflicted files git left no markers in: one that stays as Commit holds it was
+	// not decided by anyone, so it must not land.
+	Undecided []string `json:"undecided,omitempty"`
+	// Report is the job's from before the repair.
+	Report string `json:"report,omitempty"`
+	// Try counts the repairs the author was resumed for.
+	Try int `json:"try,omitempty"`
+	// Failed is the conflict or failed check the author was last asked to fix, and Detail what it
+	// was told of it.
+	Failed string `json:"failed,omitempty"`
+	Detail string `json:"detail,omitempty"`
+	// Open says no finished repair has been collected, and Done that the author's turn ended well.
+	Open bool `json:"open,omitempty"`
+	Done bool `json:"done,omitempty"`
+	// Based says the job's work builds on a repair's commit.
+	Based bool `json:"based,omitempty"`
+	// Confirmed says the author kept a file as given on purpose.
+	Confirmed bool `json:"confirmed,omitempty"`
 }
 
-// untouched names the files that result holds as the repair was given them.
-func (u *unsolvedConflict) untouched(ctx context.Context, root, result string) ([]string, error) {
-	if u == nil {
+func (r *repairRecord) triesOf(jobID string) int {
+	if r == nil || r.Job != jobID {
+		return 0
+	}
+	return r.Try
+}
+
+// setsAside reports a checkout of this job whose HEAD an unfinished repair left, which is not the
+// job's result.
+func (s *jobSync) setsAside(jobID string) bool {
+	r := s.Repair
+	return r != nil && r.Open && !r.Done && r.Job == jobID
+}
+
+// buildsOn reports whether the collected commit descends from the open repair's, which means the
+// checkout was really set to it.
+func (r *repairRecord) buildsOn(ctx context.Context, root, commit string) (bool, error) {
+	if r == nil || !r.Open || commit == "" {
+		return false, nil
+	}
+	have, err := gitCommit(ctx, root, r.Commit)
+	if err != nil || have == "" {
+		return false, err
+	}
+	return isAncestor(ctx, root, r.Commit, commit)
+}
+
+// closeRepairLocked is the one place a repair stops being open: a turn that ended well was
+// collected. built says its work builds on the repair's commit.
+func (j *Job) closeRepairLocked(built bool) bool {
+	r := j.Sync.Repair
+	if r == nil || !r.Open || !r.Done {
+		return false
+	}
+	next := *r
+	next.Open = false
+	if built {
+		// Only the files the repair asked about can be confirmed.
+		for _, line := range strings.Split(j.Report, "\n") {
+			path, ok := strings.CutPrefix(strings.TrimSpace(line), keepAsGiven)
+			if i := slices.Index(next.Undecided, path); ok && i >= 0 {
+				next.Undecided = slices.Delete(slices.Clone(next.Undecided), i, i+1)
+				next.Confirmed = true
+			}
+		}
+		next.Based = true
+		j.Sync.FrameBase = next.Frame
+	}
+	j.Sync.Repair = &next
+	return true
+}
+
+// pruneUndecided drops the undecided files that result changed, and returns the rest.
+func (s *JobStore) pruneUndecided(ctx context.Context, j *Job, root, result string) ([]string, error) {
+	j.mu.RLock()
+	r := j.Sync.Repair
+	j.mu.RUnlock()
+	if r == nil || len(r.Undecided) == 0 {
 		return nil, nil
 	}
-	out, err := gitOutput(ctx, root, []string{"GIT_LITERAL_PATHSPECS=1"},
-		append([]string{"diff-tree", "-r", "-z", "--no-renames", "--name-only", u.Given, result, "--"}, u.Paths...)...)
+	// A result that does not build on the commit says nothing about the files in it.
+	have, err := gitCommit(ctx, root, r.Commit)
+	if err != nil || have == "" {
+		return nil, err
+	}
+	built, err := isAncestor(ctx, root, r.Commit, result)
+	if err != nil || !built {
+		return nil, err
+	}
+	out, err := gitOutput(ctx, root, nil, "diff-tree", "-r", "-z", "--no-renames", "--name-only", r.Commit, result)
 	if err != nil {
 		return nil, err
 	}
-	changed := splitNUL(out)
-	return slices.DeleteFunc(slices.Clone(u.Paths), func(path string) bool { return slices.Contains(changed, path) }), nil
+	changed := map[string]bool{}
+	for _, path := range splitNUL(out) {
+		changed[path] = true
+	}
+	left := slices.DeleteFunc(slices.Clone(r.Undecided), func(path string) bool { return changed[path] })
+	if len(left) != len(r.Undecided) {
+		next := *r
+		next.Undecided = left
+		j.mu.Lock()
+		j.Sync.Repair = &next
+		j.mu.Unlock()
+		s.save(j)
+	}
+	return left, nil
+}
+
+// pathsIn returns those of paths that tree holds.
+func pathsIn(ctx context.Context, root, tree string, paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	// The names are matched here: as arguments, many of them would pass the command line's limit.
+	out, err := gitOutput(ctx, root, nil, "ls-tree", "-r", "-z", "--name-only", "--full-tree", tree)
+	if err != nil {
+		return nil, err
+	}
+	held := map[string]bool{}
+	for _, path := range splitNUL(out) {
+		held[path] = true
+	}
+	return slices.DeleteFunc(slices.Clone(paths), func(path string) bool { return !held[path] }), nil
 }
 
 func repairable(f repairFailure) landOutcome { return landOutcome{repair: &f} }
 
-func (s *jobSync) repairTries() int {
-	if s.RepairTries == nil {
-		return defaultRepairTries
-	}
-	return *s.RepairTries
-}
-
-func conflictFailure(ctx context.Context, root, branch, tip, tree string, conflicts []landConflict) (repairFailure, error) {
+func conflictFailure(ctx context.Context, root, branch, tip, tree string, conflicts []landConflict, undecided []string) (repairFailure, error) {
 	marked, err := markedFiles(ctx, root, tip, tree)
 	if err != nil {
 		return repairFailure{}, err
 	}
 	paths := make([]string, len(conflicts))
-	var markerless []string
+	markerless := slices.Clone(undecided)
 	var detail strings.Builder
 	fmt.Fprintf(&detail, "merging it onto %s conflicts in these files, with git's message for each:", branch)
 	for i, c := range conflicts {
@@ -85,6 +196,14 @@ func conflictFailure(ctx context.Context, root, branch, tip, tree string, confli
 	}
 	if more := len(conflicts) - maxNamedWarnings; more > 0 {
 		fmt.Fprintf(&detail, "\n- and %d more", more)
+	}
+	// Such as a path both sides renamed: git names it, and no tree has it.
+	markerless, err = pathsIn(ctx, root, tree, markerless)
+	if err != nil {
+		return repairFailure{}, err
+	}
+	if len(undecided) > 0 {
+		fmt.Fprintf(&detail, "\nStill undecided from before: %s", namedPaths(undecided))
 	}
 	return repairFailure{
 		reason: fmt.Sprintf("it has a conflict with %s in %s", branch, namedPaths(paths)),
@@ -106,7 +225,7 @@ func repairPrompt(branch, check string, f *repairFailure, try, of int) string {
 	if f.conflicts {
 		b.WriteString("merges with these files. Resolve every conflict marker.")
 		if len(f.markerless) > 0 {
-			fmt.Fprintf(&b, " Git left no markers in these files, which hold one side only: %s. Write into each what should land, or delete it; one you leave exactly as it is counts as unsolved.", strings.Join(f.markerless, ", "))
+			fmt.Fprintf(&b, " Git left no markers in these files, which hold one side only: %s. Write into each what should land, or delete it; one you leave exactly as it is counts as unsolved. If a file is right exactly as it is, say so with one line for it in your final report, in this form and with nothing else on the line: %s<path>", strings.Join(f.markerless, ", "), keepAsGiven)
 		}
 	} else {
 		b.WriteString("passes the check with these files.")
@@ -120,7 +239,7 @@ func repairPrompt(branch, check string, f *repairFailure, try, of int) string {
 func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (bool, landOutcome) {
 	j.mu.RLock()
 	st := *j.Sync
-	tries := st.Landing.Tries
+	tries := st.Repair.triesOf(j.ID)
 	session, deadline, machine := j.SessionID, j.Deadline, j.Machine
 	passed := j.deadlinePassedLocked(time.Now())
 	j.mu.RUnlock()
@@ -135,9 +254,12 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 		return false, out
 	}
 	canceled := func() (bool, landOutcome) { return false, landWait("%s", landCanceledBy) }
-	limit := st.repairTries()
-	// The check can take long, and the user may have turned landing off since it started.
+	// The check can take long, and the user may have changed the settings since it started.
+	limit := defaultRepairTries
 	private, err := enabledEntry(st.CommonDir)
+	if err == nil && private.repairTries != nil {
+		limit = *private.repairTries
+	}
 	switch {
 	case ctx.Err() != nil:
 		return canceled()
@@ -183,8 +305,16 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	}()
 
 	// From here the checkout may hold what is not the job's result, also after a restart or a cancel.
+	next := &repairRecord{Job: j.ID, Commit: commit, Frame: f.tip, Conflicts: f.conflicts, Undecided: f.markerless, Try: tries, Open: true}
+	next.Failed = cutReason(sanitizeSecretString(firstNonEmpty(f.failed, f.reason)))
+	// What the prompt promises is kept whole for a later try: the reason's limit is far below it.
+	next.Detail, _ = headCut(sanitizeSecretString(firstNonEmpty(f.failedDetail, f.detail)), maxRepairOutput+maxLandReason)
 	j.mu.Lock()
-	j.Sync.Landing.Aside = true
+	next.Report = j.Report
+	if r := j.Sync.Repair; r != nil {
+		next.Based = r.Based
+	}
+	j.Sync.Repair = next
 	j.mu.Unlock()
 	if err := s.save(j); err != nil {
 		return handed("the repair could not be saved (%v)", err)
@@ -237,30 +367,21 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	}
 	cur := j.Sync
 	l := cur.Landing
-	// The new frame and the try are saved together, so a restart neither repeats nor skips one.
-	l.FrameBase, l.FrameResult, cur.FrameBase = f.tip, commit, f.tip
-	l.Tries++
 	if ctx.Err() != nil || cur.Pending == nil || cur.Pending.Status != "done" {
 		j.mu.Unlock()
 		return canceled()
 	}
-	l.State, l.Given, l.Report = landRepairing, "", j.Report
-	l.Reason, _ = headCut(sanitizeSecretString(f.reason), maxLandReason)
-	l.Failed, _ = headCut(sanitizeSecretString(firstNonEmpty(f.failed, f.reason)), maxLandReason)
-	// What the prompt promises is kept whole for a later try: the reason's limit is far below it.
-	l.FailedDetail, _ = headCut(sanitizeSecretString(firstNonEmpty(f.failedDetail, f.detail)), maxRepairOutput+maxLandReason)
-	if f.conflicts {
-		l.Given = commit
-	}
-	cur.Unsolved = nil
-	if len(f.markerless) > 0 {
-		cur.Unsolved = &unsolvedConflict{Given: commit, Paths: f.markerless}
-	}
+	// The try is counted in the same save that resumes the author, so a restart neither repeats nor
+	// skips one.
+	handover := *cur.Repair
+	handover.Try++
+	cur.Repair = &handover
+	l.State, l.Reason = landRepairing, cutReason(sanitizeSecretString(f.reason))
 	cur.Pending, cur.Unfinished, cur.LaunchID = nil, nil, newLaunchID()
-	cur.Unsent = syncPromptPrefix + "\n\n" + repairPrompt(cur.Branch, cur.Check, f, l.Tries, limit)
+	cur.Unsent = syncPromptPrefix + "\n\n" + repairPrompt(cur.Branch, cur.Check, f, handover.Try, limit)
 	cur.Resumes, cur.Attempts, cur.LastError, cur.HostLive = 0, 0, "", false
 	j.EndTime, j.reportPinned = time.Time{}, false
-	log.Printf("job %s: repair %d of %d on %s: %s", j.ID, l.Tries, limit, machine, l.Reason)
+	log.Printf("job %s: repair %d of %d on %s: %s", j.ID, handover.Try, limit, machine, l.Reason)
 	s.armDeadlineLocked(j)
 	s.resumeLocked(j)
 	j.mu.Unlock()
@@ -272,18 +393,18 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 // finished before the repair, so only a cancel changes how the job ended.
 func (j *Job) endRepairLocked() {
 	st := j.Sync
-	l := st.Landing
-	if l == nil || l.State != landRepairing {
+	l, r := st.Landing, st.Repair
+	if l == nil || l.State != landRepairing || r == nil {
 		return
 	}
 	end := st.Pending
 	var why string
 	switch {
 	case end.Status == "canceled":
-		why, l.Aside = "the job was canceled during the repair", true
-	case end.Status == "done" && st.Error != "":
+		why = "the job was canceled during the repair"
+	case r.Done && st.Error != "":
 		why, l.Handed = "the repaired work could not be collected", true
-	case end.Status == "done":
+	case r.Done:
 		why, l.Handed = "the repair left nothing to land", true
 	default:
 		switch {
@@ -295,21 +416,17 @@ func (j *Job) endRepairLocked() {
 			said, _ := headCut(strings.TrimSpace(j.Report), maxRepairEndedMessage)
 			why = "the repair did not finish (" + said + ")"
 		}
-		l.Aside, l.Handed = true, true
+		l.Handed = true
 		*end = syncEnd{Status: "done"}
 		j.deadlineMessage = ""
 	}
-	if l.Aside && l.Report != "" {
-		j.Report = l.Report
+	if !r.Done && r.Report != "" {
+		j.Report = r.Report
 	}
 	l.State = landWaiting
-	l.Reason, _ = headCut(sanitizeSecretString(why+": "+l.Reason), maxLandReason)
-}
-
-// setsAsideLocked reports a checkout whose HEAD an unfinished repair left, which is not the job's result.
-func (s *jobSync) setsAsideLocked() bool {
-	l := s.Landing
-	return l != nil && (l.Aside && l.State != landRepairing || l.State == landRepairing && s.Pending != nil && s.Pending.Status != "done")
+	// What the repair was for is cut to what is left, so that its own start and end both stay.
+	why = sanitizeSecretString(why + ": ")
+	l.Reason = why + cutMiddle(l.Reason, maxLandReason-len(why))
 }
 
 // setAside turns the commit of an unfinished repair into an extra one, so that the job's branch keeps
@@ -323,5 +440,17 @@ func setAside(found hostCollected, result string) (hostCollected, bool) {
 	return found, true
 }
 
-// tipChecks remembers whether the check of a branch tip fails by itself.
-var tipChecks sync.Map
+// tipChecks remembers why the check of a branch tip fails by itself, "" when it passes.
+var (
+	tipChecks     sync.Map
+	tipCheckCount atomic.Int32
+)
+
+// keepTipCheck drops what it holds once that is much: an answer costs one more run of the check.
+func keepTipCheck(key, why string) {
+	if tipCheckCount.Add(1) > maxTipChecks {
+		tipChecks.Clear()
+		tipCheckCount.Store(1)
+	}
+	tipChecks.Store(key, why)
+}
