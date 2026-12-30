@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -399,10 +399,46 @@ func TestSameLaunchWrittenAnotherWayHasTheSameFingerprint(t *testing.T) {
 // Each spawn the plugin moves leaves a key, so the hub forgets the old ones as it cleans checkouts.
 func TestOldKeysOfMovedSpawnsAreForgotten(t *testing.T) {
 	base := t.TempDir()
-	keys, err := newIdempotencyStore(base, func(idempotencyKind, string, string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
+	open := func() *IdempotencyStore {
+		keys, err := newIdempotencyStore(base, func(idempotencyKind, string, string) string { return "" })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return keys
 	}
+	written := open()
+	for _, key := range []string{"offload:old", "offload:new", "chosen by hand"} {
+		if _, _, err := written.begin(context.Background(), idempotencyRun, "", key, "f"); err != nil {
+			t.Fatal(err)
+		}
+		written.finish(idempotencyRun, "", key, "sub_1")
+	}
+	// Two of them were last used over a day ago.
+	files, err := filepath.Glob(filepath.Join(base, "idempotency", "*.json"))
+	if err != nil || len(files) != 3 {
+		t.Fatalf("records: %v, %v", files, err)
+	}
+	for _, file := range files {
+		var record idempotencyRecord
+		data, err := os.ReadFile(file)
+		if err == nil {
+			err = json.Unmarshal(data, &record)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if record.Key == "offload:new" {
+			continue
+		}
+		record.UpdatedAt = time.Now().Add(-25 * time.Hour)
+		if data, err = json.Marshal(record); err == nil {
+			err = os.WriteFile(file, data, 0600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	keys := open()
 	jobs, err := newJobStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -410,33 +446,18 @@ func TestOldKeysOfMovedSpawnsAreForgotten(t *testing.T) {
 	oldKeys, oldStore, delay := globalIdempotency, globalStore, hourlyDelay
 	globalIdempotency, globalStore, hourlyDelay = keys, jobs, time.Millisecond
 	t.Cleanup(func() { globalIdempotency, globalStore, hourlyDelay = oldKeys, oldStore, delay })
-	for _, key := range []struct {
-		name string
-		age  time.Duration
-	}{{"offload:old", 25 * time.Hour}, {"offload:new", time.Hour}, {"chosen by hand", 25 * time.Hour}} {
-		if _, _, err := keys.begin(context.Background(), idempotencyRun, "", key.name, "f"); err != nil {
-			t.Fatal(err)
-		}
-		keys.finish(idempotencyRun, "", key.name, "sub_"+key.name[:1])
-		keys.records[idempotencyRecordID(idempotencyRun, "", key.name)].UpdatedAt = time.Now().Add(-key.age)
-	}
 	stop := startHourly()
-	old := idempotencyRecordID(idempotencyRun, "", "offload:old")
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		keys.mu.Lock()
-		kept := keys.records[old] != nil
-		keys.mu.Unlock()
-		if !kept {
+		if files, err = filepath.Glob(filepath.Join(base, "idempotency", "*.json")); err != nil || len(files) < 3 {
 			break
 		}
 	}
 	stop()
-	var left []string
-	for _, rec := range keys.records {
-		left = append(left, rec.Key)
-	}
-	slices.Sort(left)
-	if files, err := os.ReadDir(filepath.Join(base, "idempotency")); err != nil || len(files) != 2 || !slices.Equal(left, []string{"chosen by hand", "offload:new"}) {
-		t.Fatalf("left %v, files %v %v", left, files, err)
+	// A forgotten key takes another request, where a kept one refuses it.
+	for key, forgotten := range map[string]bool{"offload:old": true, "offload:new": false, "chosen by hand": false} {
+		_, _, err := keys.begin(context.Background(), idempotencyRun, "", key, "another")
+		if (err == nil) != forgotten {
+			t.Errorf("%s: forgotten=%v, want %v (%v)", key, err == nil, forgotten, err)
+		}
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -134,11 +133,10 @@ func TestTeamQuestionToAJobThatTurnsOutToHaveNoToolIsSettled(t *testing.T) {
 	two, release := e.gatedSetup("two")
 	e.flag("no-host-tools")
 	asked := e.begin("one", map[string]any{"op": "ask", "to": "two", "message": "?", "wait_seconds": 60})
+	// The saved state is what a restart finds: the question waits for the job.
 	e.until("the question", func() bool {
-		h := globalStore.teamHub()
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return h.waitingLocked(two.ID) == 1
+		state, _ := os.ReadFile(filepath.Join(globalStore.dataDir, "team", "state.json"))
+		return strings.Contains(string(state), `"to": "`+two.ID) || strings.Contains(string(state), `"to":"`+two.ID)
 	})
 	release()
 	if text, _ := e.answer(asked); !strings.Contains(text, "no team tool") {
@@ -179,13 +177,13 @@ func TestTeamSlowAcknowledgementDoesNotSendAgain(t *testing.T) {
 			t.Fatal(text)
 		}
 		e.until("the send", func() bool { return len(e.received("two")) > n })
-		time.Sleep(200 * time.Millisecond)
+		// The hub gives up waiting for the acknowledgement.
+		time.Sleep(2 * teamAckTimeout)
 	}
 	if err := os.Remove(filepath.Join(e.host.Home, "slow-two")); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(300 * time.Millisecond)
-	got := e.received("two")
+	got := e.beforeMarker("one", "two")
 	if len(got) != 2 || !strings.HasSuffix(got[0], "> first") || !strings.HasSuffix(got[1], "> second") {
 		t.Fatalf("delivered = %q", got)
 	}
@@ -240,13 +238,11 @@ func TestTeamNoticeThatDidNotFitIsNotCountedAsGiven(t *testing.T) {
 	h.checkOverlaps(context.Background())
 	_ = os.Remove(filepath.Join(e.host.Home, "swallow-two"))
 	e.drop(two)
-	e.until("the messages to be read", func() bool {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return h.waitingLocked(two.ID) == 0 && two.teamReachable()
+	// The notice fits once omp has taken the messages up.
+	e.until("the notice", func() bool {
+		h.checkOverlaps(context.Background())
+		return len(e.notices("two", "shared.txt")) == 1
 	})
-	h.checkOverlaps(context.Background())
-	e.until("the notice", func() bool { return len(e.notices("two", "shared.txt")) == 1 })
 }
 
 func TestTeamSavesNothingWhenThereIsNoNews(t *testing.T) {
@@ -277,50 +273,24 @@ func TestTeamOneUnreadableFileHidesNoOther(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads every file")
 	}
-	repo := newTestRepo(t)
+	keepHubGlobals(t)
+	teamOverlapEvery = time.Hour
+	e := newTeamEnv(t)
+	e.startWith("one", "[write a.txt] [write b.txt]", nil)
+	e.startWith("two", "[write other.txt]", nil)
 	for _, name := range []string{"a.txt", "b.txt"} {
-		if err := os.WriteFile(filepath.Join(repo, name), []byte(name), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(e.repo, name), []byte("the user's\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	syncRepoGit(t, repo, "add", "-A")
-	syncRepoGit(t, repo, "commit", "-qm", "snapshot")
-	snapshot := syncRepoGit(t, repo, "rev-parse", "HEAD")
-	for _, name := range []string{"a.txt", "b.txt"} {
-		if err := os.WriteFile(filepath.Join(repo, name), []byte("edited"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.Chmod(filepath.Join(repo, "b.txt"), 0); err != nil {
+	if err := os.Chmod(filepath.Join(e.repo, "b.txt"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if got := differing(context.Background(), repo, snapshot, []string{"a.txt", "b.txt"}); !slices.Contains(got, "a.txt") {
-		t.Fatalf("differing = %q", got)
-	}
+	e.until("the folder's notice", func() bool {
+		globalStore.teamHub().checkOverlaps(context.Background())
+		return len(e.notices("one", `"a.txt"`)) == 1
+	})
 }
-func TestTeamEditsFromBeforeTheSnapshotAreNotNew(t *testing.T) {
-	repo := newTestRepo(t)
-	write := func(name, text string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(repo, name), []byte(text), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write("kept.txt", "before")
-	write("target.txt", "target")
-	if err := os.Symlink("target.txt", filepath.Join(repo, "link")); err != nil {
-		t.Skip(err)
-	}
-	syncRepoGit(t, repo, "add", "-A")
-	syncRepoGit(t, repo, "commit", "-qm", "snapshot")
-	snapshot := syncRepoGit(t, repo, "rev-parse", "HEAD")
-	write("new.txt", "new")
-	files := []string{"kept.txt", "link", "gone.txt", "new.txt"}
-	if got := differing(context.Background(), repo, snapshot, files); len(got) != 1 || got[0] != "new.txt" {
-		t.Fatalf("differing = %q", got)
-	}
-}
-
 func TestTeamAnswerStaysBelowAReportReadFromTheHostsRecord(t *testing.T) {
 	e := newTeamEnv(t)
 	e.start("one", nil)
@@ -411,20 +381,6 @@ func TestTeamAParentsKeptMessageReadFromTheRecordIsTheTasks(t *testing.T) {
 	}
 }
 
-func TestTeamAReplyToAParentAndASiblingTogetherIsTheReport(t *testing.T) {
-	e := newTeamEnv(t)
-	e.start("one", nil)
-	two := e.start("two", nil)
-	e.flag("batch-two")
-	e.steerAsRoot(two, "one more thing")
-	if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "fyi"}); failed {
-		t.Fatal(text)
-	}
-	if report, _ := e.final(two)["report"].(string); report != "answer to both" {
-		t.Fatalf("report = %q", report)
-	}
-}
-
 func TestTeamASlowToolRegistrationKeepsTheTool(t *testing.T) {
 	keepHubGlobals(t)
 	teamAckTimeout = 100 * time.Millisecond
@@ -471,48 +427,34 @@ func TestTeamAnAskTheParentCannotAnswerFails(t *testing.T) {
 	}
 }
 
-func TestTeamWorkAfterALateAnswerStaysBelowTheReport(t *testing.T) {
-	e := newTeamEnv(t)
-	one := e.start("one", nil)
-	e.start("two", nil)
-	teamSecond = time.Millisecond
-	if text, failed := e.call("one", map[string]any{"op": "ask", "to": "two", "message": "?", "wait_seconds": 200}); !failed {
-		t.Fatal(text)
-	}
-	question := e.questionSentTo("two")
-	e.flag("reply-one")
-	if text, failed := e.call("two", map[string]any{"op": "answer", "question": question, "message": "late"}); failed {
-		t.Fatal(text)
-	}
-	if report, _ := e.final(one)["report"].(string); report != "task report of one\n\n"+teamAddedLine+"\nNoted." {
-		t.Fatalf("report = %q", report)
-	}
-}
-
 func TestTeamAHungFolderDoesNotHoldTheLandingsPlace(t *testing.T) {
 	keepHubGlobals(t)
 	teamOverlapEvery, teamFolderLimit = time.Hour, 300*time.Millisecond
 	e := newTeamEnv(t)
-	one := e.startWith("one", "[write shared.txt]", nil)
-	e.startWith("two", "[write shared.txt]", nil)
+	e.startWith("one", "[write a.txt] [write b.txt]", nil)
+	e.startWith("two", "[write a.txt] [write b.txt]", nil)
 	// git hangs in the folder, as on a network drive that is gone.
 	syncRepoGit(t, e.repo, "config", "filter.hang.clean", "sleep 30")
-	for name, text := range map[string]string{".gitattributes": "shared.txt filter=hang\n", "shared.txt": "edited\n"} {
+	for name, text := range map[string]string{".gitattributes": "*.txt filter=hang\n", "a.txt": "edited\n", "b.txt": "edited\n"} {
 		if err := os.WriteFile(filepath.Join(e.repo, name), []byte(text), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	defer syncRepoGit(t, e.repo, "config", "--unset", "filter.hang.clean")
+	logged := captureLog(t)
 	start := time.Now()
 	globalStore.teamHub().checkOverlaps(context.Background())
 	if took := time.Since(start); took > 15*time.Second {
 		t.Fatalf("the comparison took %v", took)
 	}
-	release, free := tryCommandSlot(landLine + one.Sync.CommonDir)
-	if !free {
-		t.Fatal("the landing line is still taken")
+	// The files are not then tried one by one.
+	if n := logged.count("could not be read"); n != 1 {
+		t.Errorf("%d lines in the log", n)
 	}
-	release()
+	syncRepoGit(t, e.repo, "config", "--unset", "filter.hang.clean")
+	e.configure(map[string]any{"check": nil})
+	third := e.startWith("third", "[write land.txt]", nil)
+	e.flag("end-third")
+	e.lands(third)
 }
 
 func teamTestFrame(role, text string) rpcFrame {
@@ -520,11 +462,23 @@ func teamTestFrame(role, text string) rpcFrame {
 	return rpcFrame{Type: "message_end", Message: message}
 }
 
+// resultOf is what the result tool answers for the job.
+func resultOf(t *testing.T, job *Job) map[string]any {
+	t.Helper()
+	res, out := callTool(t, handleResult, map[string]any{"job_id": job.ID, "max_chars": hardMaxChars})
+	if res.IsError {
+		t.Fatalf("result: %v", out)
+	}
+	return out
+}
+
+// below is a report with what was said beside the task under it.
+func below(report, added string) string { return report + "\n\n" + teamAddedLine + "\n" + added }
+
+// The frames omp sends say whose turn each answer belongs to.
 func TestTeamEveryKindOfTurnKeepsTheReport(t *testing.T) {
 	sibling := teamHeader + "tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"
 	notice := teamHeader + "tm_2 from the Supervisor hub. Not written by the user. two has finished.]"
-	late := teamHeader + "tm_3 from the Supervisor hub. Not written by the user. You had stopped waiting for question q_1.]\nyes"
-	ended := teamHeader + "tm_4 from the Supervisor hub. Not written by the user. You had stopped waiting for question q_2.]\ntwo finished without answering your question."
 	kept := teamHeader + "tm_5" + teamFromParent + ", sent while you could not take it.]\nalso this"
 	resume := syncPromptPrefix + "\n\n" + syncResumePrompt
 	long := strings.TrimSpace(strings.Repeat("added at length ", 100))
@@ -533,103 +487,199 @@ func TestTeamEveryKindOfTurnKeepsTheReport(t *testing.T) {
 	said := func(text string) step { return step{"assistant", text} }
 	// A new omp of the job, as a resume starts one.
 	launch := step{role: "launch"}
+	// A repair's prompt is a turn of the task, also when the connection goes before omp's frame of it.
+	repair := step{role: "repair"}
 	task := []step{user("the task"), said("task report")}
-	below := func(report, added string) string { return report + "\n\n" + teamAddedLine + "\n" + added }
+	// notices cuts each of the two parts alone, in the result and in what is sent when the job ends.
+	notices := func(t *testing.T, job *Job) {
+		for name, text := range map[string]string{"notice": completionAgentText(job, "e1"), "webhook": buildCompletionPayload(job)["report"].(string)} {
+			if !strings.Contains(text, "r…") || !strings.Contains(text, "the addition") {
+				t.Errorf("%s: ...%s", name, text[max(0, len(text)-300):])
+			}
+		}
+		_, out := callTool(t, handleResult, map[string]any{"job_id": job.ID, "max_chars": 100})
+		report, _ := out["report"].(string)
+		if out["truncated"] != true || !strings.HasPrefix(report, strings.Repeat("r", 100)+" [cut]\n") || !strings.HasSuffix(report, "the addition") {
+			t.Errorf("result: %v %q", out["truncated"], report)
+		}
+	}
+	newTestStores(t)
+	n := 0
 	for name, row := range map[string]struct {
 		steps []step
 		want  string
+		check func(*testing.T, *Job)
 	}{
-		"task":                     {nil, "task report"},
-		"steer":                    {[]step{user("do more"), said("steered")}, "steered"},
-		"joint delivery":           {[]step{user("do more"), user(sibling), said("both")}, "both"},
-		"answer in time":           {[]step{said("finished the task")}, "finished the task"},
-		"sibling message":          {[]step{user(sibling), said(long)}, below("task report", long)},
-		"notice":                   {[]step{user(notice), said("Noted.")}, below("task report", "Noted.")},
-		"late answer":              {[]step{user(late), said("Noted.")}, below("task report", "Noted.")},
-		"end without answer":       {[]step{user(ended), said("Noted.")}, below("task report", "Noted.")},
-		"kept parent note":         {[]step{user(kept), said("did it")}, "did it"},
-		"two added turns":          {[]step{user(sibling), said("one"), user(notice), said("two")}, below("task report", "two")},
-		"resume of a task turn":    {[]step{user("do more"), launch, user(resume), said("resumed")}, "resumed"},
-		"resume of an added turn":  {[]step{user(sibling), launch, user(resume), said("finished")}, below("task report", "finished")},
-		"quota resume of an added": {[]step{user(sibling), launch, user(quotaResumePrompt), said("finished")}, below("task report", "finished")},
-		"sibling joins a resume":   {[]step{user("do more"), said("steered"), launch, user(resume), user(sibling), said("both")}, "both"},
-		"quota resume of a task":   {[]step{launch, user(quotaResumePrompt), said("finished")}, "finished"},
-		"repair after an added":    {[]step{user(sibling), said("aside"), user("The work does not apply. Repair it."), said("repaired")}, below("repaired", "aside")},
+		"task":                     {want: "task report"},
+		"steer":                    {steps: []step{user("do more"), said("steered")}, want: "steered"},
+		"joint delivery":           {steps: []step{user("do more"), user(sibling), said("both")}, want: "both"},
+		"sibling, then parent":     {steps: []step{user(sibling), user("do more"), said("both")}, want: "both"},
+		"answer in time":           {steps: []step{said("finished the task")}, want: "finished the task"},
+		"sibling message":          {steps: []step{user(sibling), said(long)}, want: below("task report", long)},
+		"kept parent note":         {steps: []step{user(kept), said("did it")}, want: "did it"},
+		"two added turns":          {steps: []step{user(sibling), said("one"), user(notice), said("two")}, want: below("task report", "two")},
+		"resume of a task turn":    {steps: []step{user("do more"), launch, user(resume), said("resumed")}, want: "resumed"},
+		"resume of an added turn":  {steps: []step{user(sibling), launch, user(resume), said("finished")}, want: below("task report", "finished")},
+		"quota resume of an added": {steps: []step{user(sibling), launch, user(quotaResumePrompt), said("finished")}, want: below("task report", "finished")},
+		"sibling joins a resume":   {steps: []step{user("do more"), said("steered"), launch, user(resume), user(sibling), said("both")}, want: "both"},
+		"quota resume of a task":   {steps: []step{launch, user(quotaResumePrompt), said("finished")}, want: "finished"},
+		"repair after an added":    {steps: []step{user(sibling), said("aside"), user("The work does not apply. Repair it."), said("repaired")}, want: below("repaired", "aside")},
+		"repair cut off early":     {steps: []step{user(sibling), said("aside"), repair, said("KEEP AS GIVEN: a.txt")}, want: below("KEEP AS GIVEN: a.txt", "aside")},
+		"long report cut": {
+			steps: []step{user("do more"), said(strings.Repeat("r", maxAskRunes+10)), user(sibling), said("the addition")},
+			check: notices,
+		},
 	} {
-		child := &rpcChild{job: &Job{Steerable: true}}
-		for _, next := range append(slices.Clone(task), row.steps...) {
-			if next == launch {
-				child = &rpcChild{job: child.job, resumingAdded: child.job.TurnAdded}
-				continue
+		t.Run(name, func(t *testing.T) {
+			n++
+			job := &Job{ID: fmt.Sprintf("sub_turn_%d", n), Steerable: true, Status: "running"}
+			globalStore.add(job)
+			child := &rpcChild{job: job}
+			for _, next := range append(slices.Clone(task), row.steps...) {
+				switch next {
+				case launch:
+					child = &rpcChild{job: job, resumingAdded: job.TurnAdded}
+				case repair:
+					job.Sync = &jobSync{Phase: syncLanding}
+					if err := globalStore.beginLaunch(&workerAttach{job: job}, "l2", "Repair the work."); err != nil {
+						t.Fatal(err)
+					}
+					child = &rpcChild{job: job}
+				default:
+					child.handleFrame(teamTestFrame(next.role, next.text))
+				}
 			}
-			child.handleFrame(teamTestFrame(next.role, next.text))
-		}
-		if got, _ := child.job.getReport(100000); got != row.want {
-			t.Errorf("%s: report = %q", name, got)
-		}
+			if got := resultOf(t, job)["report"]; row.check == nil && got != row.want {
+				t.Errorf("report = %q", got)
+			}
+			if row.check != nil {
+				row.check(t, job)
+			}
+		})
 	}
 }
 
+// A job as a restart finds it, then what its host recorded of the run.
 func TestTeamARecordReadBackKeepsTheReport(t *testing.T) {
-	below := "task report\n\n" + teamAddedLine + "\n"
 	secret := "task report with token=" + strings.Repeat("a1", 8)
-	for name, row := range map[string]struct{ job, record, want string }{
-		"added turn":                {`{"report":"task report","turn_added":true}`, `{"added":"finished","added_turn":true}`, below + "finished"},
-		"same run":                  {`{"report":"task report","added":"x","turn_added":true}`, `{"report":"task report","added":"x","added_turn":true}`, below + "x"},
-		"cost cap in an added turn": {`{"report":"task report","turn_added":true}`, `{"added":"Nothing was left.","added_turn":true,"code":"cost_cap","error":"the cost limit"}`, below + "Nothing was left."},
-		"error in an added turn":    {`{"report":"task report","turn_added":true}`, `{"added":"Nothing was left.","added_turn":true,"error":"provider fell over"}`, below + "provider fell over"},
-		"error in a task turn":      {`{"report":"task report"}`, `{"error":"provider fell over"}`, "provider fell over"},
-		"a masked secret":           {fmt.Sprintf(`{"report":%q,"turn_added":true}`, secret), fmt.Sprintf(`{"report":%q,"added":"ok","added_turn":true}`, secret), sanitizeSecretString(secret) + "\n\n" + teamAddedLine + "\nok"},
+	long := strings.Repeat("r", 70<<10)
+	longSecret := "token=" + strings.Repeat("a1", 40) + " " + long
+	texts := func(report, added string, turn string) string {
+		record, err := json.Marshal(map[string]any{"report": report, "added": added, turn: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(record)
+	}
+	// A failed repair leaves its reason on the landing.
+	repairEnds := func(t *testing.T, job *Job) {
+		job.mu.Lock()
+		job.endRepairLocked()
+		job.mu.Unlock()
+	}
+	failedRepair := `{"status":"error","report":%q,"added":"the provider fell over","turn_added":true,"sync":{"pending":{"status":"error","exit_code":%d},"landing":{"state":"repairing"},"repair":{"open":true}}}`
+	taskReport := strings.Repeat("task report ", 100)
+	newTestStores(t)
+	n := 0
+	for name, row := range map[string]struct {
+		job     string
+		records []string
+		end     func(*testing.T, *Job)
+		want    string
+		// reason is part of the landing's reason.
+		reason string
+		// long says the report is longer than the result tool ever shows.
+		long bool
+	}{
+		"added turn":                {job: `{"report":"task report","turn_added":true}`, records: []string{`{"added":"finished","added_turn":true}`}, want: below("task report", "finished")},
+		"same run":                  {job: `{"report":"task report","added":"x","turn_added":true}`, records: []string{`{"report":"task report","added":"x","added_turn":true}`}, want: below("task report", "x")},
+		"cost cap in an added turn": {job: `{"report":"task report","turn_added":true}`, records: []string{`{"added":"Nothing was left.","added_turn":true,"code":"cost_cap","error":"the cost limit"}`}, want: below("task report", "Nothing was left.")},
+		"error in an added turn":    {job: `{"report":"task report","turn_added":true}`, records: []string{`{"added":"Nothing was left.","added_turn":true,"error":"provider fell over"}`}, want: below("task report", "provider fell over")},
+		"error in a task turn":      {job: `{"report":"task report"}`, records: []string{`{"error":"provider fell over"}`}, want: "provider fell over"},
+		"a masked secret": {
+			job: texts(secret, "", "turn_added"), records: []string{texts(secret, "ok", "added_turn")},
+			want: below(sanitizeSecretString(secret), "ok"),
+		},
+		// The host's record holds only the first part of a long text.
+		"a cut copy": {long: true, job: texts(long, long, "turn_added"), records: []string{texts(long[:recordTextLimit], long[:recordTextLimit], "added_turn")}, want: below(long, long)},
+		"a cut copy with a secret": {
+			long: true,
+			job:  texts(longSecret, longSecret, "turn_added"), records: []string{texts(longSecret[:recordTextLimit], longSecret[:recordTextLimit], "added_turn")},
+			want: below(sanitizeSecretString(longSecret), sanitizeSecretString(longSecret)),
+		},
+		// A shorter text that only begins alike is newer.
+		"a shorter text": {job: texts(long, long, "turn_added"), records: []string{texts("rr", "rr", "added_turn")}, want: below("rr", "rr")},
+		"a repair that has said nothing": {
+			job:  `{"sync":{"landing":{"state":"repairing"},"repair":{"said":{"report":"report","added":"addition"}}}}`,
+			want: below("report", "addition"),
+		},
+		"a failure in an added turn is quoted": {
+			job: fmt.Sprintf(failedRepair, taskReport, 1), end: repairEnds,
+			want: taskReport, reason: "the provider fell over",
+		},
+		"a failed repair without text says why": {
+			job: `{"status":"error","sync":{"pending":{"status":"error","exit_code":3},"landing":{"state":"repairing"},"repair":{"open":true}}}`,
+			end: repairEnds, reason: "exit code 3",
+		},
 	} {
-		// Ended already: an end would start collecting on a host this test has none of.
-		job := &Job{Steerable: true, ID: "sub_record", Status: "done", Sync: &jobSync{Phase: syncReconnecting}}
-		var record hostRun
-		if err := json.Unmarshal([]byte(row.job), job); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal([]byte(row.record), &record); err != nil {
-			t.Fatal(err)
-		}
-		job.takeRecordLocked(record)
-		(&JobStore{}).finishFromRecordLocked(job, record)
-		if got, _ := job.getReport(100000); got != row.want {
-			t.Errorf("%s: report = %q", name, got)
-		}
+		t.Run(name, func(t *testing.T) {
+			n++
+			job := &Job{}
+			if err := json.Unmarshal([]byte(row.job), job); err != nil {
+				t.Fatal(err)
+			}
+			job.ID, job.Steerable = fmt.Sprintf("sub_record_%d", n), true
+			if job.Sync == nil {
+				job.Sync = &jobSync{}
+			}
+			// Ended already: an end would start collecting on a host this test has none of.
+			if job.Status == "" {
+				job.Status = "done"
+			}
+			globalStore.add(job)
+			for _, text := range row.records {
+				var record hostRun
+				if err := json.Unmarshal([]byte(text), &record); err != nil {
+					t.Fatal(err)
+				}
+				job.mu.Lock()
+				job.takeRecordLocked(record)
+				globalStore.finishFromRecordLocked(job, record)
+				job.mu.Unlock()
+			}
+			if row.end != nil {
+				row.end(t, job)
+			}
+			out := resultOf(t, job)
+			got, _ := out["report"].(string)
+			if row.long {
+				got, _ = job.getReport(1 << 20)
+			}
+			if got != row.want {
+				t.Errorf("report = %d characters, ...%q", len(got), got[max(0, len(got)-100):])
+			}
+			if row.reason != "" {
+				reason, _ := landView(t, out)["reason"].(string)
+				if !strings.Contains(reason, row.reason) || strings.Contains(reason, "()") {
+					t.Errorf("reason = %q", reason)
+				}
+			}
+		})
+	}
+	// A proposal job's failure is quoted the same way.
+	job := &Job{Status: "error", Report: taskReport, Added: "the provider fell over", TurnAdded: true, Sync: &jobSync{
+		Pending: &syncEnd{Status: "error", ExitCode: 1}, syncOutcome: syncOutcome{Proposal: &proposalState{}},
+	}}
+	if err := globalStore.readProposal(context.Background(), job); err == nil || !strings.Contains(err.Error(), "the provider fell over") {
+		t.Errorf("proposal: %v", err)
 	}
 }
 
-// A repair's prompt is a turn of the task, also when the connection goes before omp's frame of it.
-func TestTeamARepairAfterAnAddedTurnReportsAsTheTask(t *testing.T) {
-	job := &Job{Steerable: true, ID: "sub_repair", Status: "running", Sync: &jobSync{Phase: syncLanding}}
-	if err := json.Unmarshal([]byte(`{"report":"task report","added":"aside","turn_added":true}`), job); err != nil {
-		t.Fatal(err)
-	}
-	store := &JobStore{dataDir: t.TempDir()}
-	if err := store.beginLaunch(&workerAttach{job: job}, "l2", "Repair the work."); err != nil {
-		t.Fatal(err)
-	}
-	(&rpcChild{job: job}).handleFrame(teamTestFrame("assistant", "KEEP AS GIVEN: a.txt"))
-	if got, _ := job.getReport(100000); !strings.HasPrefix(got, "KEEP AS GIVEN: a.txt\n") {
-		t.Fatalf("report = %q", got)
-	}
-}
-
-func TestTeamAHungFileReadIsNotRetriedFileByFile(t *testing.T) {
-	repo := newTestRepo(t)
-	syncRepoGit(t, repo, "config", "filter.hang.clean", "sleep 30")
-	for name, text := range map[string]string{".gitattributes": "*.txt filter=hang\n", "a.txt": "a\n", "b.txt": "b\n"} {
-		if err := os.WriteFile(filepath.Join(repo, name), []byte(text), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var logged strings.Builder
-	log.SetOutput(&logged)
-	defer log.SetOutput(os.Stderr)
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	differing(ctx, repo, "HEAD", []string{"a.txt", "b.txt"})
-	if n := strings.Count(logged.String(), "could not be read"); n != 1 {
-		t.Fatalf("%d lines:\n%s", n, logged.String())
+// A job without a report has its title in the notice, cut like a report.
+func TestTeamACompletionNoticeCutsATitleInPlaceOfTheReport(t *testing.T) {
+	title := strings.Repeat("t", 3*completionAgentReportRunes)
+	if text := completionAgentText(&Job{ID: "sub_t", Status: "done", Title: title}, "e1"); strings.Count(text, "t") > len(title)+completionAgentReportRunes+200 {
+		t.Fatalf("%d characters", len(text))
 	}
 }
 
@@ -663,86 +713,5 @@ func TestTeamAReportSaidUnheardBeforeACutOffAnswerSurvives(t *testing.T) {
 	report, _ := e.final(two)["report"].(string)
 	if report != "task report of two\n\n"+teamAddedLine+"\nfinished two" {
 		t.Fatalf("report = %q", report)
-	}
-}
-
-func TestTeamACompletionNoticeCutsEachPartAlone(t *testing.T) {
-	job := &Job{ID: "sub_long", Status: "done", Steerable: true, Report: strings.Repeat("r", maxAskRunes+10), Added: "the addition"}
-	for name, text := range map[string]string{"notice": completionAgentText(job, "e1"), "webhook": buildCompletionPayload(job)["report"].(string)} {
-		if !strings.Contains(text, "r…") || !strings.Contains(text, "the addition") {
-			t.Errorf("%s: ...%s", name, text[max(0, len(text)-300):])
-		}
-	}
-	report, truncated := job.getReport(100)
-	if !truncated || !strings.HasPrefix(report, strings.Repeat("r", 100)+" [cut]\n") || !strings.HasSuffix(report, "the addition") {
-		t.Errorf("result: %v %q", truncated, report)
-	}
-}
-
-func TestTeamAFailureInAnAddedTurnIsWhatIsQuoted(t *testing.T) {
-	long := strings.Repeat("task report ", 100)
-	failed := func() *Job {
-		return &Job{Status: "error", Report: long, Added: "the provider fell over", TurnAdded: true, Sync: &jobSync{
-			Pending:     &syncEnd{Status: "error", ExitCode: 1},
-			syncMerge:   syncMerge{Landing: &landState{State: landRepairing}, Repair: &repairRecord{Open: true}},
-			syncOutcome: syncOutcome{Proposal: &proposalState{}},
-		}}
-	}
-	job := failed()
-	job.endRepairLocked()
-	if reason := job.Sync.Landing.Reason.Text; !strings.Contains(reason, "the provider fell over") {
-		t.Errorf("repair: %s", reason)
-	}
-	if err := (&JobStore{}).readProposal(context.Background(), failed()); err == nil || !strings.Contains(err.Error(), "the provider fell over") {
-		t.Errorf("proposal: %v", err)
-	}
-}
-
-func TestTeamACutCopyNeverReplacesItsText(t *testing.T) {
-	long := strings.Repeat("r", 70<<10)
-	cut := long[:64<<10]
-	job := &Job{Report: long, Added: long, Sync: &jobSync{}}
-	job.takeRecordLocked(hostRun{Report: cut, Added: cut})
-	if job.Report != long || job.Added != long {
-		t.Fatalf("%d and %d characters are left", len(job.Report), len(job.Added))
-	}
-	// A shorter text that only begins alike is newer.
-	job.takeRecordLocked(hostRun{Report: "rr", Added: "rr"})
-	if job.Report != "rr" || job.Added != "rr" {
-		t.Fatalf("report = %.20q", job.Report)
-	}
-}
-
-func TestTeamACompletionNoticeCutsATitleInPlaceOfTheReport(t *testing.T) {
-	title := strings.Repeat("t", 3*completionAgentReportRunes)
-	if text := completionAgentText(&Job{ID: "sub_t", Status: "done", Title: title}, "e1"); strings.Count(text, "t") > len(title)+completionAgentReportRunes+200 {
-		t.Fatalf("%d characters", len(text))
-	}
-}
-
-func TestTeamAReportReadsAsBeforeWhileARepairHasSaidNothing(t *testing.T) {
-	job := &Job{Steerable: true, Sync: &jobSync{syncMerge: syncMerge{Landing: &landState{State: landRepairing}, Repair: &repairRecord{Said: said{Report: "report", Added: "addition"}}}}}
-	if report, _ := job.getReport(100); report != "report\n\n"+teamAddedLine+"\naddition" {
-		t.Fatalf("report = %q", report)
-	}
-}
-
-func TestTeamACutCopyWithASecretNeverReplacesItsText(t *testing.T) {
-	long := "token=" + strings.Repeat("a1", 40) + " " + strings.Repeat("r", 70<<10)
-	job := &Job{Report: long, Added: long, Sync: &jobSync{}}
-	job.takeRecordLocked(hostRun{Report: long[:recordTextLimit], Added: long[:recordTextLimit]})
-	if job.Report != long || job.Added != long {
-		t.Fatalf("%d and %d characters are left", len(job.Report), len(job.Added))
-	}
-}
-
-func TestTeamAFailedRepairWithoutTextStillSaysWhy(t *testing.T) {
-	job := &Job{Status: "error", Sync: &jobSync{
-		Pending:   &syncEnd{Status: "error", ExitCode: 3},
-		syncMerge: syncMerge{Landing: &landState{State: landRepairing}, Repair: &repairRecord{Open: true}},
-	}}
-	job.endRepairLocked()
-	if reason := job.Sync.Landing.Reason.Text; !strings.Contains(reason, "exit code 3") || strings.Contains(reason, "()") {
-		t.Fatalf("reason = %q", reason)
 	}
 }

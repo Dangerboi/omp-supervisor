@@ -15,12 +15,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -112,6 +114,9 @@ func TestModelGatewayFakeOmp(t *testing.T) {
 				mu.Unlock()
 			}
 		}()
+		if exists("stubborn") {
+			signal.Ignore(syscall.SIGTERM)
+		}
 		mux := http.NewServeMux()
 		mux.HandleFunc("/healthz", gatewayFakeHealth)
 		mux.HandleFunc("/die", func(w http.ResponseWriter, r *http.Request) { os.Exit(1) })
@@ -332,19 +337,15 @@ func TestModelGatewayLeases(t *testing.T) {
 	if info.Mode().Perm() != 0600 {
 		t.Fatalf("clients file mode: %v", info.Mode())
 	}
-	clientsFile := filepath.Join(f.data, "gateway-clients.json")
-	before, err := os.Stat(clientsFile)
-	if err != nil {
-		t.Fatal(err)
-	}
 	m.Revoke("job_a")
 	m.Revoke("job_a")
-	after, err := os.Stat(clientsFile)
-	if err != nil {
-		t.Fatal(err)
+	for deadline := time.Now().Add(10 * time.Second); gatewayStatus(t, m, a) != http.StatusUnauthorized; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the revoked token still works")
+		}
 	}
-	if os.SameFile(before, after) {
-		t.Fatal("the clients file was rewritten in place")
+	if got := gatewayStatus(t, m, b); got != http.StatusOK {
+		t.Fatalf("the other token after the revoke: %d", got)
 	}
 	if entries := f.entries(t); len(entries) != 1 || entries["job_b"].TokenSHA256 == "" {
 		t.Fatalf("after release: %v", entries)
@@ -529,6 +530,38 @@ func exited(t *testing.T, stopped <-chan os.Signal) <-chan struct{} {
 	return done
 }
 
+// pids are the gateway's and the broker's servers as the hub recorded them.
+func (f *gatewayFixture) pids(t *testing.T) (gateway, broker int) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(f.data, "gateway-servers.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var servers map[string]struct {
+		PID int `json:"pid"`
+	}
+	if err := json.Unmarshal(data, &servers); err != nil {
+		t.Fatal(err)
+	}
+	return servers["auth-gateway"].PID, servers["auth-broker"].PID
+}
+
+// stubbornGateway is a running gateway that ignores being asked to stop, so closing it takes the
+// seconds the hub gives it before it is killed. The test kills it when it ends.
+func stubbornGateway(t *testing.T, f *gatewayFixture) *modelGateway {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.fake, "stubborn"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := f.gateway(t)
+	// Only a gateway that may outlive its hub records its servers.
+	m.orphans = true
+	acquireGateway(t, m, "job_a")
+	pid, _ := f.pids(t)
+	t.Cleanup(func() { killProcessGroup(pid) })
+	return m
+}
+
 func within(done <-chan struct{}, limit time.Duration) bool {
 	select {
 	case <-done:
@@ -565,18 +598,16 @@ func TestStoppingTheHubDoesNotWaitForASlowGateway(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newGatewayFixture(t)
-			m := f.gateway(t)
+			m := stubbornGateway(t, f)
 			hubGatewayIs(t, m, c.orphans)
 			hubStopLimit = c.limit
-			// Held, the gateway cannot close, as while a server of it will not end.
-			m.procMu.Lock()
-			t.Cleanup(m.procMu.Unlock)
 			stopped := make(chan os.Signal, 2)
 			done := exited(t, stopped)
 			for range c.signals {
 				stopped <- os.Interrupt
 			}
-			if !within(done, 5*time.Second) {
+			// The server is killed only after 5s.
+			if !within(done, 3*time.Second) {
 				t.Fatal("still running")
 			}
 		})
@@ -585,28 +616,15 @@ func TestStoppingTheHubDoesNotWaitForASlowGateway(t *testing.T) {
 
 func TestAHubThatIsStoppingLaunchesNothing(t *testing.T) {
 	keepHubGlobals(t)
-	hubStopLimit = time.Hour
 	f := newGatewayFixture(t)
-	m := f.gateway(t)
-	hubGatewayIs(t, m, true)
-	m.procMu.Lock()
-	stopped := make(chan os.Signal, 2)
-	done := exited(t, stopped)
-	t.Cleanup(func() {
-		m.procMu.Unlock()
-		<-done
-	})
+	hubGatewayIs(t, f.gateway(t), true)
+	stopped := make(chan os.Signal, 1)
 	stopped <- os.Interrupt
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		_, err := startJob(jobSpec{Prompt: "x", Machine: "nowhere"})
-		if err != nil && strings.Contains(err.Error(), "stopping") {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("launch while stopping: %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if !within(exited(t, stopped), 10*time.Second) {
+		t.Fatal("no exit")
+	}
+	if _, err := startJob(jobSpec{Prompt: "x", Machine: "nowhere"}); err == nil || !strings.Contains(err.Error(), "stopping") {
+		t.Fatalf("launch while stopping: %v", err)
 	}
 }
 
@@ -676,7 +694,8 @@ func TestModelGatewayPruneStopsRecordedServers(t *testing.T) {
 	first := f.gateway(t)
 	first.orphans = true
 	acquireGateway(t, first, "job_a")
-	want := []int{first.gateway.cmd.Process.Pid, first.broker.cmd.Process.Pid}
+	gateway, broker := f.pids(t)
+	want := []int{gateway, broker}
 
 	// The first hub is not closed, as after a kill. Nothing is signalled here.
 	second := f.gateway(t)
@@ -779,16 +798,24 @@ func TestModelGatewayServersEndWithTheHub(t *testing.T) {
 func TestGatewayLeavesAPortThatStaysTaken(t *testing.T) {
 	f := newGatewayFixture(t)
 	m := f.gateway(t)
+	m.orphans = true
 	moved := make(chan string, 10)
 	m.moved = func(jobID string) { moved <- jobID }
 	held := acquireGateway(t, m, "job_held")
 	defer m.Revoke("job_held")
-	m.procMu.Lock()
-	m.stop(m.gateway, 5*time.Second)
-	taken, err := net.Listen("tcp", held.Addr)
-	m.procMu.Unlock()
-	if err != nil {
+	// The gateway dies and another process takes its port. Until it has, a new gateway only fails.
+	noisy := filepath.Join(f.fake, "noisy")
+	if err := os.WriteFile(noisy, nil, 0600); err != nil {
 		t.Fatal(err)
+	}
+	pid, _ := f.pids(t)
+	killProcessGroup(pid)
+	var taken net.Listener
+	var err error
+	for deadline := time.Now().Add(10 * time.Second); taken == nil; {
+		if taken, err = net.Listen("tcp", held.Addr); err != nil && time.Now().After(deadline) {
+			t.Fatal(err)
+		}
 	}
 	defer taken.Close()
 	go func() {
@@ -800,6 +827,9 @@ func TestGatewayLeavesAPortThatStaysTaken(t *testing.T) {
 			conn.Close()
 		}
 	}()
+	if err := os.Remove(noisy); err != nil {
+		t.Fatal(err)
+	}
 
 	var lease *gatewayLease
 	for range 5 {

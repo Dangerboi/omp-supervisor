@@ -8,6 +8,9 @@ import (
 var loadStart = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // samplesAt records one sample per second offset with the CPU given for it, memory plentiful.
+// testLimits are the limits the cases below are written for, whatever the defaults are.
+var testLimits = hostLimits{Agents: 32, MinFreeMB: 4096, MaxCPUPercent: 80}
+
 func samplesAt(seconds []int, cpu []float64) loadHistory {
 	var h loadHistory
 	for i, s := range seconds {
@@ -23,7 +26,7 @@ func TestLoadHistoryMemoryThreshold(t *testing.T) {
 		4097: "",
 	} {
 		h := loadHistory{}.add(loadStart, hostLoad{MemAvailableMB: available})
-		if got := h.full(defaultHostLimits, loadStart); got != want {
+		if got := h.full(testLimits, loadStart); got != want {
 			t.Errorf("%d MB available: %q, want %q", available, got, want)
 		}
 	}
@@ -49,7 +52,7 @@ func TestLoadHistoryCPU(t *testing.T) {
 		{"a stretch not measured", []int{0, 45}, []float64{90, 90}, 45, ""},
 		{"nothing measured lately", []int{0, 10, 20, 30}, []float64{90, 90, 90, 90}, 61, ""},
 	} {
-		got := samplesAt(tc.seconds, tc.cpu).full(defaultHostLimits, loadStart.Add(time.Duration(tc.now)*time.Second))
+		got := samplesAt(tc.seconds, tc.cpu).full(testLimits, loadStart.Add(time.Duration(tc.now)*time.Second))
 		if got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
 		}
@@ -70,7 +73,7 @@ func TestLoadHistoryDropsSamplesOlderThanTwoMinutes(t *testing.T) {
 	if load, ok := h.latest(loadStart.Add(241 * time.Second)); !ok || load.MemAvailableMB != 121 {
 		t.Fatalf("a sample two minutes old was dropped: %+v %v", load, ok)
 	}
-	if reason := h.full(defaultHostLimits, loadStart.Add(242*time.Second)); reason != "" {
+	if reason := h.full(testLimits, loadStart.Add(242*time.Second)); reason != "" {
 		t.Fatalf("a stale sample still makes the host full: %q", reason)
 	}
 }

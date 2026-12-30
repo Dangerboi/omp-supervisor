@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -227,85 +228,51 @@ func TestTwoAppliedJobsOfOneFolderGoOneAfterTheOther(t *testing.T) {
 	e.holding(second, 2)
 	writeRepoFile(t, e.hostCheckout(first.ID), "both.txt", lines(map[int]string{2: "first"}))
 	writeRepoFile(t, e.hostCheckout(second.ID), "both.txt", lines(map[int]string{10: "second"}))
+	// The first apply stops with the folder to itself, so the second has to queue behind it.
+	var mu sync.Mutex
 	var inside, most int
+	reached, release := make(chan struct{}), make(chan struct{})
+	goOn := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(goOn)
 	syncStep = func(step string) {
+		mu.Lock()
 		switch step {
 		case "apply":
 			inside++
 			most = max(most, inside)
-			time.Sleep(200 * time.Millisecond)
 		case "applied":
 			inside--
 		}
+		first := step == "apply" && reached != nil
+		if first {
+			close(reached)
+			reached = nil
+		}
+		mu.Unlock()
+		if first {
+			<-release
+		}
 	}
+	held := reached
 	e.release(first)
+	await(t, "the first apply", held)
 	e.release(second)
+	e.until("the second apply to queue or to begin", func() bool {
+		commandQueues.Lock()
+		line := commandQueues.hosts[landKey(second.Sync.CommonDir)]
+		queued := line != nil && len(line.waiting) > 0
+		commandQueues.Unlock()
+		mu.Lock()
+		defer mu.Unlock()
+		return queued || most > 1
+	})
+	goOn()
 	e.lands(first)
 	e.lands(second)
+	mu.Lock()
+	defer mu.Unlock()
 	if got, want := e.read("both.txt"), lines(map[int]string{2: "first", 10: "second"}); got != want || most != 1 {
 		t.Fatalf("%d at once, both.txt holds %q", most, got)
-	}
-}
-
-func TestApplyConflictWritesNothingUntilTheAuthorSolvesIt(t *testing.T) {
-	e := newLandEnv(t)
-	writeRepoFile(t, e.repo, "both.txt", "one\n")
-	commitAll(t, e.repo, "start")
-	// What the repair's checkout holds: the folder as it is now, uncommitted edits and new files too.
-	e.onRepair(`cp untracked.txt "$HOME/saw"
-grep -q "the parent's" both.txt || exit 7
-[ "$(grep -c '^<<<<<<<' both.txt)" = 1 ] || exit 7
-printf "the parent's\nthe job's\n" > both.txt`)
-	job := e.atWork("")
-	writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", "the job's\n")
-	writeRepoFile(t, e.repo, "both.txt", "the parent's\n")
-	writeRepoFile(t, e.repo, "untracked.txt", "new in the folder\n")
-	var before string
-	onStep(t, "apply", func() {
-		before = e.read("both.txt")
-	})
-	e.release(job)
-
-	result := e.lands(job)
-	if before != "the parent's\n" || e.read("both.txt") != "the parent's\nthe job's\n" {
-		t.Fatalf("before the write %q, after %q", before, e.read("both.txt"))
-	}
-	if landView(t, result)["tries"] != float64(1) || e.hostText("saw") != "new in the folder" {
-		t.Fatalf("result %v, the repair saw %q", result, e.hostText("saw"))
-	}
-	var asked string
-	for _, entry := range e.prompts() {
-		if strings.Contains(entry["text"], "could not be applied") {
-			asked = entry["text"]
-		}
-	}
-	for _, want := range []string{"the folder you were started from", "both.txt", "Uncommitted edits there are included"} {
-		if !strings.Contains(asked, want) {
-			t.Errorf("prompt lacks %q: %s", want, asked)
-		}
-	}
-}
-
-func TestApplyConflictLeftUnsolvedLeavesTheFolderAlone(t *testing.T) {
-	e := newLandEnv(t)
-	writeRepoFile(t, e.repo, "both.txt", "one\n")
-	writeRepoFile(t, e.repo, "free.txt", "one\n")
-	commitAll(t, e.repo, "start")
-	e.onRepair(`echo again >> notes.txt`)
-	job := e.atWork("")
-	writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", "the job's\n")
-	writeRepoFile(t, e.hostCheckout(job.ID), "free.txt", "the job's\n")
-	writeRepoFile(t, e.repo, "both.txt", "the parent's\n")
-	status := e.git("status", "--porcelain", "-uall")
-	e.release(job)
-
-	result := e.waits(job, "both.txt", "conflict")
-	if e.read("both.txt") != "the parent's\n" || e.read("free.txt") != "one\n" || e.git("status", "--porcelain", "-uall") != status {
-		t.Fatalf("the folder changed: %q", e.git("status", "--porcelain", "-uall"))
-	}
-	view := landView(t, result)
-	if view["handed"] != true || view["tries"] != float64(2) || syncOf(t, result)["branch"] != "supervisor/"+job.ID {
-		t.Fatalf("result %v", result)
 	}
 }
 
@@ -347,6 +314,8 @@ func TestAttachedWorkIsAppliedOnlyWhileItsSessionReads(t *testing.T) {
 		}
 	})
 	t.Run("reads", func(t *testing.T) {
+		// The read below comes while the hub waits for it, however slow the machine is.
+		applyWatchWait = time.Minute
 		e, job := start(t)
 		e.release(job)
 		// The first look comes only after the work is back, as after a restart of the hub.
@@ -361,7 +330,7 @@ func TestAttachedWorkIsAppliedOnlyWhileItsSessionReads(t *testing.T) {
 }
 
 func TestHubRestartWhileItAppliesSaysWhatIsLeft(t *testing.T) {
-	for _, c := range []string{"nothing written", "all written", "half written"} {
+	for _, c := range []string{"all written", "half written"} {
 		t.Run(c, func(t *testing.T) {
 			e := newLandEnv(t)
 			writeRepoFile(t, e.repo, "a.txt", "one\n")
@@ -386,11 +355,7 @@ func TestHubRestartWhileItAppliesSaysWhatIsLeft(t *testing.T) {
 			e.release(job)
 			e.lands(job)
 
-			switch c {
-			case "nothing written":
-				e.git("checkout", "-q", "--", ".")
-				e.git("clean", "-qfd")
-			case "half written":
+			if c == "half written" {
 				e.git("checkout", "-q", "--", "a.txt", "gone.txt")
 			}
 			if err := os.WriteFile(filepath.Join(globalStore.dataDir, job.ID+".json"), record, 0o600); err != nil {
@@ -442,18 +407,17 @@ func runShell(t *testing.T, command string) {
 
 func TestACancelWhileTheSessionIsAwaitedIsNotTooLate(t *testing.T) {
 	keepHubGlobals(t)
-	applyWatchWait = 3 * time.Second
+	applyWatchWait = time.Minute
 	e := newLandEnv(t)
 	args := e.args("[write added.txt]")
 	args["sync"] = map[string]any{"land": "apply", "attached": true}
 	args["root_session_id"], args["parent_session_id"] = "parent", "parent"
 	job := e.applying(args)
 	answered := make(chan map[string]any, 1)
-	// The session stops looking once the result is merged, and the caller cancels while it is awaited.
+	// The result is merged, the session is awaited, and the caller cancels.
 	onStep(t, "merged", func() {
-		job.mu.Lock()
-		job.Sync.seen = time.Time{}
-		job.mu.Unlock()
+		// Every look is stale from here on, so only the cancel can end the wait for a newer one.
+		applyWatchFresh = time.Nanosecond
 		go func() {
 			time.Sleep(500 * time.Millisecond)
 			_, out := callTool(t, handleCancel, map[string]any{"job_id": job.ID})

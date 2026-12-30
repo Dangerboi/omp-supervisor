@@ -250,10 +250,11 @@ func TestAHeldJobWaitsOutAGatewayThatCannotStart(t *testing.T) {
 	e := newHoldEnv(t)
 	newAccessEnv(t, e.syncEnv, map[string]string{}, accessModel)
 	globalModelGateway.locate = func() (string, error) { return "", errors.New("no omp on the hub") }
+	logged := captureLog(t)
 	e.down()
 	job, _ := e.launchHeld(e.host.Alias, map[string]any{"model": accessTask})
 	e.up()
-	e.stillWaiting(job, "gateway down")
+	e.stillWaiting(job, logged, "gateway down")
 }
 
 func TestAHeldJobWaitsOutAGitLock(t *testing.T) {
@@ -263,14 +264,17 @@ func TestAHeldJobWaitsOutAGitLock(t *testing.T) {
 }
 
 func TestAQuotaEndKeepsTheMachineOfWhatItQuotes(t *testing.T) {
-	store, err := newJobStore(t.TempDir())
-	if err != nil {
+	hiddenEnv(t, "secretbox")
+	job := jobFrom(t, `{"id":"sub_quota","status":"running","machine":"secretbox"}`)
+	job.mu.Lock()
+	globalStore.endAfterQuotaLocked(job, "failed to launch: ssh: connect to host secretbox port 22: refused")
+	// The job's own machine is the field of that name; only the quoted text has to hide it.
+	_, text := served(t, "result", map[string]any{"job_id": job.ID})
+	var result map[string]any
+	if err := json.Unmarshal([]byte(text), &result); err != nil {
 		t.Fatal(err)
 	}
-	job := &Job{ID: "sub_quota", Status: "running", Machine: "secretbox"}
-	job.mu.Lock()
-	store.endAfterQuotaLocked(job, "failed to launch: ssh: connect to host secretbox.example")
-	if job.ReportFrom != "secretbox" {
-		t.Fatalf("report from %q", job.ReportFrom)
+	if report, _ := result["report"].(string); strings.Contains(report, "secretbox") || !strings.Contains(report, "another host") {
+		t.Fatalf("result: %s", text)
 	}
 }

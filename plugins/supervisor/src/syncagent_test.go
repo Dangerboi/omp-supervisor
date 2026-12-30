@@ -310,9 +310,7 @@ func TestAgentPromptGoesWithTheCheckout(t *testing.T) {
 			t.Fatalf("a job that can be continued: %v", err)
 		}
 	}
-	job.mu.Lock()
-	job.Sync.Landed = true
-	job.mu.Unlock()
+	ageJob(job, 30)
 	globalStore.cleanCheckouts()
 	for _, path := range []string{agentPromptPath(job.ID), onHostPath} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -324,20 +322,8 @@ func TestAgentPromptGoesWithTheCheckout(t *testing.T) {
 func TestAgentNeedsALauncherThatStoresItsPrompt(t *testing.T) {
 	e := newSyncEnv(t)
 	runAgentOmp(t, e)
-	launcher, err := os.ReadFile(filepath.Join("client", "omp-rpc-host.mjs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The same launcher, saying it speaks the protocol from before the hub could send a prompt.
-	protocol := []byte(fmt.Sprintf("const HOST_PROTOCOL = %d;", hostProtocol))
-	if !bytes.Contains(launcher, protocol) {
-		t.Fatal("the launcher no longer names its protocol")
-	}
-	old := filepath.Join(t.TempDir(), "omp-rpc-host.mjs")
-	if err := os.WriteFile(old, bytes.Replace(launcher, protocol, []byte("const HOST_PROTOCOL = 2;"), 1), 0700); err != nil {
-		t.Fatal(err)
-	}
-	onHost(t, e, `'[^']*/omp-rpc-host\.mjs'`, shellQuote(old))
+	// A launcher of the protocol from before the hub could send a prompt.
+	e.say("hello", fmt.Sprintf(`{"type":"hello","protocol":%d,"platform":"linux","omp":"omp/17.0.0","tools":[]}`, hostProtocol-1))
 	res, receipt := callTool(t, handleRun, agentLaunch(e, "hello", map[string]any{"name": "helper"}))
 	if message, _ := receipt["__error_text"].(string); !res.IsError || !strings.Contains(message, "too old") {
 		t.Fatalf("run: %v", receipt)

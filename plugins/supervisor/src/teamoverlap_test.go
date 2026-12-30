@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
 )
 
 func fastOverlaps(t *testing.T) {
@@ -114,7 +116,10 @@ func TestTeamCountsTheUsersOwnEditsInTheFolder(t *testing.T) {
 	if err := os.WriteFile(old, []byte("before\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	one := e.startWith("one", "[write mine.txt] [write before.txt]", nil)
+	if err := os.Symlink("before.txt", filepath.Join(e.repo, "link")); err != nil {
+		t.Skip(err)
+	}
+	one := e.startWith("one", "[write mine.txt] [write before.txt] [replace link]", nil)
 	e.startWith("two", "[write other.txt]", nil)
 	if err := os.WriteFile(filepath.Join(e.repo, "mine.txt"), []byte("the user's\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -127,10 +132,10 @@ func TestTeamCountsTheUsersOwnEditsInTheFolder(t *testing.T) {
 	})
 	e.rounds(6)
 	told = append(told, globalAgents.claimQueue(parent)...)
-	if len(told) != 1 || told[0].Mode != "aside" || !strings.Contains(told[0].Text, one.ID) || !strings.Contains(told[0].Text, "mine.txt") || strings.Contains(told[0].Text, "before.txt") {
+	if len(told) != 1 || told[0].Mode != "aside" || !strings.Contains(told[0].Text, one.ID) || !strings.Contains(told[0].Text, "mine.txt") || strings.Contains(told[0].Text, "before.txt") || strings.Contains(told[0].Text, `"link"`) {
 		t.Fatalf("the session was told %+v", told)
 	}
-	if got := e.notices("one", "mine.txt"); len(got) != 1 || strings.Contains(got[0], "before.txt") {
+	if got := e.notices("one", "mine.txt"); len(got) != 1 || strings.Contains(got[0], "before.txt") || strings.Contains(got[0], `"link"`) {
 		t.Errorf("the job was told %q", got)
 	}
 	if got := e.notices("two", "mine.txt"); len(got) != 0 {
@@ -139,20 +144,24 @@ func TestTeamCountsTheUsersOwnEditsInTheFolder(t *testing.T) {
 }
 
 func TestTeamComparesNothingForOneJobOrJobsThatDoNotShare(t *testing.T) {
-	fastOverlaps(t)
+	keepHubGlobals(t)
+	teamOverlapEvery = time.Hour
 	e := newTeamEnv(t)
+	compare := func() { globalStore.teamHub().checkOverlaps(context.Background()) }
 	e.startWith("one", "[write shared.txt]", nil)
-	time.Sleep(300 * time.Millisecond)
+	compare()
 	if n := e.ops("changed_files"); n != 0 {
 		t.Fatalf("the hosts were asked %d times", n)
 	}
 	two := e.startWith("two", "[write shared.txt]", nil)
-	e.until("the notice", func() bool { return len(e.notices("two", "shared.txt")) == 1 })
+	e.until("the notice", func() bool {
+		compare()
+		return len(e.notices("two", "shared.txt")) == 1
+	})
 	e.flag("end-two")
 	e.final(two)
-	time.Sleep(100 * time.Millisecond)
 	before := e.ops("changed_files")
-	time.Sleep(300 * time.Millisecond)
+	compare()
 	if after := e.ops("changed_files"); after != before {
 		t.Fatalf("one job left and the hosts are still asked: %d then %d", before, after)
 	}
@@ -186,19 +195,27 @@ func TestTeamLeavesTheFolderAloneWhileAJobLands(t *testing.T) {
 	}
 }
 
-func TestTeamGroupsAreJobsOfOneRepositoryAndCaller(t *testing.T) {
-	job := func(id, repo, status, caller, root string) *Job {
-		return &Job{ID: id, Status: status, Caller: caller, RootSessionID: root, Sync: &jobSync{syncPlan: syncPlan{CommonDir: repo}}}
+func TestTeamDoesNotCompareTheJobsOfAnotherCaller(t *testing.T) {
+	keepHubGlobals(t)
+	teamOverlapEvery = time.Hour
+	e := newTeamEnv(t)
+	e.startWith("one", "[write shared.txt]", nil)
+	spec := e.args("[as theirs] [write shared.txt]")
+	spec["title"], spec["root_session_id"], spec["parent_session_id"] = "theirs", teamRoot, teamRoot
+	request := mcp.CallToolRequest{}
+	request.Params.Arguments = spec
+	res, err := handleRun(withCaller(context.Background(), callerIdentity{Name: "bot"}), request)
+	if err != nil || res.IsError {
+		t.Fatalf("run: %v %+v", err, res)
 	}
-	store := &JobStore{jobs: map[string]*Job{
-		"a": job("a", "/r1", "running", "", "s1"), "b": job("b", "/r2", "running", "", "s1"),
-		"c": job("c", "/r1", "done", "", "s1"), "other caller": job("e", "/r1", "running", "bot", "s1"),
-	}}
-	if groups := store.teamGroups(); len(groups) != 0 {
-		t.Fatalf("groups = %v", groups)
-	}
-	store.jobs["d"] = job("d", "/r2", "running", "", "s2")
-	if groups := store.teamGroups(); len(groups) != 1 {
-		t.Fatalf("groups = %v", groups)
+	e.until("the other caller's job to work", func() bool { return e.starts("theirs") > 0 })
+	three := e.startWith("three", "[write shared.txt]", nil)
+	// The job of the same caller that started last is named, so a comparison has seen all three.
+	e.until("the notice", func() bool {
+		globalStore.teamHub().checkOverlaps(context.Background())
+		return len(e.notices("one", three.ID)) == 1
+	})
+	if got := e.notices("theirs", "shared.txt"); len(got) != 0 {
+		t.Fatalf("a job of another caller was told %q", got)
 	}
 }

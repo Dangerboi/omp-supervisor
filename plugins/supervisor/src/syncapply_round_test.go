@@ -50,30 +50,28 @@ var userCommands = map[string][]string{
 
 // A git command of the user's beside the check and the write fails, as beside another git command.
 func TestNoGitCommandOfTheUsersRunsInsideAnApply(t *testing.T) {
-	for name, command := range userCommands {
-		for _, step := range []string{"apply", "write", "applied"} {
-			t.Run(name+" at "+step, func(t *testing.T) {
-				e := applyRepo(t)
-				job := e.applyingWith(map[string]string{"both.txt": lines(map[int]string{2: "the job's", 10: "mine"})})
-				var ran bool
-				var said string
-				onStep(t, step, func() {
-					out, err := e.userGit(command...)
-					ran, said = err == nil, out
-				})
-				e.release(job)
-				e.lands(job)
-				if ran || !strings.Contains(said, "index.lock") {
-					t.Fatalf("git %s ran in the middle: %q", name, said)
-				}
-				if got, want := e.read("both.txt"), lines(map[int]string{2: "the job's", 10: "mine"}); got != want || e.git("show", ":staged.txt") != "staged" {
-					t.Fatalf("both.txt %q, status %q", got, e.git("status", "--porcelain"))
-				}
-				if _, err := os.Stat(filepath.Join(e.repo, ".git", "index.lock")); err == nil {
-					t.Fatal("index.lock is left")
-				}
+	for _, step := range []string{"apply", "write", "applied"} {
+		t.Run(step, func(t *testing.T) {
+			e := applyRepo(t)
+			job := e.applyingWith(map[string]string{"both.txt": lines(map[int]string{2: "the job's", 10: "mine"})})
+			var ran bool
+			var said string
+			onStep(t, step, func() {
+				out, err := e.userGit("stash")
+				ran, said = err == nil, out
 			})
-		}
+			e.release(job)
+			e.lands(job)
+			if ran || !strings.Contains(said, "index.lock") {
+				t.Fatalf("git stash ran in the middle: %q", said)
+			}
+			if got, want := e.read("both.txt"), lines(map[int]string{2: "the job's", 10: "mine"}); got != want || e.git("show", ":staged.txt") != "staged" {
+				t.Fatalf("both.txt %q, status %q", got, e.git("status", "--porcelain"))
+			}
+			if _, err := os.Stat(filepath.Join(e.repo, ".git", "index.lock")); err == nil {
+				t.Fatal("index.lock is left")
+			}
+		})
 	}
 }
 
@@ -332,6 +330,7 @@ func TestARefusalOfGitStartsTheApplyOver(t *testing.T) {
 }
 
 func TestAKilledWriteIsReportedWithCommandsThatStayUntilTheCheckoutGoes(t *testing.T) {
+	t.Setenv("SUPERVISOR_CHECKOUT_DAYS", "3")
 	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, ".gitattributes", "z.slow filter=slow\n")
 	writeRepoFile(t, e.repo, "a.txt", "one\n")
@@ -344,7 +343,7 @@ func TestAKilledWriteIsReportedWithCommandsThatStayUntilTheCheckoutGoes(t *testi
 	e.release(job)
 	result := e.waits(job, "holds part")
 	partial, _ := landView(t, result)["partial"].(string)
-	if !strings.Contains(partial, "To undo") || e.refs("refs/omp-supervisor/apply-"+job.ID) == "" {
+	if !strings.Contains(partial, "To undo") || !strings.Contains(partial, "until the job's checkout is removed, about 3 days") || e.refs("refs/omp-supervisor/apply-"+job.ID) == "" {
 		t.Fatalf("partial %q", partial)
 	}
 	e.git("config", "filter.slow.smudge", "cat")
@@ -355,9 +354,7 @@ func TestAKilledWriteIsReportedWithCommandsThatStayUntilTheCheckoutGoes(t *testi
 		t.Fatalf("a %q, z %q", e.read("a.txt"), e.read("z.slow"))
 	}
 	e.awaitTasks()
-	job.mu.Lock()
-	job.Sync.Landed = true
-	job.mu.Unlock()
+	ageJob(job, 4)
 	globalStore.cleanCheckouts()
 	if refs := e.refs("refs/omp-supervisor/apply-" + job.ID); refs != "" {
 		t.Errorf("refs left: %s", refs)

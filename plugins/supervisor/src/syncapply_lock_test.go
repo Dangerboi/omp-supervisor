@@ -78,13 +78,8 @@ func TestASlowReaderGetsAnotherChanceRightBeforeTheWrite(t *testing.T) {
 	}
 }
 
-func TestTheCommandsOfAHalfDoneWriteSayHowLongTheyWork(t *testing.T) {
-	t.Setenv("SUPERVISOR_CHECKOUT_DAYS", "3")
-	repo, at, commit := moveOfEveryKind(t)
-	apply := partialApply(context.Background(), repo, at.Tip, commit, []string{"a"}, nil).partial
-	if !strings.Contains(apply, "until the job's checkout is removed, about 3 days") {
-		t.Errorf("apply: %s", apply)
-	}
+func TestTheCommandsOfAHalfDoneMoveSayHowLongTheyWork(t *testing.T) {
+	_, at, commit := moveOfEveryKind(t)
 	move := partialMove(context.Background(), at, commit, []string{"a"}, nil).Error()
 	if !strings.Contains(move, "no branch holds") || !strings.Contains(move, "two weeks") {
 		t.Errorf("move: %s", move)

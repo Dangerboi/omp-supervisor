@@ -66,23 +66,30 @@ func TestAStoppingHubKeepsAHeldJobWaiting(t *testing.T) {
 	e.down()
 	job, _ := e.launchHeld(e.host.Alias, nil)
 	stopHub(t)
+	seen := e.ops("hello")
 	e.up()
-	time.Sleep(5 * holdRetryDelayMax)
+	// The host answers these tries, and a stopping hub starts nothing with the answer.
+	e.until("two more tries", func() bool { return e.ops("hello") >= seen+2 })
 	if status, phase := syncState(job); status != "running" || phase != "waiting for host" || e.ops("sync_receive") != 0 {
 		t.Fatalf("while stopping: %s %q", status, phase)
 	}
 }
 
 func TestAStoppingHubRecordsNoFailureToStart(t *testing.T) {
-	newTestStores(t)
-	job := &Job{ID: "sub_start", Status: "running", Sync: &jobSync{Phase: syncPreparing}}
-	globalStore.add(job)
+	e := newSyncEnv(t)
+	release := e.gate("sync_receive")
+	job := e.run("[write kept.txt]")
+	e.heldAt("sync_receive")
 	stopHub(t)
-	globalStore.settlePrepare(job, errGatewayClosed)
-	job.mu.RLock()
-	defer job.mu.RUnlock()
-	if job.Status != "running" || job.Sync.Pending != nil || job.Report != "" {
-		t.Fatalf("recorded: %s %q", job.Status, job.Report)
+	e.cut("sync_receive", hostRefusal("sync_receive", "host_error"))
+	release()
+	// The start has failed and been dealt with once no task is left.
+	e.awaitTasks()
+	if status, _ := syncState(job); status != "running" || e.ops("sync_receive") != 1 {
+		t.Fatalf("recorded: %s after %d transfers", status, e.ops("sync_receive"))
+	}
+	if _, out := callTool(t, handleResult, map[string]any{"job_id": job.ID}); out["report"] != nil && out["report"] != "" {
+		t.Fatalf("report: %v", out["report"])
 	}
 }
 
@@ -112,7 +119,8 @@ func TestAStoppingHubReconnectsNothing(t *testing.T) {
 	if err := os.Remove(filepath.Join(e.host.Dir, "cut-job_state")); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(time.Second)
+	// The reconnecting ends at its next try, with no task left.
+	e.awaitTasks()
 	if launches := e.ops("launch"); launches != 1 {
 		t.Fatalf("resumed while stopping: %d launches %v", launches, e.opOrder())
 	}

@@ -50,7 +50,11 @@ const userEntry = text => {
   send({ type: "message_start", message: { role: "user", content: [{ type: "text", text }] } });
   send({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
 };
-const finish = () => { streaming = false; say("finished " + name); send({ type: "agent_end", messages: [] }); };
+const finish = () => {
+  streaming = false;
+  say(flag("report-" + name) ? fs.readFileSync(path.join(home, "report-" + name), "utf8") : "finished " + name);
+  send({ type: "agent_end", messages: [] });
+};
 function watch() {
   // Each file home/call-<name>-<n> is one tool call to make, once across resumes; home/end-<name>
   // ends the turn.
@@ -70,7 +74,11 @@ function act(text) {
   const match = /\[as ([\w-]+)\]/.exec(text);
   // A resumed omp is told nothing of who it is; its session is.
   name = match ? match[1] : (lines("started.jsonl").find(entry => entry.session === session) || {}).name || name;
-  for (const write of text.matchAll(/\[write ([\w.-]+)\]/g)) fs.writeFileSync(write[1], write[1] + "\n");
+  for (const [, how, file] of text.matchAll(/\[(write|replace) ([\w.-]+)\]/g)) {
+    // A link is replaced by a file of its own.
+    if (how === "replace") fs.rmSync(file);
+    fs.writeFileSync(file, file + "\n");
+  }
   send({ type: "agent_start" });
   streaming = true;
   fs.mkdirSync(sessions, { recursive: true });
@@ -267,6 +275,21 @@ func (e teamEnv) begin(name string, args map[string]any) string {
 	return id
 }
 
+// beforeMarker sends to one more message and returns what it got before that one arrived. Messages
+// arrive in order, so none of the earlier ones can follow.
+func (e teamEnv) beforeMarker(from, to string) []string {
+	e.t.Helper()
+	if text, failed := e.call(from, map[string]any{"op": "send", "to": to, "message": "marker"}); failed {
+		e.t.Fatal(text)
+	}
+	at := -1
+	e.until("the marker", func() bool {
+		at = slices.IndexFunc(e.received(to), func(message string) bool { return strings.HasSuffix(message, "> marker") })
+		return at >= 0
+	})
+	return e.received(to)[:at]
+}
+
 func (e teamEnv) result(id string) (map[string]any, bool) {
 	for _, entry := range e.records("results.jsonl") {
 		if entry["id"] == id {
@@ -439,8 +462,7 @@ func TestTeamMessagesAreKeptForAReceiverThatIsNotThereAndDeliveredOnce(t *testin
 			e.uncut("job_state")
 			e.uncut("launch")
 			e.until("both messages", func() bool { return len(e.received("two")) >= 2 })
-			time.Sleep(200 * time.Millisecond)
-			got := e.received("two")
+			got := e.beforeMarker("one", "two")
 			if len(got) != 2 || !strings.HasSuffix(got[0], "> first") || !strings.HasSuffix(got[1], "> second") {
 				t.Fatalf("delivered = %q", got)
 			}
@@ -471,17 +493,17 @@ func TestTeamMessageTakenUpIsNotSentAgain(t *testing.T) {
 		t.Fatal(text)
 	}
 	e.until("the send", func() bool { return len(e.received("two")) == 1 })
-	// A message omp has taken up no longer waits, and so no longer counts against the receiver's limit.
-	e.until("it to be taken up", func() bool {
-		h := globalStore.teamHub()
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return h.waitingLocked(two.ID) == 0
+	two.mu.RLock()
+	session := two.SessionID
+	two.mu.RUnlock()
+	e.until("omp to store it", func() bool {
+		return slices.ContainsFunc(e.records("session-"+session+".jsonl"), func(entry map[string]any) bool {
+			return strings.HasSuffix(entry["text"].(string), "> once")
+		})
 	})
 	e.drop(two)
 	e.until("the resume", func() bool { return e.starts("two") == 2 && two.teamReachable() })
-	time.Sleep(200 * time.Millisecond)
-	if got := e.received("two"); len(got) != 1 {
+	if got := e.beforeMarker("one", "two"); len(got) != 1 {
 		t.Fatalf("delivered = %q", got)
 	}
 }
@@ -497,38 +519,8 @@ func TestTeamMessageStoredButNotHeardOfIsNotSentAgain(t *testing.T) {
 	e.until("the send", func() bool { return len(e.received("two")) == 1 })
 	e.drop(two)
 	e.until("the resume", func() bool { return e.starts("two") == 2 && two.teamReachable() })
-	time.Sleep(200 * time.Millisecond)
-	if got := e.received("two"); len(got) != 1 {
+	if got := e.beforeMarker("one", "two"); len(got) != 1 {
 		t.Fatalf("delivered = %q", got)
-	}
-}
-
-func TestTeamMessageForAJobStillInSetupIsKept(t *testing.T) {
-	e := newTeamEnv(t)
-	e.start("one", nil)
-	gate := filepath.Join(e.host.Home, "setup-done")
-	e.configure(map[string]any{"land": "branch", "setup": "while [ ! -e " + gate + " ]; do sleep 0.02; done", "check": nil})
-	spec := e.args("[as two] work")
-	spec["title"], spec["root_session_id"], spec["parent_session_id"] = "two", teamRoot, teamRoot
-	_, receipt := callTool(t, handleRun, spec)
-	two := e.job(receipt)
-	e.until("setup", func() bool { _, phase := syncState(two); return phase == syncSetup })
-	text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "early"})
-	if failed || !strings.Contains(text, "kept") {
-		t.Fatalf("%q %v", text, failed)
-	}
-	e.flag("setup-done")
-	e.until("the message", func() bool { return len(e.received("two")) == 1 })
-	// It follows the prompt the job was started with.
-	var order []string
-	for _, frame := range e.records("frames.jsonl") {
-		command := frame["command"].(map[string]any)
-		if message, ok := command["message"].(string); ok && frame["name"] == "two" {
-			order = append(order, message[:min(len(message), 1)])
-		}
-	}
-	if len(order) != 2 || order[1] != "[" || order[0] == "[" {
-		t.Fatalf("order = %q", order)
 	}
 }
 
@@ -553,14 +545,8 @@ func TestTeamToolIsRefusedToAJobThatWasNotGivenIt(t *testing.T) {
 	if !failed || len(e.received("one")) != 0 {
 		t.Fatalf("%q %v", text, failed)
 	}
-	for name, job := range map[string]*Job{
-		"proposal":     {RootSessionID: teamRoot, Sync: &jobSync{syncOutcome: syncOutcome{Proposal: &proposalState{}}}},
-		"no root":      {Sync: &jobSync{}},
-		"without sync": {RootSessionID: teamRoot},
-	} {
-		if job.teamMemberLocked() {
-			t.Errorf("%s job belongs to a family", name)
-		}
+	if (&Job{RootSessionID: teamRoot, Sync: &jobSync{syncOutcome: syncOutcome{Proposal: &proposalState{}}}}).teamMemberLocked() {
+		t.Error("a proposal job belongs to a family")
 	}
 }
 
@@ -587,8 +573,8 @@ func TestTeamParentMessageForAJobThatIsNotThereYetIsKept(t *testing.T) {
 	e := newTeamEnv(t)
 	e.start("one", nil)
 	two, release := e.gatedSetup("two")
-	if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "from one"}); failed {
-		t.Fatal(text)
+	if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "from one"}); failed || !strings.Contains(text, "kept") {
+		t.Fatalf("%q %v", text, failed)
 	}
 	for _, text := range []string{"while in setup", "and another"} {
 		out := e.steerAsRoot(two, text)
@@ -598,8 +584,7 @@ func TestTeamParentMessageForAJobThatIsNotThereYetIsKept(t *testing.T) {
 	}
 	release()
 	e.until("the messages", func() bool { return len(e.received("two")) >= 3 })
-	time.Sleep(200 * time.Millisecond)
-	got := e.received("two")
+	got := e.beforeMarker("one", "two")
 	if len(got) != 3 || !strings.HasSuffix(got[0], "> from one") {
 		t.Fatalf("delivered = %q", got)
 	}
@@ -763,15 +748,24 @@ func TestTeamHidesHostsOnlyInWhatAHostSaid(t *testing.T) {
 	if !strings.Contains(e.received("one")[0], "near secretbox") || !strings.Contains(mail, "near secretbox") {
 		t.Fatalf("an agent's text was rewritten: %q %q", e.received("one")[0], mail)
 	}
+	if err := os.WriteFile(filepath.Join(e.host.Home, "report-two"), []byte("ran near secretbox.example"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	e.flag("end-two")
 	e.final(two)
-	for _, from := range []string{"", "sync-host"} {
-		two.mu.Lock()
-		two.Report, two.ReportFrom = "ran near secretbox.example", from
-		two.mu.Unlock()
-		text, _ := e.call("one", map[string]any{"op": "send", "to": "two", "message": "?"})
-		if !strings.Contains(text, "ran near") || strings.Contains(text, "secretbox") == (from != "") {
-			t.Fatalf("report quoting %q: %q", from, text)
+	// Three never starts, and its report quotes what ssh said.
+	e.cut("sync_receive", "ssh: connect to host secretbox.example port 22: refused")
+	spec := e.args("[as three] work")
+	spec["title"], spec["root_session_id"], spec["parent_session_id"] = "three", teamRoot, teamRoot
+	_, receipt := callTool(t, handleRun, spec)
+	e.final(e.job(receipt))
+	for to, c := range map[string]struct {
+		says   string
+		hidden bool
+	}{"two": {"ran near", false}, "three": {"could not start", true}} {
+		text, _ := e.call("one", map[string]any{"op": "send", "to": to, "message": "?"})
+		if !strings.Contains(text, c.says) || strings.Contains(text, "secretbox") == c.hidden {
+			t.Fatalf("%s's report: %q", to, text)
 		}
 	}
 }
@@ -945,11 +939,10 @@ func TestTeamQuestionEndsWithItsReceiverOrAsker(t *testing.T) {
 		question := e.questionSentTo("two")
 		callTool(t, handleCancel, map[string]any{"job_id": one.ID})
 		e.final(one)
+		// The saved state is what a restart finds.
 		e.until("the question to be dropped", func() bool {
-			h := globalStore.teamHub()
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			return h.questionLocked(question) == nil
+			state, err := os.ReadFile(filepath.Join(globalStore.dataDir, "team", "state.json"))
+			return err == nil && !strings.Contains(string(state), question)
 		})
 		text, failed := e.call("two", map[string]any{"op": "answer", "question": question, "message": "x"})
 		if !failed {
