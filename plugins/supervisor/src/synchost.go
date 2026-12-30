@@ -389,7 +389,7 @@ func targetAddCommand(alias string, target *remoteMachine) string {
 }
 
 func oldLauncher(alias string, target *remoteMachine) error {
-	message := fmt.Sprintf("the launcher on %q is too old for sync. Update it on the hub host with `%s`, then launch again", alias, targetAddCommand(alias, target))
+	message := fmt.Sprintf("the launcher on %q is too old for sync. Update it on the hub host with `%s` first", alias, targetAddCommand(alias, target))
 	return &hostError{Op: "hello", Code: "old_launcher", Message: message}
 }
 

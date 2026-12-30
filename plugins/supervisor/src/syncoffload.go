@@ -224,7 +224,6 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	select {
 	case <-done:
 	case <-ctx.Done():
-		log.Printf("place: spawns stay: the hosts did not answer within %s", placeAskLimit)
 		return stay("the hosts did not answer in time")
 	}
 	if broken != nil {

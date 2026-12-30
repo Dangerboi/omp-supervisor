@@ -210,13 +210,19 @@ test("a call whose spawns all moved is answered with their ids, and a repeat sta
 test("why the hub placed nothing is in omp's log", async () => {
   const h = await harness(name => name === "place" ? { isError: "repos.json: unknown key offlod" } : {});
   await unchanged(h);
-  expect(h.warnings.join()).toContain("unknown key offlod");
+  expect(h.warnings.join()).toMatch(/Supervisor offload failed.*unknown key offlod/);
+
+  const late = await harness((name, args) => name === "place" ? { spawns: [{}, {}, {}], ...args.ask_hosts ? { reason: "the hosts did not answer in time" } : { ask_hosts: true, reason: "asking" } } : {});
+  await unchanged(late);
+  expect(late.warnings).toHaveLength(1);
+  expect(late.warnings[0]).toContain("did not answer in time");
 });
 
 test("a launch the hub refuses leaves the spawn in the call", async () => {
-  const h = await harness(hubPlacing([there(1), there(2), there(3)], (name, args) => name === "run" && args.title === "Two" ? { refused: true } : undefined));
+  const h = await harness(hubPlacing([there(1), there(2), there(3)], (name, args) => name === "run" && args.title === "Two" ? { isError: "secrets found in 1 file" } : undefined));
   const { answer } = await h.task(batch());
   expect(answer.input.tasks.map((item: any) => item.name)).toEqual(["Two"]);
+  expect(h.warnings.join()).toContain("secrets found in 1 file");
 });
 
 test("a launch slower than the hook may wait is given up by its key and runs here", async () => {
@@ -264,6 +270,7 @@ test("Esc before the hosts are asked, before the launch or after it leaves nothi
       return undefined;
     }), at === "definition" ? { context: { sessionManager: { getSessionId: () => "sess-offload", getEntries: () => [], ensureOnDisk: async () => esc() } } } : {});
     await h.task(batch());
+    expect(h.warnings).toEqual([]);
     expect({ at, place: h.sent("place").length, run: h.sent("run").length, started: h.started.length })
       .toEqual({ at, place: at === "definition" ? 0 : 1, run: at === "run" ? 1 : 0, started: 0 });
     expect(h.sent("cancel").map(args => args.idempotency_key)).toEqual(h.sent("run").map(args => args.idempotency_key));

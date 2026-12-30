@@ -1647,6 +1647,10 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         return count;
     };
 
+    const staysBecause = (signal, error) => {
+        if (!signal.aborted) pi.logger?.warn?.("Supervisor offload failed; the spawns stay here", { error });
+    };
+
     // The hub answers at once when nothing has to leave, and says when it has to ask the hosts.
     const place = async (ctx, callId, eligible, sessionId, deadline, signal) => {
         await loadAgentRegistry();
@@ -1658,11 +1662,14 @@ function createTaskOffload(pi, tracker, pluginTracks) {
             const timeoutMs = Math.min(limit, deadline - Date.now());
             if (signal.aborted || timeoutMs <= 0) return undefined;
             const res = await callSupervisorTool(resolveEndpoint(), "place", { ...args, ...more }, { timeoutMs, signal });
-            if (!res.ok && !signal.aborted) pi.logger?.warn?.("Supervisor offload failed; no host was asked for", { error: res.error });
+            if (!res.ok) staysBecause(signal, res.error);
             return res.ok ? parseRecord(res.text) : undefined;
         };
         let answer = await ask({}, PLACE_TIMEOUT_MS);
-        if (answer?.ask_hosts) answer = await ask({ ask_hosts: true }, PLACE_ASK_TIMEOUT_MS);
+        if (answer?.ask_hosts) {
+            answer = await ask({ ask_hosts: true }, PLACE_ASK_TIMEOUT_MS);
+            if (answer?.reason) staysBecause(signal, answer.reason);
+        }
         return Array.isArray(answer?.spawns) && answer.spawns.length === eligible.length ? answer.spawns : [];
     };
 
@@ -1691,6 +1698,7 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         signal.removeEventListener("abort", stop);
         const receipt = res?.ok ? parseRecord(res.text) : undefined;
         if (signal.aborted || !String(receipt?.job_id || "").startsWith("sub_")) {
+            staysBecause(signal, res ? res.error || "the hub named no job" : "the launch took longer than omp waits");
             await giveUp();
             return undefined;
         }

@@ -118,7 +118,7 @@ The plugin says nothing when a spawn stays. Compare the call with [when a spawn 
 - **The repo:** `/supervisor repo show` prints whether `sync` is on and the `offload` mode.
 - **A broken or refused config, or a hub that does not answer:** `omp`'s log has `Supervisor offload failed` with the error. Fix the file it names, or start the hub.
 - **The machines:** `remote` op `machines` shows each machine's count and limits. At least one must be an SSH `omp` host.
-- **No host was chosen:** the hub's log says why. A first call after a quiet time can miss a slow host; the next one has its answer.
+- **No host was chosen:** the hub's log says what kept each host out, `omp`'s log whether the hosts answered or refused the launch. A first call after a quiet time can miss a slow host; the next one has its answer.
 - **A slow launch:** a large repo can take longer than `omp`'s handler limit for its snapshot and secret scan. Raise `extensionHandlers.toolCallTimeoutMs`.
 
 ### A moved subagent's work is not in the folder
