@@ -836,6 +836,12 @@ const completionStatus = status => (status === "done" ? "done" : /^cancel/.test(
 
 const phaseName = sync => (sync?.phase && sync.phase !== "working" ? sync.phase : "");
 
+const phaseText = sync => sync?.phase === "reconnecting"
+    ? `reconnecting (attempts: ${sync.attempts ?? 0}${sync.last_error ? `, last error: ${oneLine(sync.last_error, 200)}` : ""})`
+    : phaseName(sync);
+
+const checkoutNote = sync => sync?.removed ? `checkout removed ${sync.removed}` : sync?.kept ? `checkout kept: ${oneLine(sync.kept, 200)}` : "";
+
 function syncLine(sync) {
     if (!isRecord(sync)) return "";
     if (sync.error) return `Its work could not be fetched. ${oneLine(sync.error, 1500)}`;
@@ -876,7 +882,7 @@ function createJobTracker(pi) {
 
     const progressLine = job => {
         const feed = feeds.get(job.jobId);
-        const state = phaseName(feed?.sync) || (feed?.activity === "idle" ? "idle" : feed?.status || "running");
+        const state = phaseText(feed?.sync) || (feed?.activity === "idle" ? "idle" : feed?.status || "running");
         const model = feed?.model || job.model;
         const thinking = feed?.thinking || job.thinking;
         return `${state}, ${elapsedLabel(Date.now() - job.startedAt)}${model ? `, ${model}${thinking ? `:${thinking}` : ""}` : ""}${feed?.progress ? `: ${feed.progress}` : ""}`;
@@ -1094,7 +1100,7 @@ function createJobTracker(pi) {
                 if (outcome.failed || completionStatus(outcome.status) !== "done") throw new Error(outcome.text);
                 return outcome.text;
             }
-            const line = phaseName(feed.sync) || feed.progress || feed.activity;
+            const line = phaseText(feed.sync) || feed.progress || feed.activity;
             if (line !== activity) {
                 activity = line;
                 try {
@@ -1233,7 +1239,8 @@ function createJobTracker(pi) {
             const lines = [`Remote jobs in this session (tracking: ${MECHANISMS[mode()]}):`];
             for (const job of known.values()) {
                 const live = jobs.has(job.jobId);
-                lines.push(`- ${jobLabel(job)}${job.machine ? ` on ${job.machine}` : ""}: ${live ? progressLine(job) : job.finalStatus || "settled"}${job.agentId ? ` [agent ${job.agentId}]` : ""}`);
+                const note = checkoutNote(feeds.get(job.jobId)?.sync);
+                lines.push(`- ${jobLabel(job)}${job.machine ? ` on ${job.machine}` : ""}: ${live ? progressLine(job) : job.finalStatus || "settled"}${note ? `, ${note}` : ""}${job.agentId ? ` [agent ${job.agentId}]` : ""}`);
             }
             lines.push("/supervisor transcript <job id or name> shows a job's transcript.");
             return lines.join("\n");
@@ -1278,7 +1285,9 @@ function createJobTracker(pi) {
             await follow(job);
             return job;
         },
-        markRead(jobId, status) {
+        markRead(jobId, status, sync) {
+            // A finished job's events are not pumped again, so a later read is how its checkout's fate arrives.
+            if (isRecord(sync) && known.has(jobId)) feedFor(jobId).sync = sync;
             const job = jobs.get(jobId);
             if (job?.tracking === "fallback" && isTerminalStatus(status) && settle(job, status)) hand(job, undefined);
         },
@@ -1305,7 +1314,7 @@ async function transcriptCommand(tracker, ref, ctx) {
     }
     if (feed.missing) return `The Supervisor no longer knows ${jobLabel(job)}: ${feed.missing}`;
     if (feed.noLog) return `${jobLabel(job)} has no RPC event log, so there is no transcript to show.`;
-    const header = () => `${jobLabel(job)}${job.machine ? ` on ${job.machine}` : ""}: ${feed.drained() ? feed.status : phaseName(feed.sync) || (feed.activity === "idle" ? "idle" : "running")}${feed.model ? `, ${feed.model}${feed.thinking ? `:${feed.thinking}` : ""}` : ""}`;
+    const header = () => `${jobLabel(job)}${job.machine ? ` on ${job.machine}` : ""}: ${feed.drained() ? feed.status : phaseText(feed.sync) || (feed.activity === "idle" ? "idle" : "running")}${checkoutNote(feed.sync) ? `, ${checkoutNote(feed.sync)}` : ""}${feed.model ? `, ${feed.model}${feed.thinking ? `:${feed.thinking}` : ""}` : ""}`;
     if (!ctx.hasUI || typeof ctx.ui?.custom !== "function") return [`Transcript of ${header()}`, "", ...feed.view().slice(-TRANSCRIPT_TEXT_LINES)].join("\n");
     await ctx.ui.custom((ui, _theme, _keybindings, done) => {
         let offset = 0;
@@ -1370,6 +1379,7 @@ const REMOTE_DESCRIPTION = [
     "- Spawn a wave's jobs back to back with the same `wave` name; their results then arrive as one follow-up.",
     "- `status` / `result` / `events`: `to` is the exact `sub_` id; `events` takes `after` and `limit`. `cancel`: `to` kills a running job; `scheduleId` instead drops a queued follow-up.",
     "- `subagents`: the subagents a job started itself, nested ones included. `to` + `action` list (default; still works after the job ended) | read (`subagentId`; pass `next` back as `after` for the next page) | steer (`subagentId` + `message`) | cancel (`subagentId`; stops that subagent, the job goes on). Look only when you need to.",
+    "- `checkouts`: the checkouts synced jobs keep on their hosts: host, job, repo, size, age, and when each is removed or why it stays. `action` remove + `to` removes one now; its work is collected first and it stays unless all of it is in your repository.",
     "- `extend`: `to` + exactly one of `maxTime` (new total limit from job start, e.g. 6h) or `add` (added to the current deadline, e.g. 2h); raises or lowers a running job's time limit.",
     "- `steer` / `message`: `to` + `message` into a RUNNING job; `mode` steer (default) interrupts, aside lands without aborting, follow_up waits for the turn. `schedule`: queue a prompt after a job finishes; canceling the job drops queued follow-ups.",
     "- spawn/schedule `idempotencyKey`: unique per launch or follow-up; repeating the call with the same key and arguments returns the first job or schedule instead of creating another, and different arguments under the same key are refused. `notifyOnCompletion` + `parentAgentId`: one durable completion callback to a configured webhook id or the exact id of a live registered agent. Both are withheld unless the Supervisor confirms support.",
@@ -1394,7 +1404,7 @@ function onHubMachine(endpoint) {
 
 function createRemoteTool(pi, tracker, identity) {
     const { Type } = pi.typebox;
-    const ops = ["spawn", "status", "result", "cancel", "steer", "message", "schedule", "extend", "events", "jobs", "machines", "models", "list", "agent", "prompt", "sessions", "session", "link", "subagents"];
+    const ops = ["spawn", "status", "result", "cancel", "steer", "message", "schedule", "extend", "events", "jobs", "machines", "models", "list", "agent", "prompt", "sessions", "session", "link", "subagents", "checkouts"];
     const str = description => Type.Optional(Type.String({ description }));
     const num = description => Type.Optional(Type.Number({ description }));
     const bool = description => Type.Optional(Type.Boolean({ description }));
@@ -1402,8 +1412,8 @@ function createRemoteTool(pi, tracker, identity) {
         op: Type.Union(ops.map(op => Type.Literal(op)), { description: "Supervisor operation" }),
         message: str("spawn/steer/message/prompt/schedule/subagents steer: the task, input text, or queued prompt"),
         name: str("spawn: display name. An identifier is kept; a phrase is turned into one. Not a job address."),
-        to: str("status/result/cancel/steer/message/schedule/events/subagents: exact sub_ job id; agent/prompt: registered agent id from list"),
-        action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("read"), Type.Literal("steer"), Type.Literal("cancel")], { description: "subagents: what to do (default list)" })),
+        to: str("status/result/cancel/steer/message/schedule/events/subagents/checkouts remove: exact sub_ job id; agent/prompt: registered agent id from list"),
+        action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("read"), Type.Literal("steer"), Type.Literal("cancel"), Type.Literal("remove")], { description: "subagents: list (default), read, steer or cancel; checkouts: list (default) or remove" })),
         subagentId: str("subagents: id from action list; required for read, steer and cancel"),
         scheduleId: str("cancel: drop a queued follow-up instead of killing a running job"),
         mode: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("aside"), Type.Literal("follow_up")], { description: "steer/message/prompt: steer interrupts now, aside lands without aborting, follow_up waits for the current turn" })),
@@ -1473,11 +1483,12 @@ function createRemoteTool(pi, tracker, identity) {
     const call = async (name, args, params, signal, jobId) => {
         const details = { op: params.op, ...(jobId ? { jobId } : {}) };
         const waitMs = typeof args.wait_seconds === "number" ? args.wait_seconds * 1000 : 0;
-        const res = await callSupervisorTool(resolveEndpoint(), name, args, { signal, timeoutMs: name === "models" ? 120000 : name === "subagents" ? 150000 : 30000 + waitMs });
+        const res = name === "checkouts" ? await callCheckouts(args, signal)
+            : await callSupervisorTool(resolveEndpoint(), name, args, { signal, timeoutMs: name === "models" ? 120000 : name === "subagents" ? 150000 : 30000 + waitMs });
         if (!res.ok) return fail(`Supervisor ${name} failed: ${res.error}.`, details);
         if (!res.text) return fail("Supervisor returned no result.", details);
         const payload = parseRecord(res.text);
-        if (jobId && payload) tracker.markRead(jobId, payload.status);
+        if (jobId && payload) tracker.markRead(jobId, payload.status, payload.sync);
         if (params.op === "result" && payload && typeof payload.report === "string") {
             const { report, ...rest } = payload;
             const work = isTerminalStatus(payload.status) ? syncLine(payload.sync) : "";
@@ -1517,6 +1528,18 @@ function createRemoteTool(pi, tracker, identity) {
             if (op === "models") return call("models", pick([["machine", params.machine], ["query", params.query], ["limit", params.limit]]), params, signal);
             if (op === "jobs") return call("jobs", pick([["limit", params.limit], ["offset", params.offset]]), params, signal);
             if (op === "sessions") return call("sessions", pick([["query", params.query], ["cwd", params.cwd], ["limit", params.limit]]), params, signal);
+            if (op === "checkouts") {
+                const action = params.action ?? "list";
+                const id = params.to?.trim();
+                if (action !== "list" && action !== "remove") return fail(`checkouts takes action list or remove, not ${action}. Nothing was removed.`, { op });
+                if (action === "list") {
+                    if (id) return fail("checkouts lists every checkout and takes to only with action remove. Nothing was removed.", { op });
+                    return call("checkouts", {}, params, signal);
+                }
+                if (!id?.startsWith("sub_")) return fail("checkouts remove requires the exact sub_ job id in to. Nothing was removed.", { op });
+                const sid = ctx?.sessionManager?.getSessionId?.();
+                return call("checkouts", pick([["remove", id], ["caller_session_id", sid], ["caller_root_session_id", sid]]), params, signal);
+            }
             if (op === "session") {
                 const sessionId = params.sessionId?.trim();
                 if (!sessionId) return fail("session requires the saved conversation id in sessionId.", { op });
@@ -1576,7 +1599,7 @@ function createRemoteTool(pi, tracker, identity) {
                         ? (ctx.hasUI ? "Its result arrives as a message on its own: end your turn once nothing else is left." : "Its result arrives as a message; once nothing else is left, call `wait` instead of polling.")
                         : "Its result arrives as a follow-up message when the job ends: end your turn once nothing else is left; do not poll status/result.";
                 const verb = replay ? `Reused the earlier spawn for idempotency key ${params.idempotencyKey}:` : "Spawned";
-                const phase = phaseName(receipt.sync);
+                const phase = phaseText(receipt.sync);
                 const summary = `${verb} ${job.name || name} as ${jobId}${machine ? ` on ${machine}` : ""} (status ${receipt.status || "running"}${phase ? `, ${phase}` : ""}${model ? `, model ${model}` : ""}).`;
                 const warned = [...(agent?.warnings ?? []), ...(receipt.sync?.warnings ?? [])];
                 const warnings = warned.length ? `\nWarnings: ${warned.join("; ")}` : "";
@@ -2071,7 +2094,7 @@ async function nativeJobsList(sessionId) {
     return [head, ...rows.map(row => {
         const started = Date.parse(row.start_time || "");
         const age = Number.isFinite(started) ? `, started ${elapsedLabel(Date.now() - started)} ago` : "";
-        const phase = phaseName(row.sync);
+        const phase = [phaseText(row.sync), checkoutNote(row.sync)].filter(Boolean).join(", ");
         return `- ${row.job_id}${row.machine ? ` on ${row.machine}` : ""}: ${row.status || "unknown"}${phase ? `, ${phase}` : ""}${row.model ? `, ${row.model}` : ""}${age}`;
     }), "/supervisor transcript <sub_ job id> shows a job's transcript."].join("\n");
 }
@@ -2169,6 +2192,49 @@ async function repoCommand(rest, ctx) {
         out.push(value === undefined ? `${name}: none` : `${name}: ${JSON.stringify(value)} (from ${source})`);
     }
     return out.join("\n");
+}
+
+// The hub asks one host after the other, and a removal collects the job's work once more first.
+async function callCheckouts(args, signal) {
+    const res = await callSupervisorTool(resolveEndpoint(), "checkouts", args, { signal, timeoutMs: args.remove ? 600000 : 300000 });
+    if (!res.ok && /tool 'checkouts' not found/.test(res.error)) return { ok: false, error: "this Supervisor hub cannot list or remove checkouts yet; update it to a release newer than 0.13.0. Nothing was removed" };
+    return res;
+}
+
+function sizeLabel(bytes) {
+    if (!Number.isFinite(bytes)) return "?";
+    let unit = 0;
+    for (; bytes >= 1024 && unit < 3; unit++) bytes /= 1024;
+    return `${unit ? bytes.toFixed(1) : bytes} ${["B", "KiB", "MiB", "GiB"][unit]}`;
+}
+
+// The hub sends a Go duration cut to whole minutes, such as 26h3m0s.
+function ageLabel(age) {
+    const match = /^(?:(\d+)h)?(?:(\d+)m)?[\d.]*s?$/.exec(age ?? "");
+    if (!age || !match) return "?";
+    const hours = Number(match[1] ?? 0);
+    return hours >= 48 ? `${Math.floor(hours / 24)}d` : elapsedLabel((hours * 60 + Number(match[2] ?? 0)) * 60000);
+}
+
+function checkoutTable(rows) {
+    if (rows.length === 0) return "No checkouts on any host.";
+    const table = [["HOST", "JOB", "REPO", "SIZE", "AGE", "REMOVAL"], ...rows.filter(isRecord).map(row => row.error
+        ? [row.host, `not listed: ${oneLine(row.error, 300)}`]
+        : [row.host, row.job_id, row.repo || "-", sizeLabel(row.bytes), ageLabel(row.age),
+            row.stays ? `stays: ${oneLine(row.stays, 200)}` : `goes ${row.removes_at === "the next run" ? "at the next run" : row.removes_at}`])];
+    const widths = [];
+    for (const cells of table) cells.slice(0, -1).forEach((cell, i) => { widths[i] = Math.max(widths[i] ?? 0, String(cell).length); });
+    const lines = table.map(cells => cells.map((cell, i) => i < cells.length - 1 ? String(cell).padEnd(widths[i]) : cell).join("  "));
+    return [...lines, "/supervisor checkouts rm <job> removes one now."].join("\n");
+}
+
+async function checkoutsCommand([verb, id, ...extra]) {
+    if (verb !== undefined && (verb !== "rm" || !id || extra.length)) return undefined;
+    const res = await callCheckouts(id ? { remove: id } : {});
+    if (!res.ok) return `/supervisor checkouts${id ? " rm" : ""} failed: ${res.error}`;
+    const payload = parseRecord(res.text);
+    if (id) return payload?.removed === true ? `Removed the checkout of job ${id} from ${payload.host}.` : res.text;
+    return Array.isArray(payload?.checkouts) ? checkoutTable(payload.checkouts) : res.text;
 }
 
 function clientSetupLines(url) {
@@ -2312,8 +2378,8 @@ export default function supervisorAgent(pi) {
         ? "native omp tracker (plugin tracker off)"
         : `${tracker.mechanism()}, ${tracker.count()} tracked`;
     pi.registerCommand("supervisor", {
-        description: "Supervisor plugin: status | jobs | transcript <job> | cron add|list|show|history|pause|resume|run|rm | hub [listenHost] | target add|list|remove | repo on|off|show [folder]",
-        getArgumentCompletions: prefix => ["status", "jobs", "transcript", "cron add", "cron list", "cron show", "cron history", "cron pause", "cron resume", "cron run", "cron rm", "hub", "target add", "target list", "target remove", "repo on", "repo off", "repo show"].filter(item => item.startsWith(prefix.trim())).map(value => ({ value, label: value })),
+        description: "Supervisor plugin: status | jobs | transcript <job> | cron add|list|show|history|pause|resume|run|rm | hub [listenHost] | target add|list|remove | repo on|off|show [folder] | checkouts [rm <job>]",
+        getArgumentCompletions: prefix => ["status", "jobs", "transcript", "cron add", "cron list", "cron show", "cron history", "cron pause", "cron resume", "cron run", "cron rm", "hub", "target add", "target list", "target remove", "repo on", "repo off", "repo show", "checkouts", "checkouts rm"].filter(item => item.startsWith(prefix.trim())).map(value => ({ value, label: value })),
         handler: async (args, ctx) => {
             const tokens = String(args || "").trim().split(/\s+/).filter(Boolean);
             const sub = tokens[0] || "status";
@@ -2323,6 +2389,7 @@ export default function supervisorAgent(pi) {
                 else if (sub === "jobs") text = pluginTracks() ? tracker.list() : await nativeJobsList(ctx.sessionManager?.getSessionId?.() || "");
                 else if (sub === "transcript") text = await transcriptCommand(tracker, tokens[1], ctx);
                 else if (sub === "cron") text = await cronCommand(String(args || "").trim().replace(/^cron\b/, ""), ctx);
+                else if (sub === "checkouts") text = await checkoutsCommand(tokens.slice(1));
                 else if (sub === "repo") text = await repoCommand(String(args || "").trim().replace(/^repo\b/, ""), ctx);
                 else if (sub === "hub" || sub === "target") text = hubAdminRefusal(sub === "target" ? `target ${tokens[1] || ""}`.trim() : sub, resolveEndpoint())
                     ?? (sub === "hub" ? await hubCommand(tokens[1])
@@ -2330,7 +2397,7 @@ export default function supervisorAgent(pi) {
                         : tokens[1] === "list" ? targetList()
                         : tokens[1] === "remove" ? targetRemove(tokens[2])
                         : undefined);
-                if (text === undefined && !["status", "jobs", "transcript"].includes(sub)) text = "Usage: /supervisor status | /supervisor jobs | /supervisor transcript <job> | /supervisor cron add <schedule> [--to target] -- <prompt> | /supervisor cron list|show|history|pause|resume|run|rm <id> | /supervisor hub [listenHost] | /supervisor target add <name> <sshHost> [--os linux|darwin|windows] | /supervisor target list | /supervisor target remove <name> | /supervisor repo on|off|show [folder]";
+                if (text === undefined && !["status", "jobs", "transcript"].includes(sub)) text = "Usage: /supervisor status | /supervisor jobs | /supervisor transcript <job> | /supervisor cron add <schedule> [--to target] -- <prompt> | /supervisor cron list|show|history|pause|resume|run|rm <id> | /supervisor hub [listenHost] | /supervisor target add <name> <sshHost> [--os linux|darwin|windows] | /supervisor target list | /supervisor target remove <name> | /supervisor repo on|off|show [folder] | /supervisor checkouts [rm <job>]";
             } catch (error) {
                 text = `/supervisor ${sub} failed: ${errorMessage(error)}`;
             }
