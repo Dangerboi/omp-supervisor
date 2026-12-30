@@ -189,6 +189,20 @@ type jobSync struct {
 	busySince time.Time
 }
 
+// gitRoot is where to run git for the job's repository: a linked worktree can be removed while its
+// job runs, and the common dir keeps the refs.
+func (st *jobSync) gitRoot() string {
+	if _, err := os.Stat(st.Root); errors.Is(err, os.ErrNotExist) {
+		return st.CommonDir
+	}
+	return st.Root
+}
+
+// frame is the commit a landing of the job merges from.
+func (st *jobSync) frame() string {
+	return firstNonEmpty(st.FrameBase, st.SetupBase, st.Base)
+}
+
 func syncArg(args map[string]any) (*syncSpec, error) {
 	raw, ok := args["sync"]
 	if !ok || raw == nil {
@@ -398,7 +412,7 @@ func (j *Job) syncViewLocked() map[string]any {
 		}
 		if l.Handed {
 			// The frame of what the job's branch holds.
-			landed["handed"], landed["since"] = true, firstNonEmpty(st.FrameBase, st.SetupBase, st.Base)
+			landed["handed"], landed["since"] = true, st.frame()
 		}
 		view["landing"] = landed
 	}
@@ -807,23 +821,14 @@ func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remot
 	}
 	var checkout *hostCheckout
 	err = waitWhileBusy(ctx, syncCollectLimit, func() error {
-		have, err := hostSyncHave(ctx, remote, repoKey)
-		if err != nil {
+		// The launch has already scanned what it sends.
+		return sendCommit(ctx, remote, root, repoKey, id, base, nil, func(bundle func(io.Writer) error) (err error) {
+			if err = s.noteSending(j); err != nil {
+				return err
+			}
+			checkout, err = hostSyncReceive(ctx, remote, syncReceive{RepoKey: repoKey, JobID: id, HubID: hub, Base: base, Branch: branch, Subdir: subdir, HostCopy: hostCopy}, bundle)
 			return err
-		}
-		needed, err := bundleNeeded(ctx, root, base, have)
-		if err != nil {
-			return err
-		}
-		var bundle func(io.Writer) error
-		if needed {
-			bundle = func(w io.Writer) error { return writeBundle(ctx, root, id, base, have, w) }
-		}
-		if err := s.noteSending(j); err != nil {
-			return err
-		}
-		checkout, err = hostSyncReceive(ctx, remote, syncReceive{RepoKey: repoKey, JobID: id, HubID: hub, Base: base, Branch: branch, Subdir: subdir, HostCopy: hostCopy}, bundle)
-		return err
+		})
 	})
 	if err != nil {
 		return err
@@ -1259,11 +1264,7 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 		j.mu.Unlock()
 	}
 	forgetUnsavedSession(ctx, j, target, st)
-	root := st.Root
-	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-		// A linked worktree can be removed while its job runs; the repository keeps the refs.
-		root = st.CommonDir
-	}
+	root := st.gitRoot()
 	var branch string
 	collected, err := hostSyncCollect(ctx, target, st.RepoKey, st.CheckoutID, st.Base, func(found hostCollected, bundle io.Reader) (err error) {
 		if aside {
@@ -1279,7 +1280,7 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 		collected, aside = setAside(collected, st.Result)
 	}
 	if collected.Changed && isObjectID(collected.SetupBase) {
-		if _, err := gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+j.ID+"/setup", collected.SetupBase); err != nil {
+		if _, err := gitOutput(ctx, root, nil, "update-ref", jobRef(j.ID, "setup"), collected.SetupBase); err != nil {
 			return result, err
 		}
 	}
@@ -1383,7 +1384,7 @@ func (s *JobStore) discardSync(j *Job) {
 		target, err = resolveRemoteMachine(machine)
 	}
 	if err == nil && target != nil {
-		err = waitWhileBusy(ctx, time.Minute, func() error { return hostSyncRemove(ctx, target, id) })
+		err = waitWhileBusy(ctx, time.Minute, func() error { return s.removeFromHost(ctx, target, id) })
 	}
 	if err != nil {
 		log.Printf("job %s: the unused checkout could not be removed from %s: %v", id, machine, err)

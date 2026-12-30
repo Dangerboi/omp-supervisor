@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -101,11 +100,7 @@ func (r *repairRecord) buildsOn(ctx context.Context, root, commit string) (bool,
 	if r == nil || !r.Open || commit == "" {
 		return false, nil
 	}
-	have, err := gitCommit(ctx, root, r.Commit)
-	if err != nil || have == "" {
-		return false, err
-	}
-	return isAncestor(ctx, root, r.Commit, commit)
+	return hasAncestor(ctx, root, r.Commit, commit)
 }
 
 // saidOr is report and added, with what the job had before the repair where nothing was said since.
@@ -164,15 +159,8 @@ func (s *JobStore) pruneUndecided(ctx context.Context, j *Job, root, result stri
 	if r == nil {
 		return nil, nil
 	}
-	builtOn := func(commit string) (bool, error) {
-		have, err := gitCommit(ctx, root, commit)
-		if err != nil || have == "" {
-			return false, err
-		}
-		return isAncestor(ctx, root, commit, result)
-	}
 	// A result that does not build on the repair's commit says nothing about the files in it.
-	built, err := builtOn(r.Commit)
+	built, err := hasAncestor(ctx, root, r.Commit, result)
 	if err != nil {
 		return nil, err
 	}
@@ -184,17 +172,17 @@ func (s *JobStore) pruneUndecided(ctx context.Context, j *Job, root, result stri
 		return nil, nil
 	}
 	left := pair.Paths
-	seen, err := builtOn(pair.Commit)
+	seen, err := hasAncestor(ctx, root, pair.Commit, result)
 	if err != nil {
 		return nil, err
 	}
 	if seen && len(left) > 0 {
-		out, err := gitOutput(ctx, root, nil, "diff-tree", "-r", "-z", "--no-renames", "--name-only", pair.Commit, result)
+		paths, err := landChangedPaths(ctx, root, pair.Commit, result)
 		if err != nil {
 			return nil, err
 		}
 		changed := map[string]bool{}
-		for _, path := range splitNUL(out) {
+		for _, path := range paths {
 			changed[path] = true
 		}
 		left = slices.DeleteFunc(slices.Clone(left), func(path string) bool { return changed[path] })
@@ -342,22 +330,13 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 		return handed("the job's checkout is gone")
 	}
 
-	root := st.Root
-	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-		root = st.CommonDir
-	}
+	root := st.gitRoot()
 	// Nothing moves unless the repository already has what the checkout holds.
 	if missing, err := unheldCommit(ctx, root, []string{st.Result}); err != nil || missing != "" {
 		return handed("the last result is not safe in the repository")
 	}
 	// Both parents: the tip the files come from, and the result, so that the job's branch keeps its history.
-	commit, err := gitOutput(ctx, root, []string{
-		"GIT_AUTHOR_NAME=omp-supervisor", "GIT_AUTHOR_EMAIL=omp-supervisor@localhost",
-		"GIT_COMMITTER_NAME=omp-supervisor", "GIT_COMMITTER_EMAIL=omp-supervisor@localhost",
-	}, "commit-tree", "--no-gpg-sign", "-m", "omp-supervisor repair of "+j.ID, "-p", f.tip, "-p", st.Result, f.tree)
-	if err == nil {
-		_, err = gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+repairStem+j.ID+"/base", commit)
-	}
+	commit, err := hubCommit(ctx, root, jobRef(repairStem+j.ID, "base"), "omp-supervisor repair of "+j.ID, f.tree, nil, f.tip, st.Result)
 	if err != nil {
 		return handed("the files for a repair could not be made (%v)", err)
 	}
@@ -389,34 +368,22 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 		sendCtx, stop = context.WithDeadline(sendCtx, deadline)
 		defer stop()
 	}
-	var refused error
 	err = retryHost(sendCtx, j.ID, "setting the checkout for a repair", func() error {
 		target, err := syncTarget(machine)
 		if err != nil {
 			return err
 		}
-		have, err := hostSyncHave(sendCtx, target, st.RepoKey)
-		if err != nil {
-			return err
-		}
-		// Not sent, and asking again would find the same.
-		if refused = checkSendSafe(sendCtx, root, &st, commit, have); refused != nil {
-			return nil
-		}
-		needed, err := bundleNeeded(sendCtx, root, commit, have)
-		if err != nil {
-			return err
-		}
-		var bundle func(io.Writer) error
-		if needed {
-			bundle = func(w io.Writer) error { return writeBundle(sendCtx, root, repairStem+j.ID, commit, have, w) }
-		}
-		return hostSyncSet(sendCtx, target, syncSet{RepoKey: st.RepoKey, JobID: st.CheckoutID, Base: st.Base, Commit: commit, Subdir: st.Subdir}, bundle)
+		return sendCommit(sendCtx, target, root, st.RepoKey, repairStem+j.ID, commit,
+			func(have []string) error { return checkSendSafe(sendCtx, root, &st, commit, have) },
+			func(bundle func(io.Writer) error) error {
+				return hostSyncSet(sendCtx, target, syncSet{RepoKey: st.RepoKey, JobID: st.CheckoutID, Base: st.Base, Commit: commit, Subdir: st.Subdir}, bundle)
+			})
 	})
-	if ctx.Err() != nil && (err != nil || refused != nil) {
+	if ctx.Err() != nil && err != nil {
 		return canceled()
 	}
-	if err == nil && refused != nil {
+	var refused sendRefused
+	if errors.As(err, &refused) {
 		return handed("the files for a repair were not sent to %s (%s)", machine, hostText(refused.Error()))
 	}
 	if err != nil {

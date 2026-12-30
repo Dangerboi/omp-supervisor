@@ -1054,11 +1054,7 @@ func containsLanding(ctx context.Context, root, branch, commit string) (bool, er
 	if err != nil || tip == "" {
 		return false, err
 	}
-	id, err := gitCommit(ctx, root, commit)
-	if err != nil || id == "" {
-		return false, err
-	}
-	return isAncestor(ctx, root, id, tip)
+	return hasAncestor(ctx, root, commit, tip)
 }
 
 type landMarker struct {

@@ -103,7 +103,7 @@ func TestRemovingACheckCheckoutKeepsTheRepoOfAnArrivingJob(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := hostSyncRemove(context.Background(), target, landCheckStem+old.ID); err != nil {
+	if err := globalStore.removeFromHost(context.Background(), target, landCheckStem+old.ID); err != nil {
 		t.Fatal(err)
 	}
 

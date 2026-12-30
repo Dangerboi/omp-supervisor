@@ -11,7 +11,6 @@ import (
 	"log"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -100,7 +99,9 @@ func retryWhile(ctx context.Context, what string, again func(error) bool, call f
 // retryHost tries every error again until ctx ends, except those that cannot change: the hub's own
 // files, gateway and git locks fail for a moment as the host does.
 func retryHost(ctx context.Context, jobID, what string, call func() error) error {
-	return retryWhile(ctx, jobID+": "+what, func(err error) bool { return !permanentHostError(err) }, call)
+	return retryWhile(ctx, jobID+": "+what, func(err error) bool {
+		return !permanentHostError(err) && !errors.As(err, new(sendRefused))
+	}, call)
 }
 
 // waitWhileBusy tries a call again while the checkout is taken, for at most limit.
@@ -379,15 +380,6 @@ func probeHost(ctx context.Context, alias string, target *remoteMachine, tools .
 	return &hello, nil
 }
 
-func hostSyncHave(ctx context.Context, target *remoteMachine, repoKey string) ([]string, error) {
-	// The host's answer decides what is sent, so no removal may run beside it.
-	gate := removalGate(target)
-	gate.RLock()
-	defer gate.RUnlock()
-	return hostHave(ctx, target, repoKey)
-}
-
-// hostHave asks without the removal gate, for a caller that sends nothing on the answer.
 func hostHave(ctx context.Context, target *remoteMachine, repoKey string) ([]string, error) {
 	const op = "sync_have"
 	request := struct {
@@ -576,63 +568,26 @@ func hostJobStop(ctx context.Context, target *remoteMachine, jobID, launchID str
 	return err == nil && *reply.Stopped, err
 }
 
-func hostSyncRemove(ctx context.Context, target *remoteMachine, jobID string) error {
+// hostSyncRemove removes a job's checkout. keepRepo leaves the managed copy of its repository for a
+// job that is about to get its checkout from it.
+func hostSyncRemove(ctx context.Context, target *remoteMachine, jobID string, keepRepo bool) error {
 	const op = "sync_remove"
 	hub, err := hubID()
 	if err != nil {
 		return err
 	}
-	gate := removalGate(target)
-	gate.Lock()
-	defer gate.Unlock()
 	request := struct {
-		Op    string `json:"op"`
-		JobID string `json:"job_id"`
-		HubID string `json:"hub_id"`
-		// KeepRepo leaves the managed copy for a job that is about to get its checkout from it.
-		KeepRepo bool `json:"keep_repo,omitempty"`
-	}{op, jobID, hub, repoInTransfer(jobID)}
+		Op       string `json:"op"`
+		JobID    string `json:"job_id"`
+		HubID    string `json:"hub_id"`
+		KeepRepo bool   `json:"keep_repo,omitempty"`
+	}{op, jobID, hub, keepRepo}
 	var reply struct {
 		Removed json.RawMessage `json:"removed"`
 	}
 	return hostCall(ctx, target, op, request, nil, func(line []byte, _ io.Reader) error {
 		return hostReply(op, line, &reply, func() bool { return reply.Removed != nil })
 	})
-}
-
-// removalGates keeps a removal on one host apart from the start of a transfer to it.
-var removalGates sync.Map
-
-func removalGate(target *remoteMachine) *sync.RWMutex {
-	gate, _ := removalGates.LoadOrStore(target.SSHHost+"\x00"+target.Command, &sync.RWMutex{})
-	return gate.(*sync.RWMutex)
-}
-
-// repoInTransfer reports another job that is still preparing from the repository of jobID.
-func repoInTransfer(jobID string) bool {
-	if globalStore == nil {
-		return false
-	}
-	// The checkout of a landing's check is named after its job, which has no record under that name.
-	owner := strings.TrimPrefix(jobID, landCheckStem)
-	own := globalStore.get(owner)
-	if own == nil || own.Sync == nil {
-		return false
-	}
-	own.mu.RLock()
-	key := own.Sync.RepoKey
-	own.mu.RUnlock()
-	globalStore.mu.RLock()
-	defer globalStore.mu.RUnlock()
-	for id, j := range globalStore.jobs {
-		j.mu.RLock()
-		preparing := id != owner && j.Status == "running" && j.phaseLocked() == syncPreparing && j.Sync.RepoKey == key
-		j.mu.RUnlock()
-		if preparing {
-			return true
-		}
-	}
-	return false
 }
 
 // hostListed is one checkout a host holds for this hub.

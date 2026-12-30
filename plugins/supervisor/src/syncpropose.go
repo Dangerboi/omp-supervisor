@@ -530,14 +530,7 @@ func (s *JobStore) tryProposal(ctx context.Context, j *Job) (state, reason, noti
 	}
 	st.Check = p.Check
 
-	if _, err := gitOutput(ctx, st.Root, nil, "update-ref", syncRefPrefix+landCheckStem+j.ID+"/base", st.Base); err != nil {
-		return dropped(err)
-	}
-	defer func() {
-		if err := dropSnapshot(context.WithoutCancel(ctx), st.Root, landCheckStem+j.ID); err != nil {
-			log.Printf("job %s: the ref of the checked commit could not be removed: %v", j.ID, err)
-		}
-	}()
+	defer dropCheckRef(ctx, st.Root, j.ID)
 	target, err := s.sendCheckCommit(ctx, j, &st, st.Root, st.Base)
 	if err != nil {
 		return dropped(fmt.Errorf("the commit could not be sent to %s: %w", machine, err))

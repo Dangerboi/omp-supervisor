@@ -69,11 +69,7 @@ func (r *heldRelease) snapshot() *repoSnapshot {
 	r.job.mu.RLock()
 	defer r.job.mu.RUnlock()
 	st := r.job.Sync
-	root := st.Root
-	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-		root = st.CommonDir
-	}
-	return &repoSnapshot{Root: root, CommonDir: st.CommonDir, Subdir: st.Subdir, Branch: st.Branch, Head: st.Head, Base: st.Base, jobID: r.job.ID}
+	return &repoSnapshot{Root: st.gitRoot(), CommonDir: st.CommonDir, Subdir: st.Subdir, Branch: st.Branch, Head: st.Head, Base: st.Base, jobID: r.job.ID}
 }
 
 // errStillWaiting says that no host of a held job can take it yet.

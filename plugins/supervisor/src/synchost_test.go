@@ -119,7 +119,7 @@ func TestSyncHostRoundTripBringsTheHostsEditBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	have, err := hostSyncHave(ctx, target, repoKey)
+	have, err := hostHave(ctx, target, repoKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestSyncHostRoundTripBringsTheHostsEditBack(t *testing.T) {
 	if err != nil || string(got) != "from the host\n" {
 		t.Fatalf("the branch lacks the host's file: %q, %v", got, err)
 	}
-	if err := hostSyncRemove(ctx, target, jobID); err != nil {
+	if err := hostSyncRemove(ctx, target, jobID, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(checkout.Checkout); !errors.Is(err, os.ErrNotExist) {

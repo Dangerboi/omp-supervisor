@@ -104,7 +104,7 @@ func (j *Job) working() (machine, checkout, base string, ok bool) {
 	if j.Status != "running" || st.Pending != nil || st.Phase != syncWorking || st.Checkout == "" {
 		return "", "", "", false
 	}
-	return j.Machine, st.CheckoutID, firstNonEmpty(st.FrameBase, st.SetupBase, st.Base), true
+	return j.Machine, st.CheckoutID, st.frame(), true
 }
 
 func hostChangedFiles(ctx context.Context, target *remoteMachine, checkoutID, base string) ([]string, error) {

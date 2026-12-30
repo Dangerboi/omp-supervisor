@@ -106,7 +106,7 @@ func folderNow(ctx context.Context, root, jobID string) (commit string, env []st
 		commit, err = commitWorktree(ctx, root, applyStem+jobID, head, env)
 	}
 	if err == nil {
-		_, err = gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+applyStem+jobID+"/base", commit)
+		_, err = gitOutput(ctx, root, nil, "update-ref", jobRef(applyStem+jobID, "base"), commit)
 	}
 	return commit, env, err
 }
@@ -200,13 +200,7 @@ func (s *JobStore) applyTree(ctx context.Context, j *Job, t *target, env []strin
 	if err != nil {
 		return landWait("%v", err), false
 	}
-	after, err := gitOutput(ctx, root, []string{
-		"GIT_AUTHOR_NAME=omp-supervisor", "GIT_AUTHOR_EMAIL=omp-supervisor@localhost",
-		"GIT_COMMITTER_NAME=omp-supervisor", "GIT_COMMITTER_EMAIL=omp-supervisor@localhost",
-	}, "commit-tree", "--no-gpg-sign", "-m", "omp-supervisor apply of "+j.ID, "-p", t.Tip, tree)
-	if err == nil {
-		_, err = gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+applyStem+j.ID+"/merged", after)
-	}
+	after, err := hubCommit(ctx, root, jobRef(applyStem+j.ID, "merged"), "omp-supervisor apply of "+j.ID, tree, nil, t.Tip)
 	if err != nil {
 		return landWait("the combined files could not be kept: %v", err), false
 	}

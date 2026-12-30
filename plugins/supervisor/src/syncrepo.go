@@ -312,7 +312,7 @@ func (s *repoSnapshot) keep(ctx context.Context) error {
 		s.discard()
 		s.env = nil
 	}
-	_, err := gitOutput(ctx, s.Root, nil, "update-ref", syncRefPrefix+s.jobID+"/base", s.Base)
+	_, err := gitOutput(ctx, s.Root, nil, "update-ref", jobRef(s.jobID, "base"), s.Base)
 	return err
 }
 
@@ -466,7 +466,7 @@ func commitWorktree(ctx context.Context, root, jobID, head string, indexEnv []st
 	if err != nil {
 		return "", err
 	}
-	args := []string{"commit-tree", "--no-gpg-sign", "-m", "omp-supervisor snapshot " + jobID}
+	var parents []string
 	if head != "" {
 		headTree, err := gitOutput(ctx, root, nil, "rev-parse", head+"^{tree}")
 		if err != nil {
@@ -475,12 +475,29 @@ func commitWorktree(ctx context.Context, root, jobID, head string, indexEnv []st
 		if tree == headTree {
 			return head, nil
 		}
-		args = append(args, "-p", head)
+		parents = []string{head}
 	}
-	return gitOutput(ctx, root, append([]string{
+	return hubCommit(ctx, root, "", "omp-supervisor snapshot "+jobID, tree, indexEnv, parents...)
+}
+
+// jobRef names a private ref of a job, or of one of its stems such as its check: "base", "setup",
+// "merged", "result", "delivered" or "extra/N"; "" is the prefix of them all.
+func jobRef(jobID, name string) string { return syncRefPrefix + jobID + "/" + name }
+
+// hubCommit commits tree in the hub's own name and points ref at it, where ref is not "".
+func hubCommit(ctx context.Context, root, ref, message, tree string, env []string, parents ...string) (string, error) {
+	args := []string{"commit-tree", "--no-gpg-sign", "-m", message}
+	for _, parent := range parents {
+		args = append(args, "-p", parent)
+	}
+	commit, err := gitOutput(ctx, root, append([]string{
 		"GIT_AUTHOR_NAME=omp-supervisor", "GIT_AUTHOR_EMAIL=omp-supervisor@localhost",
 		"GIT_COMMITTER_NAME=omp-supervisor", "GIT_COMMITTER_EMAIL=omp-supervisor@localhost",
-	}, indexEnv...), append(args, tree)...)
+	}, env...), append(args, tree)...)
+	if err == nil && ref != "" {
+		_, err = gitOutput(ctx, root, nil, "update-ref", ref, commit)
+	}
+	return commit, err
 }
 
 // submoduleWarnings names submodules with changes a gitlink cannot carry, and
@@ -595,7 +612,7 @@ func (e *errWriter) Write(p []byte) (int, error) {
 }
 
 func writeBundle(ctx context.Context, root, jobID, base string, have []string, w io.Writer) error {
-	ref := syncRefPrefix + jobID + "/base"
+	ref := jobRef(jobID, "base")
 	if got, err := gitCommit(ctx, root, ref); err != nil {
 		return err
 	} else if got != base {
@@ -653,7 +670,7 @@ func fetchResult(ctx context.Context, root, jobID, commit string, extras []strin
 		if !ok {
 			return fmt.Errorf("the result bundle does not hold the reported commit %s", id)
 		}
-		args = append(args, "+"+source+":"+syncRefPrefix+jobID+"/"+ref)
+		args = append(args, "+"+source+":"+jobRef(jobID, ref))
 		return nil
 	}
 	if commit != "" {
@@ -678,7 +695,7 @@ func fetchResult(ctx context.Context, root, jobID, commit string, extras []strin
 	if commit == "" {
 		return "", nil
 	}
-	ref := syncRefPrefix + jobID + "/result"
+	ref := jobRef(jobID, "result")
 	if got, err := gitCommit(ctx, root, ref); err != nil {
 		return "", err
 	} else if got != commit {
@@ -689,7 +706,7 @@ func fetchResult(ctx context.Context, root, jobID, commit string, extras []strin
 
 // pruneExtras removes the extra refs an earlier collection of the job left past the first keep.
 func pruneExtras(ctx context.Context, root, jobID string, keep int) error {
-	prefix := syncRefPrefix + jobID + "/extra/"
+	prefix := jobRef(jobID, "extra/")
 	refs, err := gitOutput(ctx, root, nil, "for-each-ref", "--format=%(refname)", prefix)
 	if err != nil {
 		return err
@@ -710,7 +727,7 @@ func setResult(ctx context.Context, root, jobID, commit string) (string, error) 
 	if !isObjectID(commit) {
 		return "", fmt.Errorf("the host reported %q as the result, which is not a commit id", clipText(commit, 80))
 	}
-	if _, err := gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+jobID+"/result", commit); err != nil {
+	if _, err := gitOutput(ctx, root, nil, "update-ref", jobRef(jobID, "result"), commit); err != nil {
 		return "", err
 	}
 	return pointResultBranch(ctx, root, jobID, commit)
@@ -731,7 +748,7 @@ func pointResultBranch(ctx context.Context, root, jobID, commit string) (string,
 	}
 	// Set once a branch holds the commit, so that collecting it again is a
 	// no-op even after the user has committed on top of that branch.
-	deliveredRef := syncRefPrefix + jobID + "/delivered"
+	deliveredRef := jobRef(jobID, "delivered")
 	delivered, err := gitCommit(ctx, root, deliveredRef)
 	if err != nil {
 		return "", err
@@ -799,8 +816,17 @@ func isAncestor(ctx context.Context, root, ancestor, commit string) (bool, error
 	return err == nil, err
 }
 
+// hasAncestor reports whether the repository has ancestor and commit descends from it.
+func hasAncestor(ctx context.Context, root, ancestor, commit string) (bool, error) {
+	have, err := gitCommit(ctx, root, ancestor)
+	if err != nil || have == "" {
+		return false, err
+	}
+	return isAncestor(ctx, root, ancestor, commit)
+}
+
 func dropSnapshot(ctx context.Context, root, jobID string) error {
-	refs, err := gitOutput(ctx, root, nil, "for-each-ref", "--format=delete %(refname)", syncRefPrefix+jobID+"/")
+	refs, err := gitOutput(ctx, root, nil, "for-each-ref", "--format=delete %(refname)", jobRef(jobID, ""))
 	if err != nil || refs == "" {
 		return err
 	}

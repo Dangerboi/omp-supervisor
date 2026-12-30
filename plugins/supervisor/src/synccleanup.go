@@ -215,7 +215,7 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 		if began {
 			s.setRemoving(jobs, time.Now())
 		}
-		err = hostSyncRemove(ctx, target, key.id)
+		err = s.removeFromHost(ctx, target, key.id)
 		var refused *hostError
 		if began && errors.As(err, &refused) && (refused.Code == "busy" || refused.Code == "not_owned") {
 			s.setRemoving(jobs, time.Time{})
@@ -266,10 +266,7 @@ func (s *JobStore) setRemoving(jobs []*Job, at time.Time) {
 func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 	ctx, cancel := context.WithTimeout(context.Background(), syncCollectLimit)
 	defer cancel()
-	root := st.Root
-	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-		root = st.CommonDir
-	}
+	root := st.gitRoot()
 	if _, err := os.Stat(root); err != nil {
 		return false, fmt.Errorf("the source repository %s is gone: %w", st.Root, err)
 	}
@@ -323,7 +320,7 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 			}
 		}
 		if isObjectID(collected.SetupBase) {
-			if _, err := gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+j.ID+"/setup", collected.SetupBase); err != nil {
+			if _, err := gitOutput(ctx, root, nil, "update-ref", jobRef(j.ID, "setup"), collected.SetupBase); err != nil {
 				return false, err
 			}
 		}
