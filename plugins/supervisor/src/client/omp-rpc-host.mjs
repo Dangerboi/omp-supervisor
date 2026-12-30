@@ -1624,6 +1624,11 @@ export async function runHost() {
             process.stdin.destroy();
             sessionConversation(input, home).then(reply => process.stdout.write(`${JSON.stringify(reply)}\n`), error => process.stdout.write(`${JSON.stringify({ type: "session", found: false, error: `Session read failed: ${error?.message || error}` })}\n`));
         }
+        // A newer hub's operation must not start omp: a line without one is a launch.
+        else if (input?.op !== undefined) {
+            process.stdin.destroy();
+            process.stdout.write(`${JSON.stringify({ type: "error", op: input.op, code: "old_launcher", final: true, message: `The launcher on this host does not know the operation ${input.op}. Update it with /supervisor target add on the hub host` })}\n`);
+        }
         else {
             const options = launchOptions(input);
             // A connection can drop while this launcher is still getting ready, so the input is read from here on.

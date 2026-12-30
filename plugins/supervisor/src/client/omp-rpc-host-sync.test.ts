@@ -115,7 +115,7 @@ test("bytes after the first line survive every place the input can be split", as
 
 test("a launch line starts omp with the same arguments and forwards what follows it", async () => {
 	const host = newHost('printf "%s\\n" "$@" > "$HOME/args"\ncat > "$HOME/stdin"\n');
-	const launch = { cwd: host.home, model: "provider/model", max_time: "1m", op: "unknown" };
+	const launch = { cwd: host.home, model: "provider/model", max_time: "1m" };
 	const run = host.start(launch, Buffer.from('{"type":"prompt","message":"é"}\n{"type":"abort"}\n'));
 	run.child.stdin.end();
 	expect(await run.done).toBe(0);
@@ -760,4 +760,11 @@ describe("when ovnfs cannot be used the job runs in a git checkout that says why
 		// A repeated request says the same.
 		expect((await receive(host, source, "job")).reply.warnings).toEqual(reply.warnings);
 	});
+});
+
+test("an operation the launcher does not know is refused, not taken for a launch", async () => {
+	const host = newHost();
+	const run = host.start({ op: "future_op", job_id: "job", hub_id: "hub" });
+	await run.done;
+	expect(JSON.parse(run.out())).toMatchObject({ type: "error", op: "future_op", code: "old_launcher", final: true });
 });
