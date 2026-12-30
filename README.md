@@ -190,12 +190,12 @@ The `events` tool reads a job's RPC stream with resumable byte cursors (`after`,
 
 ### Running a job on a copy of your files
 
-`sync` runs a job on an SSH host in its own checkout, made from a snapshot of your repo. The work comes back to that repo as a branch. Taking the snapshot does not change your branch, index or files.
+`sync` runs a job on an SSH host in its own checkout, made from a snapshot of your repo. Taking the snapshot does not change your branch, index or files. A job that ends `done` [lands](#landing) as one commit on the branch it started from, if the merge is clean and the checks pass. Otherwise its work waits on the branch `supervisor/<job id>`. Nothing is pushed.
 
 You need:
 
 - A hub newer than 0.13.0, and a session on the hub's own machine, because the hub reads your files.
-- `git` 2.36 or newer and [`gitleaks`](https://github.com/gitleaks/gitleaks) on the hub's machine.
+- `git` 2.40 or newer and [`gitleaks`](https://github.com/gitleaks/gitleaks) on the hub's machine.
 - An SSH `omp` host with `git` and the current launcher. Update the launcher by running `/supervisor target add <name> <sshHost>` again on the hub host, with the same flags as before. This rewrites the host's entry in `machines.json` without its `policy`, so copy that first and put it back.
 
 #### Turn a repo on
@@ -218,12 +218,12 @@ Ask `omp` to run `remote` with:
 { "op": "spawn", "machine": "buildbox", "sync": true, "message": "Fix the failing parser test." }
 ```
 
-`cwd` is a folder inside your repo on the hub's machine. It defaults to the session's working directory, and the job starts in the same subfolder. The call returns once the snapshot is taken and checked. Your later edits are not part of the job.
+`cwd` is a folder inside your repo on the hub's machine. It defaults to the session's working directory, and the job starts in the same subfolder. The call returns once the snapshot is taken and checked, which can take several minutes; the plugin waits up to 10 and shows a progress line. Your later edits are not part of the job.
 
-When the job ends, its result names the branch and the command that shows the changes:
+When the job ends, its result lists the warnings and ends with where the work is: the commit it landed as, or the branch and the command that shows the changes.
 
 ```text
-Its work is on branch supervisor/<job id>; see it with `git diff <base>...supervisor/<job id>`.
+Its work waits on supervisor/<job id> because <reason>; see it with `git diff <base>..supervisor/<job id>`.
 ```
 
 `sync` also takes an object:
@@ -231,6 +231,7 @@ Its work is on branch supervisor/<job id>; see it with `git diff <base>...superv
 | Option | Effect |
 | --- | --- |
 | `{"from": "commit"}` | Sends your current commit without uncommitted changes. |
+| `{"land": "branch"}` | Never lands; the work waits on its branch. The default is `"auto"`. |
 | `{"allow_large": true}` | Skips the [size limit](#secret-scan-and-size-limit) for this launch. |
 
 While the job is `running`, `sync.phase` in `status` shows what it is doing. `/supervisor jobs` shows it too, except for `working`.
@@ -242,6 +243,7 @@ While the job is `running`, `sync.phase` in `status` shows what it is doing. `/s
 | `working` | The agent is running. |
 | `reconnecting` | The connection to the host was lost. |
 | `collecting` | The agent has ended and its work is being fetched. |
+| `landing` | The work is being merged, checked and committed. |
 
 The work is in your repo only once the status is final.
 
@@ -253,14 +255,14 @@ The work is in your repo only once the status is final.
 These are not sent:
 
 - Ignored files. A tracked file that also matches an ignore rule is sent.
-- Git LFS content. LFS files arrive as pointers.
+- Git LFS content. LFS files arrive as pointers, and a warning names up to 10 of them.
 - The files of submodules and nested repositories. Only their commit ids are sent. The launch warns about nested repositories and about submodules with changes.
 
 #### Secret scan and size limit
 
-Both checks run before any of your files leave the machine. A launch that fails one starts no job.
+Both checks run before any of your files leave the machine. A launch that fails one starts no job and leaves nothing in your repo: the snapshot's new objects are held in a temporary folder inside `.git/objects` until the launch is accepted.
 
-- **Secrets:** `gitleaks` scans the snapshot and every commit that is on no remote-tracking branch. In a repo without a remote, that is the whole history. A finding is reported with file, line and rule, never with its value. Remove the secret; if it is in an earlier commit, rewrite that commit. If it is not a secret, add `path:rule:line` to `.gitleaksignore`. The scan finds known patterns, so it can miss a secret.
+- **Secrets:** `gitleaks` scans the snapshot and every commit that is on no remote-tracking branch. In a repo without a remote, that is the whole history. A finding is reported with file, line and rule, never with its value. Remove the secret; if it is in an earlier commit, rewrite that commit. If it is not a secret, add `path:rule:line` to `.gitleaksignore`. `gitleaks` also reads a `.gitleaks.toml` in the repo, committed or not, and its allowlists can hide any finding, so check that file in a repo you do not trust. The scan finds known patterns, so it can miss a secret.
 - **Size:** New files may add up to 100 MB (`max_new_mb`). New means in no commit of a remote-tracking branch, or, without a remote, not in your current commit. The refusal names the biggest files. History that is already pushed does not count, but it is sent to a host that does not have it yet.
 
 #### Config files
@@ -272,13 +274,14 @@ Settings come from two files. Both are read again at every launch.
 
 | Key | Private | Committed | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `enabled` | Yes | No | `false` | Turns `sync` on for the repo. |
+| `enabled` | Yes | No | `false` | Turns `sync` on for the repo. Read before anything of the repo is copied. |
 | `setup` | Yes | Yes | None | Command that prepares a new checkout. |
 | `env_file` | Yes | Yes | None | File on the host with variables for setup and the agent. |
 | `max_new_mb` | Yes | Yes | `100` | Size limit for new files, in MB. |
 | `secret_scan` | Yes | No | `true` | `false` turns the secret scan off. |
 | `host_copies` | Yes | No | None | The host's own copy of the repo, per machine. See [Faster checkouts with ovnfs](#faster-checkouts-with-ovnfs). |
-| `check` | Yes | Yes | None | Command in the same form as `setup`. No job runs it in this version. |
+| `check` | Yes | Yes | None | Command in the same form as `setup`, run before the work [lands](#landing). |
+| `land` | Yes | `branch` only | `auto` | `branch` keeps the work from landing. A private `auto` overrides a committed `branch`; `sync.land: "branch"` in the call always applies. |
 | `needs` | Yes | Yes | None | List of strings. Not used in this version. |
 
 Example for `repos.json`:
@@ -315,26 +318,45 @@ Example for `repos.json`:
 
 #### What comes back
 
-When the job ends, the host commits what the agent left uncommitted, ignored files excepted. The hub fetches the commits into your repo as the branch `supervisor/<job id>`. Nothing is merged and nothing is pushed to a git remote.
+When the job ends, the host commits what the agent left uncommitted, ignored files excepted. The hub fetches the commits into your repo as the branch `supervisor/<job id>`. Nothing is pushed to a git remote.
 
 - **No changes:** there is no branch.
-- **Branch name taken:** a branch of that name that is checked out, or holds other commits, is left alone. The next free name such as `supervisor/<job id>-2` is used.
-- **Your uncommitted changes:** if you had any, the branch contains them as a snapshot commit below the job's commits. Merging the branch brings them along. To take only the job's commits, run `git cherry-pick <base>..supervisor/<job id>`.
-- **Extra commits:** commits on other branches, stashes, and commits in worktrees the agent added come back as `refs/omp-supervisor/<job id>/extra/1` and so on, up to 50. A warning lists them. Look at one with `git show refs/omp-supervisor/<job id>/extra/1`. A commit that only the reflog still knows does not come back.
-- **Warnings:** read `sync.warnings` in `status` or `result` before you use the work. They name an unfinished merge or rebase, whose files can hold conflict markers, and files that exist only on the host.
+- **Branch name taken:** a branch of that name that is checked out, or holds other commits, is left alone. The next free name such as `supervisor/<job id>-2` is used. In a repo with a branch named `supervisor`, the names start with `supervisor-` instead.
+- **Your uncommitted changes:** if you had any, the branch contains them as a snapshot commit below the job's commits. Merging the branch brings them along; landing does not. To take only the job's commits, run `git cherry-pick <base>..supervisor/<job id>`.
+- **Extra commits:** commits on other branches, stashes, and commits in worktrees the agent added come back as `refs/omp-supervisor/<job id>/extra/1` and so on, up to 50. So do commits whose changes cancel each other out. The result says how many there are and a warning lists them. Look at one with `git show refs/omp-supervisor/<job id>/extra/1`. A commit that only the reflog still knows does not come back. Extra commits never land.
+- **Warnings:** read `sync.warnings` before you use the work. The delivered result lists them. They name an unfinished merge or rebase, whose files can hold conflict markers, and files that exist only on the host.
 
-To follow up, send `steer` or `message` to the finished job. It continues in the same checkout as a new job. The new job has a branch of its own, which includes the earlier work.
+To follow up, send `steer` or `message` to the finished job. It continues in the same checkout as a new job. The new job has a branch of its own, which includes the earlier work. After a landing, only the new change lands.
+
+#### Landing
+
+A job that ends `done` is merged onto the current tip of the branch it started from and committed there as one commit. Your uncommitted edits from the snapshot are not part of it. The commit has your identity, the job's title and the trailers `Supervisor-Job:` and `Checks: passed` or `Checks: none (unverified)`.
+
+- **Checks:** with a `check` command, the hub runs `setup` and then `check` on the job's host, in a fresh checkout of the merged files, each for at most 30 minutes. Without one the work lands as unverified.
+- **Hooks and signing:** `pre-commit`, `prepare-commit-msg` and `commit-msg` run on the hub's machine, for at most 5 minutes together. The commit is signed when `commit.gpgsign` is on. Neither gets a terminal.
+- **Your worktree:** if the branch is checked out, staged, unstaged and untracked work stays as it is. If the landing touches a file you have changed or not committed, nothing lands.
+- **Order:** one landing per repo at a time. If the branch moves during the checks, the hub merges and checks again, up to 3 times.
+
+The work waits on `supervisor/<job id>`, with the reason in `sync.landing.reason`, when:
+
+- The job failed, was cancelled or passed its deadline.
+- The merge has a conflict, or a check, a hook or the signing fails.
+- The start was a detached `HEAD`, the branch is gone, or a merge or rebase is in progress in its worktree.
+- The agent left something unfinished, or conflict markers in a file.
+- The job changed nothing, or the branch already holds the change.
+
+`sync.landed` says whether the work is on the branch; `status` `done` does not. `cancel` during a landing stops it and the work waits on its branch. Once the branch is moving, the cancel is too late.
 
 #### Cancel, deadline and errors
 
-Once setup or the agent has started, a job that fails, is cancelled or passes its deadline still returns its partial work. Collecting has its own limit of 5 minutes, beyond the deadline. Cancel a second time to give up collecting; the work then stays on the host.
+Once setup or the agent has started, a job that fails, is cancelled or passes its deadline still returns its partial work. Collecting has its own limit of 5 minutes, beyond the deadline, and retries errors until then. When it fails, `sync.error` says where the work is, and the hub tries again once an hour. Cancel a second time to give up collecting; the work then stays on the host.
 
 - **Cancelled while preparing:** nothing ran, and the snapshot is removed.
 - **Cost limit reached:** the job ends as `error` with exit code `3` and `termination_reason` `cost_cap`. A continuation counts what the session already spent.
 
 #### Lost connections
 
-If the connection drops or the hub restarts while the agent works, the job goes to `reconnecting`. `sync.attempts` and `sync.last_error` in `status` show how it is going. The hub keeps trying for 30 minutes (`SUPERVISOR_SYNC_RECONNECT_MINUTES`).
+If the connection drops or the hub restarts while the agent works, or a quota pause ends and the host cannot be reached, the job goes to `reconnecting`. `sync.attempts` and `sync.last_error` in `status` show how it is going. The hub keeps trying for 30 minutes (`SUPERVISOR_SYNC_RECONNECT_MINUTES`).
 
 - **The agent finished in the meantime:** the job ends with that result.
 - **It did not:** the hub makes sure the old `omp` has stopped, then resumes the same session in the same checkout. The interrupted command may have half run. The agent is told to check that, and to message its interrupted subagents.
@@ -348,7 +370,9 @@ Two cases cannot be resumed:
 
 #### Hosts without a model login
 
-If the host has a login for the job's model, the job uses it. If it has none, the hub lends the job model access through its own `omp` login. You do not need to configure this.
+The hub resolves the job's model with its own `omp` roles, so the host's roles do not decide. If the hub names no model, the host's settings decide, with a warning, provided the host lists a model it has a login for; otherwise the launch is refused and asks for `model`.
+
+If the host has a login for the job's model, the job uses it, with your fallback chains for the models it has. If it has none, the hub lends the job model access through its own `omp` login. You do not need to configure this.
 
 The hub then starts a model gateway (`omp auth-gateway serve`) on its loopback address. The job reaches it through its SSH connection with a token of its own. **All model requests of such a job go through the hub's machine**, so it has to stay on and online, and the usage counts against your login there.
 
@@ -378,7 +402,7 @@ It needs `omp` 18.11.2 or newer and a stored login on the hub's machine; an API 
 The job gets the agent's system prompt, tools, model and thinking level, and keeps them when it is continued or reconnected. The agent must be one that `task` finds in your session.
 
 - `model` and `thinking` in the call win over the agent's.
-- `tools` in the call and the access policy can only narrow the agent's tools. Extension tools installed on the host are offered as well.
+- `tools` in the call and the access policy can only narrow the agent's tools. Extension tools installed on the host are offered as well. `omp` 19.9.0 has no `generate_image` or `tts`; passing either fails with `Unknown tools in --tools`.
 - An agent without `spawns` cannot start subagents. If `spawns` names agents, the job is only asked to keep to them, with a warning.
 - An agent that needs MCP servers, preloaded skills or a skill allowlist is refused.
 - An output schema, `memory`, `prewalk`, `advisor` and `readSummarize: false` are left out, with a warning.
@@ -407,16 +431,16 @@ The job then starts from a copy-on-write checkout of that folder, with its ignor
 
 #### Cleaning up checkouts
 
-Checkouts stay on the host under `~/.omp/supervisor-host/`, so that you can continue a job. The hub removes a checkout 7 days after the last job in it ended (`SUPERVISOR_CHECKOUT_DAYS`). It looks once an hour.
+Checkouts stay on the host under `~/.omp/supervisor-host/`, so that you can continue a job. The hub removes a checkout 7 days after the last job in it ended (`SUPERVISOR_CHECKOUT_DAYS`), or at the next run once its work has landed. It looks once an hour, and then also fetches the work of finished jobs whose collection failed.
 
 ```text
 /supervisor checkouts
 /supervisor checkouts rm <job id>
 ```
 
-The first command lists each checkout with its size, its age, and when it goes or why it stays. The second removes one now, whatever its age, and works for any job on the hub. The `remote` tool does the same with op `checkouts`, and with `action: "remove"` and the job in `to`. The tool can only remove checkouts of jobs that belong to its session. If an [access policy](#access-policy) lists a caller's `ops`, that list needs `checkouts`.
+The first command lists the checkouts on every configured SSH host, each with its size, its age, and when it goes or why it stays. The size of an `ovnfs` checkout shows as not measured. For a continued job the row also names the folder, which carries the first job's id. The second removes one now, whatever its age, and works for any job on the hub. The `remote` tool does the same with op `checkouts`, and with `action: "remove"` and the job in `to`. The tool can only remove checkouts of jobs that belong to its session. If an [access policy](#access-policy) lists a caller's `ops`, that list needs `checkouts`.
 
-Before a removal the work is collected once more. A checkout stays if:
+Before a removal the work is collected once more. A removal that fails partway is finished by a later run. A checkout stays if:
 
 - Something is still running in it.
 - Your repo is gone, or collecting fails.
@@ -447,6 +471,7 @@ A host only lets the hub that made a checkout touch it. The hub knows itself by 
 - The target must be an SSH `omp` host. The hub's own machine and agent backends are refused.
 - A caller under an [access policy](#access-policy) also needs access to the hub's own machine.
 - `schedule` and `cron` do not support `sync`, and `schedule` cannot follow a synced job.
+- `sync` cannot be combined with `continue` or `sessionId`.
 - A merge, rebase, cherry-pick, revert or unresolved conflict in your repo refuses the launch, unless you use `from: "commit"`.
 - Bare repositories and shallow clones are refused. Run `git fetch --unshallow` in a shallow clone.
 
@@ -783,7 +808,7 @@ To turn off automatic model policy enforcement, set `modelPolicy.mode: off` in y
 
 Before launching on an `omp` host, the Supervisor queries `omp models --policy --json` on the destination (cached for 5 minutes; 1 minute on error) and checks `model` and `thinking` using the same rules as the `task` tool:
 
-- Roles such as `@task` resolve against the destination's `modelRoles`. Omitting `model` runs the destination's `@default` role. A job with `sync` uses the roles of the hub's machine instead, unless the destination's `omp` supports `omp models --policy`.
+- Roles such as `@task` resolve against the destination's `modelRoles`. Omitting `model` runs the destination's `@default` role. A job with `sync` uses the roles of the hub's machine instead.
 - Canonical `provider/id:level` selectors and explicit `fallback` entries are rewritten to the destination's configured route when the destination maps them.
 - Child `omp` processes run with `OMP_MODEL_POLICY=enforce` so they apply the host policy to their own model switches.
 - **`fallback` modes:** A concrete `model` defaults to `none` (no fallback chains; if another model answers, the model guard stops the job with `termination_reason` set to `model_guard` and exit code `125`). `chain` uses the destination's fallback chains (the default for roles and the default model). A comma-separated list of concrete `provider/model` selectors allows only those fallbacks in order.
@@ -808,7 +833,7 @@ Agent backends participate in model rules through their model IDs:
 
 ## Job tools, cost limits, and backend options
 
-- **Tool allowlists (`tools`):** Pass `tools: ["read", "grep", "glob"]` on `remote` op `spawn` (MCP `run`) or `cron` to pass `omp --tools` to the child. Any `policy.json` `tools` or `machines.json` `policy.tools` caps narrow this list further, and continuations inherit the job's tool limit. `omp` 19.9.0 no longer has the tools `generate_image` and `tts`: a list or cap that passes either name to it fails the launch with `Unknown tools in --tools`.
+- **Tool allowlists (`tools`):** Pass `tools: ["read", "grep", "glob"]` on `remote` op `spawn` (MCP `run`) or `cron` to pass `omp --tools` to the child. Any `policy.json` `tools` or `machines.json` `policy.tools` caps narrow this list further, and continuations inherit the job's tool limit.
 - **Cost budgets (`maxCost` / `max_cost`):** Pass a USD budget such as `"0.25"` on `spawn` or `cron` to pass `omp --max-cost`. A job that hits its budget exits with code `3` and status `error`.
 - **Agent backend limits:** Cloud and self-hosted backends in this build have no per-job tool allowlist and refuse a `tools` restriction rather than silently ignoring it. `max_cost`, `continue`, and `yolo` apply to `omp` hosts only.
 - **Backend `options`:** Pass vendor-specific keys inside the `options` object on `spawn`. Each backend validates keys against its allowlist (`backendSpawnOptions`) and refuses unknown keys or top-level copies of option keys. `omp` hosts refuse `options`.

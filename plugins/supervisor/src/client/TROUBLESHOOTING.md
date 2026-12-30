@@ -49,7 +49,7 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 - **`no answer from the host to hello`**: ssh failed or the host is off. Check `ssh -o BatchMode=yes <sshHost> echo ok` on the hub machine.
 - **`sync reads and writes a repository on the Supervisor host`**, followed by a policy error: the access policy does not let this caller use the hub's own machine. An administrator has to allow it.
 - **`schedule does not support sync`**, **`cron does not support sync`** or **`which schedule cannot follow`**: use `spawn` for a synced job. For a follow-up, wait until the job is final and use `steer`.
-- **`Supervisor run timed out`**: the plugin stopped waiting after 60 seconds, but the launch may still go through. Look at `remote` op `jobs` before you try again. An `idempotencyKey` makes a retry safe.
+- **`Supervisor run failed: ... timed out`**: the plugin stopped waiting (after 10 minutes for a synced job, else 60 seconds), but the launch may still go through. Look at `remote` op `jobs` before you try again. An `idempotencyKey` makes a retry safe.
 
 **The repo**
 
@@ -65,12 +65,13 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 **The secret scan and the size limit**
 
 - **`gitleaks is not installed`**: install it on the hub machine, or set `SUPERVISOR_GITLEAKS` to its path for the Supervisor service. To send files unscanned, set `"secret_scan": false` in the repo's entry of `repos.json`.
-- **`gitleaks found secrets`**: remove each secret. For one in an earlier commit, rewrite that commit. If it is not a secret, add `path:rule:line` to `.gitleaksignore` with the values from the error.
+- **`gitleaks found secrets`**: remove each secret. For one in an earlier commit, rewrite that commit. If it is not a secret, add `path:rule:line` to `.gitleaksignore` with the values from the error. A `.gitleaks.toml` in the repo sets the scan's rules and allowlists.
 - **`the secret scan failed`**: run `gitleaks git` in the repo to see why. git older than 2.36 causes this too. `gitleaks did not finish within 3m0s` means that there is too much to scan: push your commits first, since commits on a remote are not scanned again.
 - **`over the limit of <n> MB (max_new_mb)`**: ignore or remove the files it names. If they belong in the snapshot, raise `max_new_mb`, or launch once with `"sync": {"allow_large": true}`.
 
 **Models**
 
+- **`names no model for ... and omp on <host> lists no model it has a login for`**: pass `model` as `provider/id`, set a default role on the hub machine, or run `omp login <provider>` on the host.
 - **`has no login for <model> and this machine has none it can pass on`**: run `omp login <provider>` on the host or on the hub machine. On the hub machine, an API key that is only in the environment does not count.
 - **`this machine's model gateway could not start`**: the rest of the message has the cause.
   - `is too old for omp auth-gateway serve --clients`: run `omp update` on the hub machine.
@@ -111,11 +112,19 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 - **`omp forked the session`**: another process wrote to the session, so `omp` moved to a new one and the job was stopped. Its work was collected. Start a new run.
 - **`no OMP session was ever seen`**: the host's `omp` is older than 19.4.2 and the connection dropped early. Update `omp` there and start a new run.
 
+### The work did not land
+
+`sync.landing.reason` and the result say why it waits on `supervisor/<job id>`. Fix the cause, then merge or cherry-pick the branch yourself, or `steer` the job: its new result is landed again.
+
+- **`has uncommitted or ignored content the landing would overwrite`**: commit, stash or move the named files.
+- **`has a conflict with <branch>`** or **`depends on uncommitted edits you had when it started`**: merge the branch yourself, or commit your edits and steer the job.
+- **`the setup of the check ...`** or **`the check ...`** `failed with exit code <n>`: the reason ends with the last output.
+- **`the <name> hook`** or signing failed: run the hook or your signing setup by hand in the repo.
+- **`kept moving`**: the branch changed during every check. Steer the job when it is quieter.
+
 ### The job's work is still on the host
 
-`sync.error` names the host and the folder when the work could not be collected, or when you cancelled a second time.
-
-Once the cause is fixed, do one of these:
+`sync.error` names the host and the folder when the work could not be collected, or when you cancelled a second time. The hub tries again once an hour, so once the cause is fixed you can wait, or do one of these:
 
 - **Go on with the job:** `steer` it. The new job uses the same checkout, and its result includes the earlier work.
 - **Only fetch the work:** run `/supervisor checkouts rm <job id>`. It collects the work once more and removes the checkout only if all of it is in your repo. The branch is then in `status`. The job cannot be continued after that.
@@ -129,6 +138,7 @@ git fetch <sshHost>:<folder> HEAD:refs/heads/recovered
 ### Messages, warnings and checkouts
 
 - **`is still preparing its checkout`**, **`is still running setup`**, **`is reconnecting`** or **`its work is being collected`** as the answer to `steer`: send the message again when `sync.phase` is `working`, or when the job is final.
+- **`busy`** from the host: another operation holds the checkout. The hub retries it; try again later if a command of yours got this answer.
 - **`the checkout of job <id> ... was removed`**: the job cannot be continued. The error names the branch that holds its work. Start a new run.
 - **`caller session is not a parent of this job`**: the `remote` tool only removes checkouts of its own session's jobs. Use `/supervisor checkouts rm <job id>`.
 - **`the job ended before a checkout was made on the host`**: there is nothing to continue. Start a new run.
@@ -137,7 +147,7 @@ git fetch <sshHost>:<folder> HEAD:refs/heads/recovered
 - **`The agent left an unfinished ...`**: the files were committed as they were. Look for conflict markers before you use the branch.
 - **`Commits or stashes of the agent that the result does not reach`**: look at each with `git show refs/omp-supervisor/<job id>/extra/<n>`, and take what you need with `git cherry-pick`. For a stash, use `git stash apply <commit id>`.
 - **`This host cannot create symlinks`**: turn on Developer Mode on the Windows host.
-- **A checkout is listed as `stays: ...`**: the reason follows. If it holds work that cannot be brought back, copy what you need from the host. Then delete `~/.omp/supervisor-host/checkouts/<id>` and `~/.omp/supervisor-host/jobs/<id>.json` there. For an `ovnfs` checkout, run `ovnfs rm <name>` in place of the first.
+- **A checkout is listed as `stays: ...`**: the reason follows. If it holds work that cannot be brought back, copy what you need from the host. Then delete `~/.omp/supervisor-host/checkouts/<id>` and `~/.omp/supervisor-host/jobs/<id>.json` there, where `<id>` is the folder the row names, else the job id. For an `ovnfs` checkout, run `ovnfs rm <name>` in place of the first.
 - **`this hub cannot list or remove checkouts yet`**: update the hub to a release newer than 0.13.0.
 
 ## Delivery is not proof of completed work
