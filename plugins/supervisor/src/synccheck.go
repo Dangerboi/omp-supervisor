@@ -198,14 +198,11 @@ func (s *JobStore) removeLandCheckout(ctx context.Context, j *Job) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, checkoutHostLimit)
 	defer cancel()
-	target, err := resolveRemoteMachine(machine)
-	if err == nil && target == nil {
-		err = fmt.Errorf("machine %s is no longer configured as a remote host", machine)
-	}
+	target, err := syncTarget(machine)
 	if err == nil {
 		// A command a killed hub left running would keep the checkout busy; a host without one refuses this.
 		_, _ = hostJobStop(ctx, target, landCheckStem+id, "")
-		err = s.removeFromHost(ctx, target, landCheckStem+id)
+		err = s.removeFromHost(ctx, target, j, landCheckStem+id)
 	}
 	if err != nil {
 		log.Printf("job %s: its check checkout stays on %s for now: %v", id, machine, sanitizeSecretString(err.Error()))

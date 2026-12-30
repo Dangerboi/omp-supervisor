@@ -176,7 +176,7 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 		if began {
 			s.setRemoving(jobs, time.Now())
 		}
-		err = s.removeFromHost(ctx, target, key.id)
+		err = s.removeFromHost(ctx, target, newest, key.id)
 		var refused *hostError
 		if began && errors.As(err, &refused) && (refused.Code == "busy" || refused.Code == "not_owned") {
 			s.setRemoving(jobs, time.Time{})
@@ -254,12 +254,9 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 
 // listCheckouts asks one host for this hub's checkouts, by job id.
 func listCheckouts(machine string, sizes bool) (*remoteMachine, map[string]hostListed, error) {
-	target, err := resolveRemoteMachine(machine)
+	target, err := syncTarget(machine)
 	if err != nil {
 		return nil, nil, err
-	}
-	if target == nil {
-		return nil, nil, fmt.Errorf("machine %s is no longer configured as a remote host", machine)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), checkoutHostLimit)
 	defer cancel()
@@ -343,12 +340,9 @@ func (s *JobStore) collectLateOne(key checkoutKey) error {
 		return err
 	}
 	defer release()
-	target, err := resolveRemoteMachine(key.machine)
+	target, err := syncTarget(key.machine)
 	if err != nil {
 		return err
-	}
-	if target == nil {
-		return fmt.Errorf("machine %s is no longer configured as a remote host", key.machine)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), checkoutHostLimit)
 	defer cancel()

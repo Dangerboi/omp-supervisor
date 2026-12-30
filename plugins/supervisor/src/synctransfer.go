@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"io"
-	"strings"
 	"sync"
 )
 
@@ -50,29 +49,23 @@ func sendCommit(ctx context.Context, target *remoteMachine, root, repoKey, refID
 
 // removeFromHost removes a job's checkout from its host. The managed copy of the repository stays
 // while another job is about to get its checkout from it.
-func (s *JobStore) removeFromHost(ctx context.Context, target *remoteMachine, jobID string) error {
+func (s *JobStore) removeFromHost(ctx context.Context, target *remoteMachine, own *Job, jobID string) error {
 	gate := removalGate(target)
 	gate.Lock()
 	defer gate.Unlock()
-	return hostSyncRemove(ctx, target, jobID, s.repoInTransfer(jobID))
+	return hostSyncRemove(ctx, target, jobID, s.repoInTransfer(own))
 }
 
-// repoInTransfer reports another job that is still preparing from the repository of jobID.
-func (s *JobStore) repoInTransfer(jobID string) bool {
-	// The checkout of a landing's check is named after its job, which has no record under that name.
-	owner := strings.TrimPrefix(jobID, landCheckStem)
-	own := s.get(owner)
-	if own == nil || own.Sync == nil {
-		return false
-	}
+// repoInTransfer reports another job that is still preparing from the repository of own.
+func (s *JobStore) repoInTransfer(own *Job) bool {
 	own.mu.RLock()
 	key := own.Sync.RepoKey
 	own.mu.RUnlock()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for id, j := range s.jobs {
+	for _, j := range s.jobs {
 		j.mu.RLock()
-		preparing := id != owner && j.Status == "running" && j.phaseLocked() == syncPreparing && j.Sync.RepoKey == key
+		preparing := j != own && j.Status == "running" && j.phaseLocked() == syncPreparing && j.Sync.RepoKey == key
 		j.mu.RUnlock()
 		if preparing {
 			return true

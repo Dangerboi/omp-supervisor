@@ -690,7 +690,7 @@ func (s *JobStore) discardSync(j *Job) {
 		target, err = resolveRemoteMachine(machine)
 	}
 	if err == nil && target != nil {
-		err = waitWhileBusy(ctx, time.Minute, func() error { return s.removeFromHost(ctx, target, id) })
+		err = waitWhileBusy(ctx, time.Minute, func() error { return s.removeFromHost(ctx, target, j, id) })
 	}
 	if err != nil {
 		log.Printf("job %s: the unused checkout could not be removed from %s: %v", id, machine, err)
