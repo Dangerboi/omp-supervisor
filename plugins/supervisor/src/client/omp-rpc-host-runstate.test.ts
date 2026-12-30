@@ -48,6 +48,15 @@ require("readline").createInterface({ input: process.stdin }).on("line", line =>
     process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: "after the flood" } }) + "\\n");
     process.stdout.write(JSON.stringify({ type: "agent_end", messages: [] }) + "\\n");
   }
+  if (command.type === "on-stop") {
+    stubborn = true;
+    process.on("SIGTERM", () => {
+      for (const frame of command.frames) process.stdout.write(JSON.stringify(frame) + "\\n");
+      setTimeout(() => process.exit(143), 100);
+    });
+    setInterval(() => {}, 1000);
+    process.stdout.write('{"type":"on-stop-ready"}\\n');
+  }
   if (command.type === "stubborn") {
     stubborn = true;
     process.on("SIGTERM", () => {});
@@ -441,4 +450,31 @@ test("the record holds what was said before a turn of the other kind, also when 
 	run.send({ type: "emit", frames: [message("noted"), user("do more")] });
 	await until("the next kind", () => host.record()?.added_turn === false);
 	expect(host.record().added).toBe("noted");
+});
+
+test("a prompt counts as taken when its message passes, not when omp answers it", async () => {
+	const host = newHost();
+	const run = host.launch();
+	await host.started();
+	run.send({ type: "prompt", id: "sup-1", message: "the task" });
+	const user = (text: string) => ({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
+	run.send({ type: "emit", frames: [{ type: "response", id: "sup-1", command: "prompt", success: true }, user("another message")] });
+	await until("the answer", () => host.record()?.prompt_accepted === true);
+	expect(host.record().prompt_taken).toBeFalsy();
+	run.send({ type: "emit", frames: [user("the task")] });
+	await until("the message", () => host.record()?.prompt_taken === true);
+});
+
+test("half a text said while omp is being stopped is not recorded", async () => {
+	const host = newHost();
+	const run = host.launch();
+	await host.started();
+	const half = { type: "message_end", message: { role: "assistant", stopReason: "aborted", content: "half a sen" } };
+	run.send({ type: "emit", frames: [{ type: "agent_start" }, message("a whole sentence")] });
+	await until("the text", () => host.record()?.report === "a whole sentence");
+	run.send({ type: "on-stop", frames: [half] });
+	await until("omp to be told", () => run.output().includes("on-stop-ready"));
+	run.child.stdin.end();
+	await run.done;
+	expect(host.record().report).toBe("a whole sentence");
 });

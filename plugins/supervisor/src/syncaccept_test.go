@@ -132,3 +132,55 @@ func TestAPromptOmpAcceptedUnheardIsNotSentAgain(t *testing.T) {
 		e.final(job)
 	})
 }
+
+// omp answers a prompt before it stores it. One that is cut off in between has not taken it.
+func TestAPromptOmpAcceptedAndNeverStoredIsSentAgain(t *testing.T) {
+	const task = "[write kept.txt]"
+	for name, start := range map[string]func(e reconnectEnv) *Job{
+		"first start": func(e reconnectEnv) *Job {
+			e.lateAnswerNext()
+			return e.run(task)
+		},
+		"continuation": func(e reconnectEnv) *Job {
+			first := e.run("[write first.txt]")
+			e.final(first)
+			e.lateAnswerNext()
+			res, out := callTool(e.t, handleSteer, map[string]any{"job_id": first.ID, "text": task})
+			if res.IsError {
+				e.t.Fatalf("steer: %v", out)
+			}
+			return e.job(out)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newReconnectEnv(t)
+			e.flag("unstored")
+			job := e.restartUnheard(start(e))
+			e.final(job)
+			var sent []string
+			for _, prompt := range e.prompts() {
+				if strings.Contains(prompt["text"], task) {
+					sent = append(sent, prompt["text"])
+				}
+			}
+			if len(sent) != 1 || !strings.Contains(sent[0], syncRepeatedLine) {
+				t.Fatalf("the task reached omp as %q of %v", sent, e.prompts())
+			}
+		})
+	}
+}
+
+func TestOnlyItsOwnMessageSaysThePromptIsTaken(t *testing.T) {
+	job := &Job{Steerable: true, Sync: &jobSync{Unsent: "prefix\n\nthe task"}}
+	child := &rpcChild{job: job, pending: map[string]chan rpcFrame{}, initialPromptID: "sup-1", initialPrompt: "prefix\n\nthe task"}
+	succeeded := true
+	child.handleFrame(rpcFrame{Type: "response", ID: "sup-1", Command: "prompt", Success: &succeeded})
+	child.handleFrame(teamTestFrame("user", "another message"))
+	if job.Sync.Unsent == "" {
+		t.Fatal("the prompt counts as taken before omp has it")
+	}
+	child.handleFrame(teamTestFrame("user", "prefix\n\nthe task"))
+	if job.Sync.Unsent != "" {
+		t.Fatal("the prompt is in the session and counts as not taken")
+	}
+}

@@ -75,6 +75,8 @@ function act(text, id) {
     fs.writeFileSync(path.join(sessions, "2000_" + session + ".jsonl"), "");
   }
   if (asked && flag("broke")) return refuse(id);
+  send({ type: "message_start", message: { role: "user", content: [{ type: "text", text }] } });
+  send({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
   send({ type: "agent_start" });
   streaming = true;
   for (const match of text.matchAll(/\[write ([\w.-]+)\]/g)) fs.writeFileSync(match[1], match[1] + "\n");
@@ -227,20 +229,27 @@ func newReconnectEnv(t *testing.T) reconnectEnv {
 }
 
 // lateAnswer makes a fake omp answer a prompt only once the flag file is gone, and then do nothing
-// with it, so that its turn is still open.
+// with it, so that its turn is still open. With the unstored flag omp is as when it is cut off between
+// its answer and storing the prompt.
 const lateAnswer = `const late = path.join(os.homedir(), "late-answer");
   if (command.type === "prompt" && !command.streamingBehavior && fs.existsSync(late)) {
     fs.writeFileSync(late + "-waiting", "");
     const wait = setInterval(() => {
       if (fs.existsSync(late)) return;
       clearInterval(wait);
-      fs.appendFileSync(path.join(os.homedir(), "prompts.jsonl"), JSON.stringify({ cwd: process.cwd(), text: command.message }) + "\n");
+      const unstored = fs.existsSync(path.join(os.homedir(), "unstored"));
+      if (!unstored) fs.appendFileSync(path.join(os.homedir(), "prompts.jsonl"), JSON.stringify({ cwd: process.cwd(), text: command.message }) + "\n");
       const id = (argv.includes("-r") ? argv[argv.indexOf("-r") + 1] : argv.includes("--session-id") ? argv[argv.indexOf("--session-id") + 1] : "fake-session-1");
       const dir = path.join(os.homedir(), ".omp", "agent", "sessions", "fake");
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, "2000_" + id + ".jsonl"), "");
       send(response);
       send({ type: "agent_start" });
+      if (!unstored) {
+        const message = { role: "user", content: [{ type: "text", text: command.message }] };
+        send({ type: "message_start", message });
+        send({ type: "message_end", message });
+      }
     }, 5);
     return;
   }

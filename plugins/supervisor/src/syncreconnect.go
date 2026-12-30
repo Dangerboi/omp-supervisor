@@ -17,7 +17,9 @@ import (
 )
 
 const (
-	maxSyncResumes = 3
+	// syncRepeatedLine heads a prompt that omp took and may not have stored.
+	syncRepeatedLine = "This message was sent before and may already be in the session. If it is, do not do twice what it asks."
+	maxSyncResumes   = 3
 
 	syncResumePrompt = "The connection to this machine was lost while you were working, and you have been resumed in the same session. The last command may have half run, so check what took effect before you run it again. Send a message to any subagent that was interrupted so that it continues. Do not redo work that is already finished."
 
@@ -299,6 +301,9 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 		spec.Prompt = syncResumePrompt
 		if st.Unsent != "" {
 			spec.Prompt = strings.TrimPrefix(st.Unsent, syncPromptPrefix+"\n\n")
+			if state.LaunchID == st.LaunchID && state.PromptAccepted && !strings.HasPrefix(spec.Prompt, syncRepeatedLine) {
+				spec.Prompt = syncRepeatedLine + "\n\n" + spec.Prompt
+			}
 			// A repair's prompt is the hub's own, not the message the job was started with.
 			if !repairing {
 				spec.Source = j.Source

@@ -125,7 +125,7 @@ type jobSync struct {
 	Resume string `json:"resume,omitempty"`
 	// PickID marks a host whose omp takes a session id the hub picks.
 	PickID bool `json:"pick_id,omitempty"`
-	// Unsent is the prompt of the current launch until omp acknowledges it.
+	// Unsent is the prompt of the current launch until omp has it in the session.
 	Unsent string `json:"unsent,omitempty"`
 	// HostLive marks that the host may still run this job's omp or command: it is stopped before collecting.
 	HostLive bool `json:"host_live,omitempty"`

@@ -394,6 +394,26 @@ func (c *rpcChild) noteAsked(message rpcMessage) {
 	}
 }
 
+// noteTaken records that omp has the launch's prompt in the session: its own message of it has passed.
+// The answer to the prompt comes before omp stores it, and a cut in between loses it.
+func (c *rpcChild) noteTaken(message rpcMessage) {
+	c.mu.Lock()
+	prompt := strings.TrimSpace(c.initialPrompt)
+	c.mu.Unlock()
+	if prompt == "" || !strings.Contains(userText(message.Content), prompt) {
+		return
+	}
+	c.job.mu.Lock()
+	taken := c.job.Sync != nil && c.job.Sync.Unsent != ""
+	if taken {
+		c.job.Sync.Unsent = ""
+	}
+	c.job.mu.Unlock()
+	if taken && c.store != nil {
+		c.store.save(c.job)
+	}
+}
+
 // noteReplied marks that what was asked so far has had a reply.
 func (c *rpcChild) noteReplied() {
 	c.mu.Lock()
@@ -416,17 +436,29 @@ func (j *Job) takeRecordLocked(state hostRun) {
 	if state.LaunchID != j.Sync.LaunchID {
 		return
 	}
-	// The host knows better than a hub that went before it saved the answer to its prompt.
+	// The host knows better than a hub that went before it heard of its prompt.
 	if state.PromptAccepted {
-		j.Sync.Unsent, j.Sync.busySince = "", time.Time{}
+		j.Sync.busySince = time.Time{}
 	}
-	if state.Report != "" && !j.reportPinned {
-		j.Report = sanitizeSecretString(state.Report)
+	if state.PromptTaken {
+		j.Sync.Unsent = ""
 	}
-	if state.Added != "" {
-		j.Added = sanitizeSecretString(state.Added)
+	if report := sanitizeSecretString(state.Report); report != "" && !j.reportPinned && !cutCopy(j.Report, report) {
+		j.Report = report
+	}
+	if added := sanitizeSecretString(state.Added); added != "" && !cutCopy(j.Added, added) {
+		j.Added = added
 	}
 	j.TurnAdded = state.AddedTurn
+}
+
+// recordTextLimit is the length the launcher cuts a text in its record to, WATCH_TEXT_LIMIT there.
+const recordTextLimit = 64 << 10
+
+// cutCopy reports that the host's record holds only the start of full.
+func cutCopy(full, record string) bool {
+	// A cut through a pair of UTF-16 units leaves a replacement character.
+	return len(record) >= recordTextLimit && strings.HasPrefix(sanitizeSecretString(full), strings.TrimRight(record, "\uFFFD"))
 }
 
 // lastSaidLocked is what the last turn left, such as why it failed.

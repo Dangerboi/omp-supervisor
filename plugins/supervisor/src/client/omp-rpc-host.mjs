@@ -2231,19 +2231,19 @@ export function runState(jobId, home = os.homedir()) {
     const record = HOST_ID.test(jobId) ? readMarker(runRecord(paths, jobId)) : undefined;
     if (!record?.token)
         return { state: "unknown" };
-    const { token, launch_id, session_id, prompt_accepted, report, added, added_turn, stop_reason, error, code, forked, exit_code } = record;
+    const { token, launch_id, session_id, prompt_accepted, prompt_taken, report, added, added_turn, stop_reason, error, code, forked, exit_code } = record;
     const alive = () => {
         const { owner } = lastOwner(paths, jobId);
         return owner?.token === token && ownerAlive(owner);
     };
-    return { state: record.finished ? "finished" : alive() ? "running" : "stopped", launch_id, session_id, prompt_accepted, report, added, added_turn, stop_reason, error, code, forked, exit_code };
+    return { state: record.finished ? "finished" : alive() ? "running" : "stopped", launch_id, session_id, prompt_accepted, prompt_taken, report, added, added_turn, stop_reason, error, code, forked, exit_code };
 }
 const TEAM_ASIDE = /^\[Team message \S+ from (?!the session that started you)/;
 function assistantText(message) {
     return messageText(message.content).slice(0, WATCH_TEXT_LIMIT);
 }
 // Follows omp's frames as they pass and keeps the session id and the last finished turn in the record.
-function frameWatcher(record, save, stopping, finished) {
+function frameWatcher(record, save, stopping, finished, prompt) {
     let parts = [], size = 0, skipping = false, endChunk = "", report = "", stopReason = "", failure = "", added = "", asked = false, resuming = record.added_turn;
     // Written before the frame is passed on, so the record never holds less than the hub heard, also
     // when this launcher is killed before the turn ends.
@@ -2255,6 +2255,11 @@ function frameWatcher(record, save, stopping, finished) {
         // One reply to a message of another job or of the hub and to a prompt together is the report. A
         // launch that resumes an added turn goes on with it, whatever its prompt says.
         if (message?.role === "user") {
+            // omp answers a prompt before it stores it, so only its own message says the session has it.
+            if (!record.prompt_taken && prompt() && messageText(message.content).includes(prompt())) {
+                record.prompt_taken = true;
+                keep();
+            }
             if (resuming)
                 resuming = false;
             else {
@@ -2268,7 +2273,8 @@ function frameWatcher(record, save, stopping, finished) {
         if (message?.role !== "assistant")
             return;
         asked = false;
-        const text = assistantText(message);
+        // What omp had of a sentence when this launcher stopped it is not what it said.
+        const text = message.stopReason === "aborted" && stopping() ? "" : assistantText(message);
         if (!record.added_turn)
             report = text || report;
         else if (!last) // the last message of a run may be the task's own
@@ -2317,7 +2323,7 @@ function frameWatcher(record, save, stopping, finished) {
                 record.session_id = id;
                 save();
             }
-            // Saved before the hub can hear it: one that is killed then does not send the prompt again.
+            // Saved before the hub can hear it, so a resume knows that omp may have the prompt already.
             if (frame.command === "prompt" && frame.success === true && frame.id === record.prompt_id) {
                 record.prompt_accepted = true;
                 save();
@@ -2517,7 +2523,8 @@ function newRun(file, held, sessionId, addedTurn, stopping, end) {
     let lost = false, stall, closed, emit;
     // Output that was given up shows the hub a lost connection once this launcher ends. It ends as soon as
     // the turn is done and recorded, or when the hub reads again, which stops omp as a reconnect would.
-    const watch = frameWatcher(record, save, stopping, () => lost && end());
+    let prompt = "";
+    const watch = frameWatcher(record, save, stopping, () => lost && end(), () => prompt);
     const attach = (child, secret, screen) => {
         const masked = secret ? redaction(secret) : undefined;
         const frames = masked?.frames(), errors = masked?.text();
@@ -2593,8 +2600,10 @@ function newRun(file, held, sessionId, addedTurn, stopping, end) {
             return;
         try {
             const command = JSON.parse(line);
-            if (command.type === "prompt")
+            if (command.type === "prompt") {
                 record.prompt_id = command.id;
+                prompt = String(command.message ?? "").trim();
+            }
         }
         catch { }
     };

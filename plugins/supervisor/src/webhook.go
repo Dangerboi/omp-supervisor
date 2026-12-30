@@ -118,7 +118,7 @@ func truncateRunes(s string, max int) string {
 func completionSummary(id, status, reason, title, report string) string {
 	body := strings.TrimSpace(report)
 	if body == "" {
-		body = strings.TrimSpace(title)
+		body = truncateRunes(strings.TrimSpace(title), completionAgentReportRunes)
 	}
 	if body == "" {
 		body = "(no report)"

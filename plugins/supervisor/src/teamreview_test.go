@@ -639,8 +639,13 @@ func TestTeamAReportSaidUnheardBeforeACutOffAnswerSurvives(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.until("the answer's turn", func() bool { return len(e.records("taken.jsonl")) == 1 })
-	// The launcher saves its record on reading the frame, and nothing tells the test when it has.
-	time.Sleep(500 * time.Millisecond)
+	e.until("the host to record the answer's turn", func() bool {
+		records, _ := filepath.Glob(filepath.Join(e.host.Home, ".omp", "supervisor-host", "jobs", "*.run.json"))
+		return slices.ContainsFunc(records, func(file string) bool {
+			data, _ := os.ReadFile(file)
+			return strings.Contains(string(data), `"added_turn":true`)
+		})
+	})
 	e.until("the resume", func() bool { return e.started("two") == 2 })
 	e.flag("end-two")
 	report, _ := e.final(two)["report"].(string)
@@ -678,5 +683,34 @@ func TestTeamAFailureInAnAddedTurnIsWhatIsQuoted(t *testing.T) {
 	}
 	if err := (&JobStore{}).readProposal(context.Background(), failed()); err == nil || !strings.Contains(err.Error(), "the provider fell over") {
 		t.Errorf("proposal: %v", err)
+	}
+}
+
+func TestTeamACutCopyNeverReplacesItsText(t *testing.T) {
+	long := strings.Repeat("r", 70<<10)
+	cut := long[:64<<10]
+	job := &Job{Report: long, Added: long, Sync: &jobSync{}}
+	job.takeRecordLocked(hostRun{Report: cut, Added: cut})
+	if job.Report != long || job.Added != long {
+		t.Fatalf("%d and %d characters are left", len(job.Report), len(job.Added))
+	}
+	// A shorter text that only begins alike is newer.
+	job.takeRecordLocked(hostRun{Report: "rr", Added: "rr"})
+	if job.Report != "rr" || job.Added != "rr" {
+		t.Fatalf("report = %.20q", job.Report)
+	}
+}
+
+func TestTeamACompletionNoticeCutsATitleInPlaceOfTheReport(t *testing.T) {
+	title := strings.Repeat("t", 3*completionAgentReportRunes)
+	if text := completionAgentText(&Job{ID: "sub_t", Status: "done", Title: title}, "e1"); strings.Count(text, "t") > len(title)+completionAgentReportRunes+200 {
+		t.Fatalf("%d characters", len(text))
+	}
+}
+
+func TestTeamAReportReadsAsBeforeWhileARepairHasSaidNothing(t *testing.T) {
+	job := &Job{Steerable: true, Sync: &jobSync{Landing: &landState{State: landRepairing}, Repair: &repairRecord{Report: "report", Added: "addition"}}}
+	if report, _ := job.getReport(100); report != "report\n\n"+teamAddedLine+"\naddition" {
+		t.Fatalf("report = %q", report)
 	}
 }

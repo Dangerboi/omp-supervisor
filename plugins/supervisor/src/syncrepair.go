@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -107,6 +108,11 @@ func (r *repairRecord) buildsOn(ctx context.Context, root, commit string) (bool,
 	return isAncestor(ctx, root, r.Commit, commit)
 }
 
+// saidOr is report and added, with what the job had before the repair where nothing was said since.
+func (r *repairRecord) saidOr(report, added string) (string, string) {
+	return cmp.Or(report, r.Report), cmp.Or(added, r.Added)
+}
+
 // closeRepairLocked is the one place a repair stops being open: a turn that ended well was
 // collected. built says its work builds on the repair's commit.
 func (j *Job) closeRepairLocked(built bool) bool {
@@ -129,6 +135,7 @@ func (j *Job) closeRepairLocked(built bool) bool {
 		next.Before = &undecidedFiles{next.Commit, next.Undecided}
 		j.Sync.FrameBase = next.Frame
 	}
+	j.Report, j.Added = next.saidOr(j.Report, j.Added)
 	j.Sync.Repair = &next
 	return true
 }
@@ -421,8 +428,8 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	cur.Unsent = syncPromptPrefix + "\n\n" + repairPrompt(cur.Branch, cur.Check, f, handover.Try, limit)
 	cur.Resumes, cur.Attempts, cur.LastError, cur.HostLive = 0, 0, hostNote{}, false
 	j.EndTime, j.reportPinned = time.Time{}, false
-	// Only what the author says from here on answers this repair.
-	j.Added, j.TurnAdded = "", false
+	// Only what the author says from here on answers this repair; next holds what was said before.
+	j.Report, j.Added, j.TurnAdded = "", "", false
 	log.Printf("job %s: repair %d of %d on %s: %s", j.ID, handover.Try, limit, machine, l.Reason.Text)
 	s.armDeadlineLocked(j)
 	s.resumeLocked(j)
@@ -462,7 +469,9 @@ func (j *Job) endRepairLocked() {
 		*end = syncEnd{Status: "done"}
 		j.deadlineMessage = ""
 	}
-	if !r.Done {
+	if r.Done {
+		j.Report, j.Added = r.saidOr(j.Report, j.Added)
+	} else {
 		j.Added = r.Added
 		if r.Report != "" {
 			j.Report = r.Report

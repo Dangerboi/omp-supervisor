@@ -35,6 +35,8 @@ const refuse = id => send({ type: "prompt_result", id, agentInvoked: true, statu
   error: { message: "Cost limit reached: $5.00 spent of $5.00", retryable: false, code: "cost_cap" } });
 function act(text, id) {
   fs.appendFileSync(path.join(os.homedir(), "prompts.jsonl"), JSON.stringify({ cwd: process.cwd(), text }) + "\n");
+  send({ type: "message_start", message: { role: "user", content: [{ type: "text", text }] } });
+  send({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
   send({ type: "agent_start" });
   streaming = true;
   for (const match of text.matchAll(/\[write ([\w.-]+)\]/g)) fs.writeFileSync(match[1], match[1] + "\n");

@@ -13,11 +13,13 @@ import (
 // repairHook makes the stand-in omp run ~/repair.sh in its checkout when it is asked to repair, or
 // resumed. The script's exit code says how the turn ends: 9 never, 8 by the cost limit, 7 by an error.
 const repairHook = `streaming = true;
+  if (text.includes("[keep]")) { streaming = false; say("KEEP AS GIVEN: data.bin"); return end(); }
   if (text.includes("could not be landed") || text.includes("could not be applied") || text.includes("you have been resumed")) {
     const run = require("child_process").spawnSync("sh", [path.join(os.homedir(), "repair.sh")], { stdio: "ignore" });
     const report = path.join(os.homedir(), "report.txt");
     const said = fs.existsSync(report) ? fs.readFileSync(report, "utf8") : "";
     if (run.status === 9) return;
+    if (run.status === 6) { streaming = false; return end(); }
     if (run.status === 8) { streaming = false; end(); return refuse(id); }
     if (run.status === 7) { streaming = false; say("", "error", said || "the model broke"); return end(); }
     if (said) { streaming = false; say(said); return end(); }
@@ -675,6 +677,49 @@ func TestALineSaidBeforeARepairConfirmsNothing(t *testing.T) {
 				t.Fatalf("added = %q", job.Added)
 			}
 		})
+	}
+}
+
+// A repair that says nothing confirms nothing, and what was said before it stays for the user.
+func TestASilentRepairConfirmsNothingAndLosesNothing(t *testing.T) {
+	e := newRepairEnv(t)
+	writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
+	writeRepoFile(t, e.repo, "data.bin", "one\n")
+	commitAll(t, e.repo, "start")
+	e.onRepair(`exit 6`)
+	job := e.heldJob("[write data.bin] [write new.txt]")
+	writeRepoFile(t, e.repo, "data.bin", "theirs\n")
+	theirs := commitAll(t, e.repo, "theirs")
+	if res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "finish [keep]"}); res.IsError {
+		t.Fatalf("steer: %v", out)
+	}
+	e.handed(job, 2, "data.bin")
+	if e.git("rev-parse", "main") != theirs {
+		t.Fatal("main moved")
+	}
+	if report, _ := job.getReport(1000); report != "KEEP AS GIVEN: data.bin" {
+		t.Fatalf("report = %q", report)
+	}
+}
+
+func TestARepairKeepsWhatWasAddedBeforeIt(t *testing.T) {
+	e := newRepairEnv(t)
+	writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
+	writeRepoFile(t, e.repo, "data.bin", "one\n")
+	commitAll(t, e.repo, "start")
+	e.hostFile("report.txt", "KEEP AS GIVEN: data.bin")
+	job := e.heldJob("[write data.bin] [write new.txt]")
+	job.mu.Lock()
+	job.Added = "the earlier addition"
+	job.mu.Unlock()
+	writeRepoFile(t, e.repo, "data.bin", "theirs\n")
+	commitAll(t, e.repo, "theirs")
+	e.release(job)
+	e.lands(job)
+	job.mu.RLock()
+	defer job.mu.RUnlock()
+	if job.Added != "the earlier addition" || job.Report != "KEEP AS GIVEN: data.bin" {
+		t.Fatalf("report = %q, added = %q", job.Report, job.Added)
 	}
 }
 

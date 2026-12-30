@@ -1024,6 +1024,10 @@ func (j *Job) getReport(maxChars int) (string, bool) {
 	logPath := j.LogPath
 	status := j.Status
 	finalText, added := j.Report, j.Added
+	// A repair under way has not replaced what was said before it until it says something.
+	if st := j.Sync; st != nil && st.Repair != nil && st.Landing != nil && st.Landing.State == landRepairing {
+		finalText, added = st.Repair.saidOr(finalText, added)
+	}
 	remote := j.Machine != "" && j.Machine != localMachineName()
 	rpc := j.Steerable
 	j.mu.RUnlock()

@@ -25,6 +25,7 @@ type rpcChild struct {
 	closed          bool
 	seq             int
 	initialPromptID string
+	initialPrompt   string
 	// prompted is closed once the initial prompt is on omp's stdin.
 	prompted                          chan struct{}
 	sends                             int
@@ -431,6 +432,7 @@ func (c *rpcChild) command(cmd map[string]any, timeout time.Duration, initialPro
 	cmd["id"] = id
 	if initialPrompt {
 		c.initialPromptID = id
+		c.initialPrompt, _ = cmd["message"].(string)
 	}
 	switch cmd["type"] {
 	case "prompt", "steer", "follow_up", "abort_and_prompt":
@@ -835,14 +837,10 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 		c.mu.Unlock()
 		if accepted {
 			c.job.mu.Lock()
-			accepted = c.job.Sync != nil && c.job.Sync.Unsent != ""
-			if accepted {
-				c.job.Sync.Unsent, c.job.Sync.busySince = "", time.Time{}
+			if c.job.Sync != nil {
+				c.job.Sync.busySince = time.Time{}
 			}
 			c.job.mu.Unlock()
-			if accepted && c.store != nil {
-				c.store.save(c.job)
-			}
 		}
 		if ch != nil {
 			ch <- frame
@@ -873,6 +871,7 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 			c.noteOutcome(message)
 			if frame.Type == "message_end" && message.Role == "user" {
 				c.noteAsked(message)
+				c.noteTaken(message)
 			}
 			if frame.Type == "message_end" && message.Role == "assistant" {
 				c.noteReplied()
