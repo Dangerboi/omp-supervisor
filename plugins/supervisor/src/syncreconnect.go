@@ -47,13 +47,6 @@ func newSessionID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
-// ompTakesSessionID reports whether a host's `omp --version` line names 19.4.2 or newer, the first
-// with --session-id. The launcher decides the same way.
-func ompTakesSessionID(version string) bool {
-	_, atLeast := ompAtLeast(version, [3]int{19, 4, 2})
-	return atLeast
-}
-
 // endCostCapLocked ends a synced job omp refuses to spend more on. omp itself keeps running.
 func (s *JobStore) endCostCapLocked(j *Job, message string) {
 	if j.Sync == nil || j.agentOverLocked() {

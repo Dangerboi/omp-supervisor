@@ -466,12 +466,3 @@ func (a *workerAttach) running() bool {
 	defer a.job.mu.RUnlock()
 	return !a.job.agentOverLocked()
 }
-
-// remoteConnectLimit is how long ssh gets to connect and set up a forward.
-func remoteConnectLimit(target *remoteMachine) time.Duration {
-	connect := 10 * time.Second
-	if target.ProxyCommand != "" || target.FactoryComputer != "" {
-		connect = 90 * time.Second
-	}
-	return connect + hostHelloTimeout
-}

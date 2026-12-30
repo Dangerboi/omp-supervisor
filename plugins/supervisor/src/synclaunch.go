@@ -351,7 +351,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Jo
 			Attached: spec.Sync.Attached,
 			Agent:    kept,
 			Access:   l.access,
-			PickID:   ompTakesSessionID(hello.Omp),
+			PickID:   hello.TakesSessionID,
 		},
 		syncRun:     syncRun{cancel: cancel, launched: launched},
 		syncOutcome: syncOutcome{Proposal: spec.Sync.propose, Warnings: warnings},

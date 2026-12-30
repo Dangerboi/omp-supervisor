@@ -114,7 +114,7 @@ type syncPlan struct {
 	Agent    *jobAgent `json:"agent,omitempty"`
 	// Access is what the job's models run on.
 	Access *modelAccess `json:"access,omitempty"`
-	// PickID marks a host whose omp takes a session id the hub picks.
+	// PickID marks a host whose omp takes a session id the hub picks, as its hello said.
 	PickID bool `json:"pick_id,omitempty"`
 	// Land is "branch" for work that must wait on its branch, "apply" for work that is written into
 	// the folder instead.

@@ -60,15 +60,24 @@ export function withoutParentSessionId(args) {
     const i = args.indexOf("--parent-session-id");
     return i < 0 ? args : [...args.slice(0, i), ...args.slice(i + 2)];
 }
-function ompAtLeast(binary, wanted) {
-    const run = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 10000, windowsHide: true });
-    const have = /^omp\/(\d+)\.(\d+)\.(\d+)/.exec(run.stdout ?? "");
+// The first omp with --session-id.
+const SESSION_ID_SINCE = [19, 4, 2];
+// Whether the `omp --version` text names wanted or newer, undefined when it names no version.
+function versionAtLeast(text, wanted) {
+    const have = /^omp\/(\d+)\.(\d+)\.(\d+)/.exec(text);
     if (!have)
-        throw new HostError("omp_version", `The version of omp on this host cannot be read: \`${binary} --version\` ${run.error?.message || `answered ${JSON.stringify((run.stdout ?? "").slice(0, 100))} with exit ${run.status ?? run.signal}`}.`);
+        return undefined;
     for (let i = 0; i < 3; i++)
         if (Number(have[i + 1]) !== wanted[i])
             return Number(have[i + 1]) > wanted[i];
     return true;
+}
+function ompAtLeast(binary, wanted) {
+    const run = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 10000, windowsHide: true });
+    const answer = versionAtLeast(run.stdout ?? "", wanted);
+    if (answer === undefined)
+        throw new HostError("omp_version", `The version of omp on this host cannot be read: \`${binary} --version\` ${run.error?.message || `answered ${JSON.stringify((run.stdout ?? "").slice(0, 100))} with exit ${run.status ?? run.signal}`}.`);
+    return answer;
 }
 function sessionFacts(binary, home, id, ownRunAlive) {
     const facts = { saved: Boolean(findSessionFile(path.join(home, ".omp", "agent", "sessions"), id)) };
@@ -1274,8 +1283,10 @@ const SYNC_OPS = {
             const run = spawnSync(command, args, { encoding: "utf8", timeout: 10000, windowsHide: true });
             return run.status === 0 ? run.stdout.trim().split("\n")[0].trim() : "";
         };
+        const omp = version(binary, ["--version"]);
         await sendReply({
-            type: "hello", protocol: HOST_PROTOCOL, platform: process.platform, tools, omp: version(binary, ["--version"]),
+            type: "hello", protocol: HOST_PROTOCOL, platform: process.platform, tools, omp,
+            takes_session_id: versionAtLeast(omp, SESSION_ID_SINCE) === true,
         });
     },
     async sync_have(request, { paths }) {
@@ -1645,7 +1656,7 @@ export async function runHost() {
                 options.args = withoutParentSessionId(options.args);
             }
             const at = options.args.indexOf("--session-id");
-            if (at >= 0 && !ompAtLeast(binary, [19, 4, 2]))
+            if (at >= 0 && !ompAtLeast(binary, SESSION_ID_SINCE))
                 options.args.splice(at, 2);
             else if (at >= 0)
                 run?.picked(input.session_id_new);
