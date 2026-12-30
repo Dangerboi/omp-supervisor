@@ -574,7 +574,7 @@ func (s *JobStore) deliverNote(j *Job, note, event string) {
 	case completionAgent(parent) != nil:
 		err := checkCompletionAgentPermission(parent, callerIdentity{Name: caller})
 		if err == nil {
-			_, err = deliverToAgent(parent, id, fmt.Sprintf("Supervisor job %s: %s", id, note), id+":"+event)
+			_, err = deliverToAgent(parent, id, namesShownTo(caller, fmt.Sprintf("Supervisor job %s: %s", id, note)), id+":"+event)
 		}
 		if err != nil {
 			log.Printf("job %s: its parent was not told: %v", id, err)

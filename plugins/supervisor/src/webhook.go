@@ -166,12 +166,13 @@ func buildCompletionPayload(job *Job) map[string]any {
 	sessionTitle := job.SessionTitle
 	model := job.Model
 	jobPrompt := job.Prompt
-	report := job.completionReportLocked()
+	report, caller := job.completionReportLocked(), job.Caller
 	sessionID := job.SessionID
 	cwd := job.CWD
 	start := job.StartTime
 	end := job.EndTime
 	job.mu.RUnlock()
+	title, sessionTitle, report = namesShownTo(caller, title), namesShownTo(caller, sessionTitle), namesShownTo(caller, report)
 
 	ask := completionAsk(id, status, reason, title, report)
 	payload := map[string]any{
@@ -476,7 +477,9 @@ func postCompletionWebhook(ctx context.Context, target GrokTarget, payload map[s
 func completionAgentText(job *Job, eventID string) string {
 	job.mu.RLock()
 	id, status, reason, title, report := job.ID, job.Status, job.terminationReasonLocked(), job.Title, job.completionReportLocked()
+	caller := job.Caller
 	job.mu.RUnlock()
+	report = namesShownTo(caller, report)
 	return completionSummary(id, status, reason, title, report, completionAgentReportRunes) +
 		"\n\nThis is completion notice " + eventID + " for a job you launched; result{job_id: \"" + id + "\"} has the full report. " + completionGuidance(reason)
 }

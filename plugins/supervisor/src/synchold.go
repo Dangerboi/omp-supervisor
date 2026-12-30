@@ -311,6 +311,19 @@ func hiddenHosts(ctx context.Context, caller callerIdentity, said string) (func(
 	return func(text string) string { return names.ReplaceAllLiteralString(text, "another host") }, nil
 }
 
+// namesShownTo is text the hub sends a caller of its own accord, without the names of hosts that
+// caller may not use. Without a readable policy the hub cannot tell which, so it sends none of it.
+func namesShownTo(caller, text string) string {
+	clean, err := hiddenHosts(context.Background(), callerIdentity{Name: caller}, "")
+	if err != nil {
+		return "(withheld: " + err.Error() + ")"
+	}
+	if clean == nil {
+		return text
+	}
+	return clean(text)
+}
+
 // cleanValue applies clean to every string of a decoded answer.
 func cleanValue(value any, clean func(string) string) any {
 	switch v := value.(type) {

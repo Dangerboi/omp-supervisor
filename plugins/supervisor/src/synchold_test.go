@@ -692,3 +692,18 @@ func TestPlacingSettingsOnABackendAreRefused(t *testing.T) {
 		t.Fatalf("run: %v", out)
 	}
 }
+
+func TestNoCompletionNoticeNamesAHiddenHost(t *testing.T) {
+	e := newHoldEnv(t)
+	e.addHost("jumpbox", map[string]any{"policy": hidden()})
+	job := &Job{ID: "sub_note", Status: "error", Report: "The synced job could not start: ssh: connect to host jumpbox port 22: refused"}
+	payload, err := json.Marshal(buildCompletionPayload(job))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for what, text := range map[string]string{"the webhook": string(payload), "the agent's notice": completionAgentText(job, "event")} {
+		if strings.Contains(text, "jumpbox") || !strings.Contains(text, "another host") {
+			t.Errorf("%s: %s", what, text)
+		}
+	}
+}
