@@ -257,12 +257,6 @@ func TestAHeldJobWaitsOutAGatewayThatCannotStart(t *testing.T) {
 	e.stillWaiting(job, logged, "gateway down")
 }
 
-func TestAHeldJobWaitsOutAGitLock(t *testing.T) {
-	if !waitsOn(&gitError{command: "update-ref", err: errors.New("exit status 128"), stderr: "fatal: Unable to create '/repo/.git/refs/x.lock': File exists."}) {
-		t.Error("a git lock ends a held job")
-	}
-}
-
 func TestAQuotaEndKeepsTheMachineOfWhatItQuotes(t *testing.T) {
 	hiddenEnv(t, "secretbox")
 	job := jobFrom(t, `{"id":"sub_quota","status":"running","machine":"secretbox"}`)

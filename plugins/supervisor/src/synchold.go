@@ -70,9 +70,7 @@ var errStillWaiting = errors.New("no host of this job can take it yet")
 func waitsOn(err error) bool {
 	var config configError
 	var hub hubFault
-	var git *gitError
-	return errors.Is(err, errStillWaiting) || hostMayAnswerLater(err) || errors.As(err, &config) || errors.As(err, &hub) ||
-		errors.As(err, &git) && strings.Contains(git.stderr, ".lock': File exists")
+	return errors.Is(err, errStillWaiting) || hostMayAnswerLater(err) || errors.As(err, &config) || errors.As(err, &hub)
 }
 
 // hubFault is something on this machine that may work at the next try.

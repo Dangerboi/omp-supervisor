@@ -152,13 +152,13 @@ func TestSetupOutputInTheReportIsBoundedAndSanitized(t *testing.T) {
 
 func TestSetupPastItsTimeLimitIsEnded(t *testing.T) {
 	e := newSyncEnv(t)
-	syncSetupLimit = 2 * time.Second
+	syncSetupLimit = 5 * time.Second
 	e.configure(map[string]any{"setup": `echo marker-of-the-output; sleep 600 & echo $! > "$HOME/child"; wait`})
 	job := e.run("x")
 	pid := e.hostPID("child")
 	result := e.final(job)
 	report, _ := result["report"].(string)
-	if result["status"] != "error" || !strings.Contains(report, "did not finish within 2s") || !strings.HasSuffix(report, "Last output:\nmarker-of-the-output") {
+	if result["status"] != "error" || !strings.Contains(report, "did not finish within 5s") || !strings.HasSuffix(report, "Last output:\nmarker-of-the-output") {
 		t.Fatalf("result: %v", result)
 	}
 	e.until("the grandchild to end", func() bool { return !isProcessAlive(pid) })
