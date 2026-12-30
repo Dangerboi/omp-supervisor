@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -37,6 +38,7 @@ type Schedule struct {
 	Status             string        `json:"status"`
 	ChildJobID         string        `json:"child_job_id"`
 	Error              string        `json:"error"`
+	ErrorFrom          string        `json:"error_from,omitempty"`
 	CreatedAt          time.Time     `json:"created_at"`
 	FiredAt            time.Time     `json:"fired_at"`
 
@@ -195,6 +197,10 @@ func (s *ScheduleStore) markFired(sch *Schedule, childJobID string, err error) {
 	if err != nil {
 		stored.Status = "failed"
 		stored.Error = err.Error()
+		var quoting hostFault
+		if errors.As(err, &quoting) {
+			stored.ErrorFrom = "unknown"
+		}
 	} else {
 		stored.Status = "started"
 		stored.ChildJobID = childJobID
@@ -513,7 +519,7 @@ func scheduleReceipt(stored *Schedule, targetStatus string, replay bool) (*mcp.C
 		resp["child_job_id"] = stored.ChildJobID
 	}
 	if stored.Error != "" {
-		resp["error"] = stored.Error
+		resp["error"] = viewFor(callerIdentity{Name: stored.Caller}).text(hostNote{stored.ErrorFrom, stored.Error})
 	}
 
 	jsonBytes, err := json.Marshal(resp)

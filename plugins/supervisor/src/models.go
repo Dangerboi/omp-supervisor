@@ -114,7 +114,7 @@ func remoteMachineModels(ctx context.Context, target *remoteMachine, catalog boo
 		if msg == "" {
 			msg = runErr.Error()
 		}
-		return machineModels{}, fmt.Errorf("model inventory failed: %s", sanitizeSecretString(msg))
+		return machineModels{}, hostSaid{fmt.Errorf("model inventory failed: %s", sanitizeSecretString(msg))}
 	}
 	return machineModels{}, fmt.Errorf("the host's omp-rpc-host.mjs does not answer the models request; deploy the current client")
 }

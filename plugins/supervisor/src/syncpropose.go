@@ -53,7 +53,7 @@ type proposalState struct {
 	Setup  string    `json:"setup,omitempty"`
 	Check  string    `json:"check,omitempty"`
 	State  string    `json:"state,omitempty"`
-	Reason string    `json:"reason,omitempty"`
+	Reason hostNote  `json:"reason"`
 	At     time.Time `json:"at,omitempty"`
 }
 
@@ -410,7 +410,7 @@ func (s *JobStore) decideProposal(j *Job) {
 
 	j.mu.Lock()
 	p := j.Sync.Proposal
-	p.State, p.Reason, p.At = state, sanitizeSecretString(reason), time.Now()
+	p.State, p.Reason, p.At = state, hostNote{j.Machine, sanitizeSecretString(reason)}, time.Now()
 	id, machine, checkout, asked := j.ID, j.Machine, j.Sync.CheckoutID, p.For
 	j.mu.Unlock()
 	s.save(j)
@@ -438,7 +438,7 @@ type proposalVerdict struct{ error }
 // readProposal takes the commands from the job's result into its record.
 func (s *JobStore) readProposal(ctx context.Context, j *Job) error {
 	j.mu.RLock()
-	root, result, base, read, failed := j.Sync.Root, j.Sync.Result, j.Sync.Base, j.Sync.Proposal.Read, j.Sync.Error
+	root, result, base, read, failed := j.Sync.Root, j.Sync.Result, j.Sync.Base, j.Sync.Proposal.Read, j.Sync.Error.Text
 	status, report := j.Status, j.Report
 	unchanged := j.Sync.Changed != nil && !*j.Sync.Changed
 	j.mu.RUnlock()
@@ -667,8 +667,9 @@ func (s *JobStore) distrust(j *Job, st *jobSync, tipWhy string) bool {
 // tellParent keeps a note with the job and tells whoever launched it.
 func (s *JobStore) tellParent(j *Job, note, event string) {
 	j.mu.Lock()
-	j.Sync.Notice = strings.TrimSpace(j.Sync.Notice + "\n" + note)
-	j.Sync.Warnings = append(j.Sync.Warnings, note)
+	j.Sync.Notice = hostNote{j.Machine, strings.TrimSpace(j.Sync.Notice.Text + "\n" + note)}
+	j.Sync.addWarningsLocked(j.Machine, note)
+	about := hostNote{j.Machine, note}
 	j.mu.Unlock()
-	s.deliverNote(j, note, event)
+	s.deliverNote(j, about, event)
 }

@@ -100,25 +100,25 @@ type jobSync struct {
 	// CheckoutID is the job the host filed the checkout under: a continuation keeps the first job's.
 	CheckoutID string `json:"checkout_id"`
 	// The commands and env file the launch chose, which a continuation and a later check keep.
-	Setup        string   `json:"setup,omitempty"`
-	Check        string   `json:"check,omitempty"`
-	Platform     string   `json:"platform,omitempty"`
-	EnvFile      string   `json:"env_file,omitempty"`
-	Checkout     string   `json:"checkout,omitempty"`
-	Kind         string   `json:"kind,omitempty"`
-	HostCopy     string   `json:"host_copy,omitempty"`
-	Pending      *syncEnd `json:"pending,omitempty"`
-	Result       string   `json:"result,omitempty"`
-	ResultBranch string   `json:"result_branch,omitempty"`
-	Changed      *bool    `json:"changed,omitempty"`
-	Extras       int      `json:"extras,omitempty"`
-	Warnings     []string `json:"warnings,omitempty"`
-	Error        string   `json:"error,omitempty"`
+	Setup        string     `json:"setup,omitempty"`
+	Check        string     `json:"check,omitempty"`
+	Platform     string     `json:"platform,omitempty"`
+	EnvFile      string     `json:"env_file,omitempty"`
+	Checkout     string     `json:"checkout,omitempty"`
+	Kind         string     `json:"kind,omitempty"`
+	HostCopy     string     `json:"host_copy,omitempty"`
+	Pending      *syncEnd   `json:"pending,omitempty"`
+	Result       string     `json:"result,omitempty"`
+	ResultBranch string     `json:"result_branch,omitempty"`
+	Changed      *bool      `json:"changed,omitempty"`
+	Extras       int        `json:"extras,omitempty"`
+	Warnings     []hostNote `json:"warnings,omitempty"`
+	Error        hostNote   `json:"error"`
 	// Discard marks a job that never ran and still has a snapshot or host checkout to remove.
 	Discard bool `json:"discard,omitempty"`
 	// Attempts and LastError describe the current reconnect.
-	Attempts  int    `json:"attempts,omitempty"`
-	LastError string `json:"last_error,omitempty"`
+	Attempts  int      `json:"attempts,omitempty"`
+	LastError hostNote `json:"last_error"`
 	// Resumes counts the resumes since the agent last finished a tool step.
 	Resumes int `json:"resumes,omitempty"`
 	// Resume is the session the current omp was asked for; another id in its state means it forked.
@@ -160,13 +160,13 @@ type jobSync struct {
 	Removed  time.Time      `json:"removed,omitempty"`
 	Proposal *proposalState `json:"proposal,omitempty"`
 	// Notice is what the user has to be told besides the job's own report.
-	Notice string `json:"notice,omitempty"`
+	Notice hostNote `json:"notice"`
 	// CollectedLate marks work that came back after the job's end was reported.
 	CollectedLate bool `json:"collected_late,omitempty"`
 	// Removing is when a removal of the host's checkout began that is not known to have left it whole.
 	Removing time.Time `json:"removing,omitempty"`
 	// Kept says why the last removal of the checkout did not happen.
-	Kept string `json:"kept,omitempty"`
+	Kept hostNote `json:"kept"`
 
 	cancel   context.CancelFunc
 	launched chan struct{}
@@ -308,7 +308,7 @@ func (s *jobSync) copyLocked() jobSync {
 // repairingLocked reports the author at work on a repair, or about to be resumed for one.
 func (s *jobSync) repairingLocked() bool {
 	return s.Landing != nil && s.Landing.State == landRepairing &&
-		(s.Phase == syncWorking || s.Phase == syncReconnecting && s.LastError == "")
+		(s.Phase == syncWorking || s.Phase == syncReconnecting && s.LastError.Text == "")
 }
 
 func (j *Job) phaseLocked() string {
@@ -330,10 +330,15 @@ func (j *Job) syncViewLocked() map[string]any {
 	}
 	view := map[string]any{"host": j.Machine, "base": st.Base}
 	for key, value := range map[string]string{
-		"phase": st.Phase, "checkout": st.Checkout, "kind": st.Kind, "result": st.Result, "branch": st.ResultBranch, "error": st.Error, "kept": st.Kept,
+		"phase": st.Phase, "checkout": st.Checkout, "kind": st.Kind, "result": st.Result, "branch": st.ResultBranch,
 	} {
 		if value != "" {
 			view[key] = value
+		}
+	}
+	for key, note := range map[string]hostNote{"error": st.Error, "kept": st.Kept} {
+		if note.Text != "" {
+			view[key] = note
 		}
 	}
 	if st.Agent != nil {
@@ -341,7 +346,7 @@ func (j *Job) syncViewLocked() map[string]any {
 	}
 	if p := st.Proposal; p != nil && j.Status != "running" {
 		proposal := map[string]any{"state": firstNonEmpty(p.State, "checking")}
-		if p.Reason != "" {
+		if p.Reason.Text != "" {
 			proposal["reason"] = p.Reason
 		}
 		view["proposal"] = proposal
@@ -369,7 +374,7 @@ func (j *Job) syncViewLocked() map[string]any {
 				landed["hooks_changed"] = true
 			}
 		}
-		if l.Reason != "" {
+		if l.Reason.Text != "" {
 			landed["reason"] = l.Reason
 		}
 		if l.Partial != "" {
@@ -393,7 +398,7 @@ func (j *Job) syncViewLocked() map[string]any {
 		view["attempts"], view["last_error"] = st.Attempts, st.LastError
 	}
 	if len(st.Warnings) > 0 {
-		view["warnings"] = append([]string(nil), st.Warnings...)
+		view["warnings"] = slices.Clone(st.Warnings)
 	}
 	return view
 }
@@ -483,8 +488,10 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		ctx, cancelLaunch = context.WithTimeout(base, syncLaunchLimit)
 		defer cancelLaunch()
 	}
+	// started says that the job exists, or a held one has been taken up: the launch limit is over.
+	started := false
 	defer func() {
-		if err != nil && ctx.Err() != nil {
+		if err != nil && !started && ctx.Err() != nil {
 			err = fmt.Errorf("the launch did not finish within %s, so nothing was started: %w", syncLaunchLimit, err)
 		}
 	}()
@@ -554,7 +561,6 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	} else {
 		hello = &hostHello{}
 	}
-	started := false
 	defer func() {
 		if !started && lease != nil {
 			hubGateway().Revoke(job.ID)
@@ -590,12 +596,21 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		land = config.Land
 	}
 	var kept *jobAgent
-	warnings := append(snap.Warnings, modelWarnings...)
+	// The snapshot's warnings are about files here; the others name the host.
+	var warnings []hostNote
+	for _, text := range snap.Warnings {
+		warnings = append(warnings, hostNote{Text: text})
+	}
+	for _, text := range modelWarnings {
+		warnings = append(warnings, hostNote{spec.Machine, text})
+	}
 	if agent != nil {
 		if kept, err = saveAgent(agent, job.ID); err != nil {
 			return nil, err
 		}
-		warnings = append(warnings, agentWarnings(agent, spec.Machine, hello.Omp)...)
+		for _, text := range agentWarnings(agent, spec.Machine, hello.Omp) {
+			warnings = append(warnings, hostNote{spec.Machine, text})
+		}
 	}
 
 	prepareCtx, cancel := context.WithCancel(context.Background())
@@ -735,7 +750,7 @@ func (s *JobStore) prepareSync(ctx context.Context, j *Job, spec jobSpec, remote
 func (s *JobStore) settlePrepare(j *Job, err error) {
 	j.mu.Lock()
 	if err != nil && j.Status == "running" && j.Sync.Pending == nil {
-		j.Report = fmt.Sprintf("The synced job could not start on %s: %s", j.Machine, sanitizeSecretString(err.Error()))
+		j.hostReportLocked(fmt.Sprintf("The synced job could not start on %s: %s", j.Machine, sanitizeSecretString(err.Error())))
 		j.reportPinned = true
 		log.Printf("job %s: %s", j.ID, j.Report)
 		s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})
@@ -800,7 +815,7 @@ func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remot
 		// Its command runs on the host until the host's answer says otherwise, also across a restart.
 		j.Sync.Phase, j.Sync.HostLive = syncSetup, true
 	}
-	j.Sync.Warnings = append(j.Sync.Warnings, checkout.Warnings...)
+	j.Sync.addWarningsLocked(j.Machine, checkout.Warnings...)
 	j.CWD = checkout.CWD
 	j.mu.Unlock()
 	// Saved before anything runs: a restart from here on collects the checkout.
@@ -992,8 +1007,8 @@ func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string
 		if exit != nil {
 			end.ExitCode = exit.ExitCode()
 		}
-		if j.Report == "" {
-			j.Report = startupFailure
+		if j.Report == "" && startupFailure != "" {
+			j.hostReportLocked(startupFailure)
 		}
 	}
 	s.endSyncLocked(j, end)
@@ -1153,17 +1168,13 @@ func (s *JobStore) collectSync(j *Job) {
 		j.closeRepairLocked(result.built)
 		changed := result.changed || result.aside
 		j.Sync.Changed, j.Sync.Extras = &changed, result.extras
-		for _, warning := range result.warnings {
-			if !slices.Contains(j.Sync.Warnings, warning) {
-				j.Sync.Warnings = append(j.Sync.Warnings, warning)
-			}
-		}
+		j.Sync.addWarningsLocked(machine, result.warnings...)
 		j.Sync.SetupBase, j.Sync.Unfinished = result.setup, result.unfinished
 	}
 	if j.Status != "running" || j.Sync.Pending == nil {
 		// A second cancel already published the job. Say where the work is if it arrived anyway.
 		if err == nil {
-			j.Sync.Error = ""
+			j.Sync.Error = hostNote{}
 			j.collectedLateLocked()
 		}
 		j.mu.Unlock()
@@ -1174,8 +1185,8 @@ func (s *JobStore) collectSync(j *Job) {
 		return
 	}
 	if err != nil {
-		j.Sync.Error = fmt.Sprintf("The work could not be collected: %s. It is still on %s in %s.", sanitizeSecretString(err.Error()), machine, st.Checkout)
-		log.Printf("job %s: %s", j.ID, j.Sync.Error)
+		j.Sync.Error = hostNote{machine, fmt.Sprintf("The work could not be collected: %s. It is still on %s in %s.", sanitizeSecretString(err.Error()), machine, st.Checkout)}
+		log.Printf("job %s: %s", j.ID, j.Sync.Error.Text)
 	} else if j.Sync.Pending.Status == "done" && j.Sync.Land != "branch" {
 		if result.changed {
 			land := s.startLandingLocked(j)
@@ -1186,7 +1197,7 @@ func (s *JobStore) collectSync(j *Job) {
 		}
 		// After a repair the landing that asked for it says what happened.
 		if j.Sync.Landing == nil {
-			j.Sync.Landing = &landState{State: landWaiting, Reason: "the job changed nothing"}
+			j.Sync.Landing = &landState{State: landWaiting, Reason: hostNote{machine, "the job changed nothing"}}
 		}
 	}
 	j.settleSyncLocked()
@@ -1370,9 +1381,9 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 	}
 	if pending := j.Sync.Pending; pending != nil && pending.Status == "canceled" {
 		if landingNow {
-			j.Sync.Landing.State, j.Sync.Landing.Reason = landWaiting, landCanceledBy
+			j.Sync.Landing.State, j.Sync.Landing.Reason = landWaiting, hostNote{j.Machine, landCanceledBy}
 		} else {
-			j.Sync.Error = fmt.Sprintf("Canceled again before the work was collected. It is still on %s in %s.", j.Machine, j.Sync.Checkout)
+			j.Sync.Error = hostNote{j.Machine, fmt.Sprintf("Canceled again before the work was collected. It is still on %s in %s.", j.Machine, j.Sync.Checkout)}
 		}
 		cancel, child, monitor := j.Sync.cancel, j.rpc, j.monitorDone
 		live, machine, checkoutID, launchID := j.Sync.HostLive, j.Machine, j.Sync.CheckoutID, j.Sync.LaunchID

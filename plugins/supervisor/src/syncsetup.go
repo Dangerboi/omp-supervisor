@@ -304,7 +304,7 @@ func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, 
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if len(result.ChangedTracked) > 0 {
-		j.Sync.Warnings = append(j.Sync.Warnings, "Setup changed tracked files. That is committed before the agent starts and is not landed: "+strings.Join(result.ChangedTracked, ", "))
+		j.Sync.addWarningsLocked(j.Machine, "Setup changed tracked files. That is committed before the agent starts and is not landed: "+strings.Join(result.ChangedTracked, ", "))
 	}
 	// Only the host's own answer says that nothing of the command is left there.
 	if err == nil && (!timedOut || result.TimedOut) {
@@ -334,7 +334,7 @@ func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, 
 	if j.Status != "running" || j.Sync.Pending != nil {
 		return nil
 	}
-	j.Report = setupReport(fmt.Sprintf("Setup on %s %s, so omp was not started.", j.Machine, why), tail.String())
+	j.hostReportLocked(setupReport(fmt.Sprintf("Setup on %s %s, so omp was not started.", j.Machine, why), tail.String()))
 	j.reportPinned = true
 	log.Printf("job %s: setup on %s %s", j.ID, j.Machine, why)
 	s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})

@@ -640,7 +640,7 @@ func remoteSessionConversation(ctx context.Context, target *remoteMachine, sessi
 			continue
 		}
 		if reply.Error != "" {
-			return sessionSummary{}, nil, false, errors.New(sanitizeSecretString(reply.Error))
+			return sessionSummary{}, nil, false, hostSaid{errors.New(sanitizeSecretString(reply.Error))}
 		}
 		if !reply.Found {
 			return sessionSummary{}, nil, false, nil
@@ -660,7 +660,7 @@ func remoteSessionConversation(ctx context.Context, target *remoteMachine, sessi
 		if msg == "" {
 			msg = runErr.Error()
 		}
-		return sessionSummary{}, nil, false, errors.New(sanitizeSecretString(msg))
+		return sessionSummary{}, nil, false, hostSaid{errors.New(sanitizeSecretString(msg))}
 	}
 	return sessionSummary{}, nil, false, fmt.Errorf("its omp-rpc-host.mjs gave no session answer")
 }
@@ -695,7 +695,7 @@ func readSessionAnywhere(ctx context.Context, rawID, machine string, maxMessages
 	}
 	sum, msgs, found, err := remoteSessionConversation(ctx, &target, sessionID, maxMessages, maxChars)
 	if err != nil {
-		return machine, sessionSummary{}, nil, fmt.Errorf("session %s lives on machine %s (%s) and could not be read there: %v", sessionID, machine, via, err)
+		return machine, sessionSummary{}, nil, fmt.Errorf("session %s lives on machine %s (%s) and could not be read there: %w", sessionID, machine, via, err)
 	}
 	if !found {
 		return machine, sessionSummary{}, nil, fmt.Errorf("session %s was not found on machine %s (%s)", sessionID, machine, via)
@@ -746,7 +746,7 @@ func handleModels(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 		}
 	} else {
 		if inventoryErr != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("machine %s: %v", alias, inventoryErr)), nil
+			return toolError(ctx, fmt.Errorf("machine %s: %w", alias, inventoryErr)), nil
 		}
 		catalog = inventory.Catalog
 	}
@@ -755,7 +755,7 @@ func handleModels(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 		out["roles"] = inventory.Roles
 		out["fallback_chains"] = inventory.FallbackChains
 	} else {
-		out["roles_error"] = inventoryErr.Error()
+		out["roles_error"] = errorText(callerFrom(ctx), inventoryErr)
 	}
 	if query == "" && provider == "" {
 		out["providers"] = aggregateProviders(catalog)
@@ -804,7 +804,7 @@ func handleSession(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallT
 	}
 	host, sum, msgs, err := readSessionAnywhere(ctx, id, machine, maxMessages, maxChars)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	if err := checkMachineVisible(ctx, host); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil

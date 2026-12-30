@@ -1615,7 +1615,7 @@ func handleSteer(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	}
 	source, err := promptSourceArg(args)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	if args["sync"] != nil {
 		return mcp.NewToolResultError("steer takes no sync: a message to a synced job stays in its checkout. Drop sync"), nil
@@ -1626,7 +1626,7 @@ func handleSteer(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	}
 	mode, err := normalizeDeliveryMode(getStringArg(args, "mode", "steer"))
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 
 	if sender := strings.TrimSpace(getStringArg(args, "sender_session_id", "")); sender != "" {
@@ -1645,7 +1645,8 @@ func handleSteer(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	}
 	resp, err := steerJob(jobID, mode, text, source, callerFrom(ctx))
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
+	viewFor(callerFrom(ctx)).show(resp)
 	return jsonToolResult(resp)
 }

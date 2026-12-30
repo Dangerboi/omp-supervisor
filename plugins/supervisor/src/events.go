@@ -193,6 +193,7 @@ func handleEvents(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	job.addExecutionMetadataLocked(out)
 	captureError := job.CaptureError
 	job.mu.RUnlock()
+	viewFor(callerFrom(ctx)).show(out)
 	if !rpc || path == "" {
 		return mcp.NewToolResultError("job has no RPC event log"), nil
 	}

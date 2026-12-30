@@ -109,7 +109,7 @@ func (c *rpcChild) quotaWait() (time.Time, string) {
 // loseConnectionLocked puts a synced job whose omp may or may not still run into reconnecting.
 func (s *JobStore) loseConnectionLocked(j *Job, cause string) {
 	st := j.Sync
-	st.HostLive, st.Attempts, st.LastError = true, 0, cause
+	st.HostLive, st.Attempts, st.LastError = true, 0, hostNote{j.Machine, cause}
 	log.Printf("job %s: lost the connection to %s, reconnecting: %s", j.ID, j.Machine, cause)
 	s.resumeLocked(j)
 }
@@ -176,15 +176,15 @@ func (s *JobStore) reconnect(ctx context.Context, j *Job) {
 			j.mu.Unlock()
 			return
 		}
-		j.Sync.LastError = hostText(err.Error())
+		j.Sync.LastError = hostNote{machine, hostText(err.Error())}
 		var unreachable *hostUnreachable
 		switch {
 		case permanent:
-			s.endReconnectLocked(j, fmt.Sprintf("The connection to %s was lost and the job could not be resumed: %s.", machine, j.Sync.LastError))
+			s.endReconnectLocked(j, fmt.Sprintf("The connection to %s was lost and the job could not be resumed: %s.", machine, j.Sync.LastError.Text))
 		case time.Now().After(giveUp) && errors.As(err, &unreachable):
-			s.endReconnectLocked(j, fmt.Sprintf("The connection to %s was lost and did not come back within %s: %s.", machine, limit, j.Sync.LastError))
+			s.endReconnectLocked(j, fmt.Sprintf("The connection to %s was lost and did not come back within %s: %s.", machine, limit, j.Sync.LastError.Text))
 		case time.Now().After(giveUp):
-			s.endReconnectLocked(j, fmt.Sprintf("The connection to %s was lost and the job could not be resumed within %s: %s.", machine, limit, j.Sync.LastError))
+			s.endReconnectLocked(j, fmt.Sprintf("The connection to %s was lost and the job could not be resumed within %s: %s.", machine, limit, j.Sync.LastError.Text))
 		default:
 			log.Printf("job %s: reconnecting to %s: %v", j.ID, machine, err)
 			j.mu.Unlock()
@@ -200,7 +200,8 @@ func (s *JobStore) endReconnectLocked(j *Job, report string) {
 	if j.Report != "" {
 		report += "\n\nLast output:\n" + j.Report
 	}
-	j.Report, j.reportPinned = report, true
+	j.hostReportLocked(report)
+	j.reportPinned = true
 	s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: -1})
 }
 

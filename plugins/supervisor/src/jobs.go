@@ -117,7 +117,9 @@ func handleJobs(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 	page := globalStore.retainedJobs(int(limit), offset)
 
 	scope := idempotencyScope(callerFrom(ctx))
+	view := viewFor(callerFrom(ctx))
 	for i := range page.Jobs {
+		view.show(page.Jobs[i].Sync)
 		if page.Jobs[i].idempotencyScope != scope {
 			page.Jobs[i].IdempotencyKey = ""
 		}

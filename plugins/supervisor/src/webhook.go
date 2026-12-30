@@ -166,13 +166,13 @@ func buildCompletionPayload(job *Job) map[string]any {
 	sessionTitle := job.SessionTitle
 	model := job.Model
 	jobPrompt := job.Prompt
-	report, caller := job.completionReportLocked(), job.Caller
+	parts, caller := job.completionReportLocked(), job.Caller
 	sessionID := job.SessionID
 	cwd := job.CWD
 	start := job.StartTime
 	end := job.EndTime
 	job.mu.RUnlock()
-	title, sessionTitle, report = namesShownTo(caller, title), namesShownTo(caller, sessionTitle), namesShownTo(caller, report)
+	report := viewFor(callerIdentity{Name: caller}).joined(parts)
 
 	ask := completionAsk(id, status, reason, title, report)
 	payload := map[string]any{
@@ -476,23 +476,32 @@ func postCompletionWebhook(ctx context.Context, target GrokTarget, payload map[s
 
 func completionAgentText(job *Job, eventID string) string {
 	job.mu.RLock()
-	id, status, reason, title, report := job.ID, job.Status, job.terminationReasonLocked(), job.Title, job.completionReportLocked()
+	id, status, reason, title, parts := job.ID, job.Status, job.terminationReasonLocked(), job.Title, job.completionReportLocked()
 	caller := job.Caller
 	job.mu.RUnlock()
-	report = namesShownTo(caller, report)
+	report := viewFor(callerIdentity{Name: caller}).joined(parts)
 	return completionSummary(id, status, reason, title, report, completionAgentReportRunes) +
 		"\n\nThis is completion notice " + eventID + " for a job you launched; result{job_id: \"" + id + "\"} has the full report. " + completionGuidance(reason)
 }
 
-func (j *Job) completionReportLocked() string {
-	report := j.Report
-	if j.Sync != nil && j.Sync.Notice != "" {
-		report = j.Sync.Notice + "\n\n" + report
+// completionReportLocked is what a completion notice reports, the parts a host had words in marked.
+func (j *Job) completionReportLocked() []hostNote {
+	parts := []hostNote{{Machine: j.ReportFrom, Text: j.Report}}
+	if j.Sync != nil && j.Sync.Notice.Text != "" {
+		parts = append([]hostNote{j.Sync.Notice}, parts...)
 	}
 	if note := j.lateNoteLocked(); note != "" {
-		return note + "\n\n" + report
+		parts = append([]hostNote{{Text: note}}, parts...)
 	}
-	return report
+	return parts
+}
+
+func (v *hostView) joined(parts []hostNote) string {
+	texts := make([]string, len(parts))
+	for i, part := range parts {
+		texts[i] = v.text(part)
+	}
+	return strings.Join(texts, "\n\n")
 }
 
 func deliverCompletionToAgent(target string, job *Job, eventID string) (string, error) {

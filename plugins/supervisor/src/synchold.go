@@ -1,25 +1,19 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"maps"
-	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/mark3labs/mcp-go/server"
 )
 
 // syncWaiting is the phase of a job held until a host answers.
@@ -85,12 +79,20 @@ func (r *heldRelease) snapshot() *repoSnapshot {
 // errStillWaiting says that no host of a held job can take it yet.
 var errStillWaiting = errors.New("no host of this job can take it yet")
 
-// waitsOn reports an error that leaves a held job waiting: its host is away or busy, or a file of
-// the user's cannot be read right now.
+// waitsOn reports an error that leaves a held job waiting: its host is away or busy, a file of the
+// user's cannot be read right now, or this machine's gateway or a git lock is in the way.
 func waitsOn(err error) bool {
 	var config configError
-	return errors.Is(err, errStillWaiting) || hostMayAnswerLater(err) || errors.As(err, &config)
+	var hub hubFault
+	var git *gitError
+	return errors.Is(err, errStillWaiting) || hostMayAnswerLater(err) || errors.As(err, &config) || errors.As(err, &hub) ||
+		errors.As(err, &git) && strings.Contains(git.stderr, ".lock': File exists")
 }
+
+// hubFault is something on this machine that may work at the next try.
+type hubFault struct{ error }
+
+func (f hubFault) Unwrap() error { return f.error }
 
 // configError is a file of the user's that cannot be read or does not parse.
 type configError struct{ error }
@@ -186,199 +188,6 @@ func (h *sessionHosts) wake() <-chan struct{} {
 // canAnswer reports a launch whose caller says what to do about a host that does not answer.
 func (spec jobSpec) canAnswer() bool {
 	return (spec.HostDown == hostDownAsk || spec.HostDown == hostDownSkip) && spec.RootSessionID != ""
-}
-
-type sshResolved struct {
-	hostname string
-	jumps    []string
-	at       time.Time
-}
-
-// sshResolutions caches what ssh makes of a destination, which answering would else ask for again
-// and again.
-var sshResolutions sync.Map
-
-// hostPart is the host of a "user@host:port" destination.
-func hostPart(destination string) string {
-	destination = destination[strings.LastIndexByte(destination, '@')+1:]
-	if host, _, err := net.SplitHostPort(destination); err == nil {
-		return host
-	}
-	return destination
-}
-
-// sshResolve asks ssh which host name it connects to for a machine, and which it jumps through.
-func sshResolve(ctx context.Context, target *remoteMachine) sshResolved {
-	args, err := remoteSSHArgs(target)
-	if err != nil {
-		return sshResolved{}
-	}
-	key := strings.Join(args, "\x00")
-	if cached, ok := sshResolutions.Load(key); ok && time.Since(cached.(sshResolved).at) < hostToolsTTL {
-		return cached.(sshResolved)
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	config, err := exec.CommandContext(ctx, "ssh", append([]string{"-G"}, args...)...).Output()
-	if err != nil {
-		return sshResolved{}
-	}
-	found := sshResolved{at: time.Now()}
-	for _, line := range strings.Split(string(config), "\n") {
-		name, value, _ := strings.Cut(strings.TrimSpace(line), " ")
-		switch {
-		case name == "hostname":
-			found.hostname = value
-		case name == "proxyjump" && value != "none":
-			for _, jump := range strings.Split(value, ",") {
-				found.jumps = append(found.jumps, hostPart(jump))
-			}
-		}
-	}
-	sshResolutions.Store(key, found)
-	return found
-}
-
-// hostVia names the hosts a machine is reached through: its "via", else what ssh would jump
-// through.
-func hostVia(ctx context.Context, target *remoteMachine) []string {
-	if target.Via != "" {
-		return []string{target.Via}
-	}
-	return sshResolve(ctx, target).jumps
-}
-
-// hostNames are the names of a machine itself: its alias, the host of its destination, and what ssh
-// resolves that to.
-func hostNames(ctx context.Context, alias string, target *remoteMachine) []string {
-	names := []string{alias, target.SSHHost, hostPart(target.SSHHost)}
-	if target.SSHHost != "" {
-		names = append(names, sshResolve(ctx, target).hostname)
-	}
-	return slices.DeleteFunc(names, func(name string) bool { return len(name) < 2 })
-}
-
-// hiddenHosts returns what takes the names of the machines the caller may not use out of a text, or
-// nil when there is no such name. A name that a machine the caller may use shares stays.
-// said is the machine the call itself named, which is no news to the caller.
-func hiddenHosts(ctx context.Context, caller callerIdentity, said string) (func(string) string, error) {
-	targets, err := loadRemoteMachines()
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	visible, err := seenBy(caller, targets)
-	if err != nil {
-		return nil, err
-	}
-	if !slices.ContainsFunc(slices.Collect(maps.Keys(targets)), func(alias string) bool { return !visible(alias) }) {
-		return nil, nil
-	}
-	// A host in between is hidden with the machine that names it, unless one the caller may use goes
-	// through it too.
-	own, via, shownOwn, shownVia := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
-	for alias, target := range targets {
-		names, jumps := own, via
-		if visible(alias) {
-			names, jumps = shownOwn, shownVia
-		}
-		for _, name := range hostNames(ctx, alias, &target) {
-			names[name] = true
-		}
-		if jump := hostPart(target.Via); len(jump) > 1 {
-			jumps[jump] = true
-		}
-	}
-	for name := range via {
-		if !shownVia[name] {
-			own[name] = true
-		}
-	}
-	var patterns []string
-	for name := range own {
-		if !shownOwn[name] && name != said {
-			patterns = append(patterns, regexp.QuoteMeta(name))
-		}
-	}
-	if len(patterns) == 0 {
-		return nil, nil
-	}
-	// The longest first, so that no name is cut by a shorter one inside it.
-	slices.SortFunc(patterns, func(a, b string) int { return cmp.Or(len(b)-len(a), strings.Compare(a, b)) })
-	names := regexp.MustCompile(`\b(?:` + strings.Join(patterns, "|") + `)\b`)
-	return func(text string) string { return names.ReplaceAllLiteralString(text, "another host") }, nil
-}
-
-// namesShownTo is text the hub sends a caller of its own accord, without the names of hosts that
-// caller may not use. Without a readable policy the hub cannot tell which, so it sends none of it.
-func namesShownTo(caller, text string) string {
-	clean, err := hiddenHosts(context.Background(), callerIdentity{Name: caller}, "")
-	if err != nil {
-		return "(withheld: " + err.Error() + ")"
-	}
-	if clean == nil {
-		return text
-	}
-	return clean(text)
-}
-
-// cleanValue applies clean to every string of a decoded answer.
-func cleanValue(value any, clean func(string) string) any {
-	switch v := value.(type) {
-	case string:
-		return clean(v)
-	case []any:
-		for i := range v {
-			v[i] = cleanValue(v[i], clean)
-		}
-	case map[string]any:
-		for key := range v {
-			v[key] = cleanValue(v[key], clean)
-		}
-	}
-	return value
-}
-
-// jobTools answer with what was stored or said about a job's hosts.
-var jobTools = map[string]bool{"run": true, "status": true, "result": true, "events": true, "jobs": true, "steer": true, "message": true, "cancel": true, "extend": true, "checkouts": true}
-
-// hiddenHostsMiddleware is the one way out of those answers: what was stored or said on the way, a
-// reason from ssh included, names no host the caller may not use.
-func hiddenHostsMiddleware(next server.ToolHandlerFunc) server.ToolHandlerFunc {
-	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		result, err := next(ctx, request)
-		if result == nil || !jobTools[request.Params.Name] {
-			return result, err
-		}
-		clean, hideErr := hiddenHosts(ctx, callerFrom(ctx), getStringArg(request.GetArguments(), "machine", ""))
-		if hideErr != nil {
-			return mcp.NewToolResultError(hideErr.Error()), nil
-		}
-		if clean == nil {
-			return result, err
-		}
-		for i, content := range result.Content {
-			text, ok := content.(mcp.TextContent)
-			if !ok {
-				continue
-			}
-			var answer any
-			decoder := json.NewDecoder(strings.NewReader(text.Text))
-			decoder.UseNumber()
-			if decoder.Decode(&answer) == nil && !decoder.More() {
-				data, marshalErr := json.Marshal(cleanValue(answer, clean))
-				if marshalErr == nil {
-					text.Text = string(data)
-				}
-			} else {
-				text.Text = clean(text.Text)
-			}
-			result.Content[i] = text
-		}
-		return result, err
-	}
 }
 
 // holdSync starts the wait for a held job's host. The job's mu is not held.
@@ -482,7 +291,11 @@ func (s *JobStore) startReleased(spec jobSpec, decided *Job, remote *remoteMachi
 	st := j.Sync
 	next := *decided.Sync
 	next.Root, next.cancel, next.launched, next.Held = st.Root, st.cancel, st.launched, st.Held
-	next.Warnings = append(st.Warnings, slices.DeleteFunc(next.Warnings, func(w string) bool { return slices.Contains(st.Warnings, w) })...)
+	added := next.Warnings
+	next.Warnings = st.Warnings
+	for _, note := range added {
+		next.addWarningsLocked(note.Machine, note.Text)
+	}
 	if next.Placement == nil {
 		next.Placement = st.Placement
 	}
@@ -527,7 +340,7 @@ func noHostFits(chosen placement) error {
 	for i, host := range chosen.LeftOut {
 		reasons[i] = host.Machine + ": " + host.Reason
 	}
-	return fmt.Errorf("no host fits this job, so nothing was started. %s", strings.Join(reasons, "; "))
+	return hostSaid{fmt.Errorf("no host fits this job, so nothing was started. %s", strings.Join(reasons, "; "))}
 }
 
 // handleHosts records what a session's user answered about a host that does not answer.

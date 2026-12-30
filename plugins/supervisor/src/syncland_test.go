@@ -356,7 +356,7 @@ func TestSetupAloneLeavesNoBranchToLand(t *testing.T) {
 	if _, err := os.Stat(e.hostCheckout(job.ID)); !os.IsNotExist(err) {
 		job.mu.RLock()
 		defer job.mu.RUnlock()
-		t.Fatalf("the checkout stays: %s", job.Sync.Kept)
+		t.Fatalf("the checkout stays: %s", job.Sync.Kept.Text)
 	}
 }
 

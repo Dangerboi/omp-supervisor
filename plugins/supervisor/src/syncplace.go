@@ -126,7 +126,7 @@ func seenBy(caller callerIdentity, targets map[string]remoteMachine) (func(strin
 
 // addHostAnswers adds how the job's host was chosen, or which hosts it waits for, without the hosts
 // that caller may not see.
-func (j *Job) addHostAnswers(out map[string]any, caller callerIdentity) {
+func (j *Job) addHostAnswers(out map[string]any, view *hostView) {
 	j.mu.RLock()
 	var chosen *placement
 	var waiting []string
@@ -144,23 +144,26 @@ func (j *Job) addHostAnswers(out map[string]any, caller callerIdentity) {
 	if err != nil {
 		return
 	}
-	visible, err := seenBy(caller, targets)
+	visible, err := seenBy(view.caller, targets)
 	if err != nil {
 		return
 	}
-	if view, ok := out["sync"].(map[string]any); ok && waiting != nil {
-		view["waiting_for"] = slices.DeleteFunc(waiting, func(machine string) bool { return !visible(machine) })
+	if shownSync, ok := out["sync"].(map[string]any); ok && waiting != nil {
+		shownSync["waiting_for"] = slices.DeleteFunc(waiting, func(machine string) bool { return !visible(machine) })
 	}
 	if chosen == nil || !visible(chosen.Machine) {
 		return
 	}
 	shown := *chosen
 	shown.LeftOut = slices.DeleteFunc(slices.Clone(chosen.LeftOut), func(host leftOutHost) bool { return !visible(host.Machine) })
+	for i, host := range shown.LeftOut {
+		shown.LeftOut[i].Reason = view.text(hostNote{host.Machine, host.Reason})
+	}
 	out["placement"] = shown
 }
 
 // addHostDown adds the hosts that did not answer this launch.
-func (j *Job) addHostDown(out map[string]any, caller callerIdentity) {
+func (j *Job) addHostDown(out map[string]any, view *hostView) {
 	j.mu.RLock()
 	down := j.hostDown
 	if down == nil && j.phaseLocked() == syncWaiting && j.Status == "running" {
@@ -174,17 +177,21 @@ func (j *Job) addHostDown(out map[string]any, caller callerIdentity) {
 	if err != nil {
 		return
 	}
-	visible, err := seenBy(caller, targets)
+	visible, err := seenBy(view.caller, targets)
 	if err != nil {
 		return
 	}
 	shown := []hostDownInfo{}
 	for _, host := range down {
 		if visible(host.Machine) {
+			host.Reason = view.text(hostNote{host.Machine, host.Reason})
 			host.Via = slices.DeleteFunc(slices.Clone(host.Via), func(name string) bool {
 				_, configured := targets[name]
 				return configured && !visible(name)
 			})
+			for i, name := range host.Via {
+				host.Via[i] = view.clean(name)
+			}
 			shown = append(shown, host)
 		}
 	}

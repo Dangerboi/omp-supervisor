@@ -415,12 +415,12 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	handover := *cur.Repair
 	handover.Try++
 	cur.Repair = &handover
-	l.State, l.Reason = landRepairing, cutReason(sanitizeSecretString(f.reason))
+	l.State, l.Reason = landRepairing, hostNote{machine, cutReason(sanitizeSecretString(f.reason))}
 	cur.Pending, cur.Unfinished, cur.LaunchID = nil, nil, newLaunchID()
 	cur.Unsent = syncPromptPrefix + "\n\n" + repairPrompt(cur.Branch, cur.Check, f, handover.Try, limit)
-	cur.Resumes, cur.Attempts, cur.LastError, cur.HostLive = 0, 0, "", false
+	cur.Resumes, cur.Attempts, cur.LastError, cur.HostLive = 0, 0, hostNote{}, false
 	j.EndTime, j.reportPinned = time.Time{}, false
-	log.Printf("job %s: repair %d of %d on %s: %s", j.ID, handover.Try, limit, machine, l.Reason)
+	log.Printf("job %s: repair %d of %d on %s: %s", j.ID, handover.Try, limit, machine, l.Reason.Text)
 	s.armDeadlineLocked(j)
 	s.resumeLocked(j)
 	j.mu.Unlock()
@@ -441,7 +441,7 @@ func (j *Job) endRepairLocked() {
 	switch {
 	case end.Status == "canceled":
 		why = "the job was canceled during the repair"
-	case r.Done && st.Error != "":
+	case r.Done && st.Error.Text != "":
 		why, l.Handed = "the repaired work could not be collected", true
 	case r.Done:
 		why, l.Handed = "the repair left nothing to land", true
@@ -465,7 +465,7 @@ func (j *Job) endRepairLocked() {
 	l.State = landWaiting
 	// What the repair was for is cut to what is left, so that its own start and end both stay.
 	why = sanitizeSecretString(why + ": ")
-	l.Reason = why + cutMiddle(l.Reason, maxLandReason-len(why))
+	l.Reason = hostNote{j.Machine, why + cutMiddle(l.Reason.Text, maxLandReason-len(why))}
 }
 
 // setAside turns the commit of an unfinished repair into an extra one, so that the job's branch keeps

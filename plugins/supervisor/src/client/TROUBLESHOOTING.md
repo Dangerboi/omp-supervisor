@@ -65,7 +65,7 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 - **`needs an SSH omp host, and machines.json has none`**: add one with `/supervisor target add`.
 - **`machine "auto" chooses the host of a synced job`**: add `sync`, or name a machine.
 - **`sync.needs chooses a host`**: use it with `machine: "auto"`, or drop it.
-- **`the name is reserved`**: rename the machine `auto` in `machines.json`.
+- **`the name "auto" is reserved`** (the row's `error` in `remote` op `machines`): rename that entry in `machines.json`.
 - **`limits, group and tags are read for SSH omp hosts only`**: remove them from the named backend's entry.
 
 To run on a host regardless, name it as `machine`.

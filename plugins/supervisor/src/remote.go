@@ -59,18 +59,30 @@ func remoteMachinesFile() (string, error) {
 	return filepath.Join(home, ".omp", "supervisor", "machines.json"), nil
 }
 
+// readConfigFile reads the files that say which machines there are and who may use them.
+var readConfigFile = os.ReadFile
+
 func loadRemoteMachines() (map[string]remoteMachine, error) {
 	p, err := remoteMachinesFile()
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(p)
+	// Looked at before the read, so that a later write shows.
+	info, statErr := os.Stat(p)
+	data, err := readConfigFile(p)
 	if err != nil {
 		return nil, unreadable(fmt.Errorf("read remote machines: %w", err))
 	}
 	var targets map[string]remoteMachine
 	if err = json.Unmarshal(data, &targets); err != nil {
 		return nil, unreadable(fmt.Errorf("remote machine configuration: %w", err))
+	}
+	if statErr == nil {
+		seen := machinesStamp{path: p, modified: info.ModTime(), size: info.Size()}
+		for _, target := range targets {
+			seen.restricts = seen.restricts || target.Policy != nil && target.Policy.Callers != nil
+		}
+		machinesSeen.Store(&seen)
 	}
 	return targets, nil
 }
@@ -85,7 +97,7 @@ func defaultLaunchMachine() (string, error) {
 	}
 	chosen := ""
 	for alias, target := range targets {
-		if !target.Default {
+		if !target.Default || alias == autoMachine {
 			continue
 		}
 		if chosen != "" {
@@ -283,6 +295,8 @@ type machineView struct {
 	Default      bool                `json:"default,omitempty"`
 	Capabilities machineCapabilities `json:"capabilities"`
 	Placement    *hostState          `json:"placement,omitempty"`
+	// Error says why the entry cannot be used.
+	Error string `json:"error,omitempty"`
 }
 
 func listMachineViews(caller callerIdentity) ([]machineView, error) {
@@ -348,7 +362,9 @@ func allMachineViews() ([]machineView, map[string]remoteMachine, error) {
 	for _, alias := range aliases {
 		target := targets[alias]
 		if alias == autoMachine {
-			return nil, nil, fmt.Errorf("remote machine %q: the name is reserved for letting the hub choose; rename the entry in machines.json", alias)
+			// Listed, so that its owner sees why it cannot be used.
+			views = append(views, machineView{ID: alias, Error: `the name "auto" is reserved for letting the hub choose a host; rename this entry in machines.json`})
+			continue
 		}
 		if alias == "" || strings.TrimSpace(alias) != alias {
 			return nil, nil, fmt.Errorf("remote machine %q is not a usable run.machine selector", alias)

@@ -222,7 +222,7 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 	}
 	if err != nil {
 		newest.mu.Lock()
-		newest.Sync.Kept = sanitizeSecretString(err.Error())
+		newest.Sync.Kept = hostNote{newest.Machine, sanitizeSecretString(err.Error())}
 		newest.mu.Unlock()
 		s.save(newest)
 		return err
@@ -240,7 +240,7 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 	now := time.Now()
 	for _, j := range jobs {
 		j.mu.Lock()
-		j.Sync.Removed, j.Sync.Removing, j.Sync.Kept = now, time.Time{}, ""
+		j.Sync.Removed, j.Sync.Removing, j.Sync.Kept = now, time.Time{}, hostNote{}
 		j.mu.Unlock()
 		s.save(j)
 	}
@@ -338,8 +338,8 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 	}
 	j.mu.Lock()
 	closed := j.closeRepairLocked(built)
-	late = j.Sync.Error != ""
-	j.Sync.Changed, j.Sync.Extras, j.Sync.Error = &changed, len(collected.Extras), ""
+	late = j.Sync.Error.Text != ""
+	j.Sync.Changed, j.Sync.Extras, j.Sync.Error = &changed, len(collected.Extras), hostNote{}
 	j.Sync.SetupBase, j.Sync.Unfinished = collected.SetupBase, collected.Unfinished
 	if changed {
 		j.Sync.Result = collected.Commit
@@ -348,14 +348,12 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 		}
 	}
 	for _, warning := range collected.Warnings {
-		if warning = hostText(warning); !slices.Contains(j.Sync.Warnings, warning) {
-			j.Sync.Warnings = append(j.Sync.Warnings, warning)
-		}
+		j.Sync.addWarningsLocked(j.Machine, hostText(warning))
 	}
 	if late {
 		j.collectedLateLocked()
 		if l := j.Sync.Landing; closed && l != nil && l.State == landWaiting {
-			l.Reason = cutReason("collected late, after " + l.Reason)
+			l.Reason.Text = cutReason("collected late, after " + l.Reason.Text)
 		}
 	}
 	j.mu.Unlock()
@@ -458,7 +456,7 @@ func (s *JobStore) collectLate() {
 		newest := jobs[0]
 		newest.mu.RLock()
 		st := newest.Sync
-		failed := newest.Status != "running" && st.Error != "" && st.Checkout != "" && st.Removed.IsZero() && !st.Discard && st.Proposal == nil
+		failed := newest.Status != "running" && st.Error.Text != "" && st.Checkout != "" && st.Removed.IsZero() && !st.Discard && st.Proposal == nil
 		newest.mu.RUnlock()
 		if !failed || away[key.machine] {
 			continue
@@ -510,12 +508,12 @@ func (s *JobStore) collectLateOne(key checkoutKey) error {
 func (s *JobStore) recordCollected(jobs []*Job) {
 	newest := jobs[0]
 	newest.mu.RLock()
-	collected, branch, landed := newest.Sync.Error == "", newest.Sync.ResultBranch, newest.Sync.Landed
+	collected, branch, landed := newest.Sync.Error.Text == "", newest.Sync.ResultBranch, newest.Sync.Landed
 	newest.mu.RUnlock()
 	for _, j := range jobs {
 		j.mu.Lock()
-		if collected && j.Sync.Error != "" {
-			j.Sync.Error = ""
+		if collected && j.Sync.Error.Text != "" {
+			j.Sync.Error = hostNote{}
 			if j.Sync.ResultBranch == "" {
 				j.Sync.ResultBranch = branch
 			}
@@ -540,7 +538,7 @@ func (j *Job) collectedLateLocked() {
 	if st.Changed != nil && !*st.Changed {
 		reason = "the job changed nothing"
 	}
-	st.Landing = &landState{State: landWaiting, Reason: reason}
+	st.Landing = &landState{State: landWaiting, Reason: hostNote{j.Machine, reason}}
 }
 
 // lateNoteLocked tells a reader of the job's end where work that arrived after it is.
@@ -559,12 +557,12 @@ func (s *JobStore) noticeLateWork(j *Job) {
 	note := j.lateNoteLocked()
 	j.mu.RUnlock()
 	if note != "" {
-		s.deliverNote(j, note, "collected-late")
+		s.deliverNote(j, hostNote{Text: note}, "collected-late")
 	}
 }
 
 // deliverNote brings a note about a job to whoever launched it, once it is in the job's record.
-func (s *JobStore) deliverNote(j *Job, note, event string) {
+func (s *JobStore) deliverNote(j *Job, note hostNote, event string) {
 	j.mu.Lock()
 	id, parent, caller := j.ID, j.ParentSessionID, j.Caller
 	durable, ended := j.CompletionNotify != nil, j.Status != "running"
@@ -583,7 +581,8 @@ func (s *JobStore) deliverNote(j *Job, note, event string) {
 	case completionAgent(parent) != nil:
 		err := checkCompletionAgentPermission(parent, callerIdentity{Name: caller})
 		if err == nil {
-			_, err = deliverToAgent(parent, id, namesShownTo(caller, fmt.Sprintf("Supervisor job %s: %s", id, note)), id+":"+event)
+			text := viewFor(callerIdentity{Name: caller}).text(note)
+			_, err = deliverToAgent(parent, id, fmt.Sprintf("Supervisor job %s: %s", id, text), id+":"+event)
 		}
 		if err != nil {
 			log.Printf("job %s: its parent was not told: %v", id, err)
@@ -653,13 +652,14 @@ func handleCheckouts(ctx context.Context, request mcp.CallToolRequest) (*mcp.Cal
 	for _, of := range found {
 		rows = append(rows, of...)
 	}
+	viewFor(callerFrom(ctx)).show(rows)
 	return jsonToolResult(map[string]any{"checkouts": rows, "count": len(rows)})
 }
 
 // hostCheckoutRows lists one host's checkouts. jobs is nil for a host no job of this hub names.
 func hostCheckoutRows(ctx context.Context, machine string, jobs map[string][]*Job) []map[string]any {
 	failed := func(err error) []map[string]any {
-		return []map[string]any{{"host": machine, "error": sanitizeSecretString(err.Error())}}
+		return []map[string]any{{"host": machine, "error": hostNote{machine, sanitizeSecretString(err.Error())}}}
 	}
 	if jobs == nil {
 		// An old launcher would take sync_list for a launch, and it holds no checkout.
@@ -720,7 +720,7 @@ func checkoutRow(machine string, entry hostListed, jobs []*Job) map[string]any {
 		row["stays"] = "something is still running in the checkout on the host"
 	case due.After(now):
 		row["removes_at"] = due.UTC().Format(time.RFC3339)
-	case j.Sync.Kept != "":
+	case j.Sync.Kept.Text != "":
 		row["stays"] = j.Sync.Kept
 	default:
 		row["removes_at"] = "the next run"

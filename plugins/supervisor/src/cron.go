@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -59,19 +60,22 @@ type DeliveryState struct {
 }
 
 type CronRun struct {
-	JobID        string          `json:"job_id,omitempty"`
-	SessionID    string          `json:"session_id,omitempty"`
-	Machine      string          `json:"machine,omitempty"`
-	Trigger      string          `json:"trigger"`
-	ScheduledFor time.Time       `json:"scheduled_for"`
-	StartedAt    time.Time       `json:"started_at,omitempty"`
-	EndedAt      time.Time       `json:"ended_at,omitempty"`
-	Status       string          `json:"status"`
-	Attempt      int             `json:"attempt,omitempty"`
-	Error        string          `json:"error,omitempty"`
-	Report       string          `json:"report,omitempty"`
-	ReportFile   string          `json:"report_file,omitempty"`
-	Deliveries   []DeliveryState `json:"deliveries,omitempty"`
+	JobID        string    `json:"job_id,omitempty"`
+	SessionID    string    `json:"session_id,omitempty"`
+	Machine      string    `json:"machine,omitempty"`
+	Trigger      string    `json:"trigger"`
+	ScheduledFor time.Time `json:"scheduled_for"`
+	StartedAt    time.Time `json:"started_at,omitempty"`
+	EndedAt      time.Time `json:"ended_at,omitempty"`
+	Status       string    `json:"status"`
+	Attempt      int       `json:"attempt,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	Report       string    `json:"report,omitempty"`
+	// ErrorFrom and ReportFrom are the machines whose words, or ssh's about them, these quote.
+	ErrorFrom  string          `json:"error_from,omitempty"`
+	ReportFrom string          `json:"report_from,omitempty"`
+	ReportFile string          `json:"report_file,omitempty"`
+	Deliveries []DeliveryState `json:"deliveries,omitempty"`
 
 	TerminationReason string `json:"termination_reason,omitempty"`
 }
@@ -357,6 +361,10 @@ func (s *CronStore) maybeStartLocked(c *Cron, now time.Time) {
 	c.UpdatedAt = now
 	if err != nil {
 		run.Status, run.Error, run.EndedAt = "start_failed", err.Error(), now
+		var quoting hostFault
+		if errors.As(err, &quoting) {
+			run.ErrorFrom = firstNonEmpty(c.Machine, "unknown")
+		}
 		log.Printf("cron %s (%s) failed to start: %v", c.ID, c.Name, err)
 		c.appendRunLocked(run)
 		s.afterRunLocked(c, c.lastRun(), now)
@@ -468,7 +476,7 @@ func (s *CronStore) finalizeLocked(c *Cron, now time.Time) {
 	} else {
 		job.mu.RLock()
 		status, exitCode, termination := job.Status, job.ExitCode, job.TerminationReason
-		report, run.SessionID = job.Report, job.SessionID
+		report, run.SessionID, run.ReportFrom = job.Report, job.SessionID, job.ReportFrom
 		if !job.EndTime.IsZero() {
 			run.EndedAt = job.EndTime
 		}
@@ -943,6 +951,10 @@ func handleCron(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 		for i := len(c.History) - 1; i >= 0 && len(runs) < limit; i-- {
 			runs = append(runs, c.History[i])
 		}
+		view := viewFor(callerFrom(ctx))
+		for i := range runs {
+			runs[i] = view.run(runs[i])
+		}
 		out := map[string]any{"cron_id": c.ID, "runs": runs}
 		if action == "get" {
 			full := *c
@@ -1010,4 +1022,11 @@ func handleCron(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTool
 		out["note"] = "run requested; it starts now unless the previous run is still going"
 	}
 	return jsonResult(out)
+}
+
+// run is a cron run as the caller may see it.
+func (v *hostView) run(run CronRun) CronRun {
+	run.Error = v.text(hostNote{run.ErrorFrom, run.Error})
+	run.Report = v.text(hostNote{run.ReportFrom, run.Report})
+	return run
 }

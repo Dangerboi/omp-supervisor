@@ -106,7 +106,7 @@ func (e *syncEnv) managedCopies() int {
 func keptReason(job *Job) string {
 	job.mu.RLock()
 	defer job.mu.RUnlock()
-	return job.Sync.Kept
+	return job.Sync.Kept.Text
 }
 
 func (e *syncEnv) checkouts(args map[string]any) []map[string]any {

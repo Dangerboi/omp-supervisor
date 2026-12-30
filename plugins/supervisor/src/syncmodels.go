@@ -330,7 +330,7 @@ func chooseModelAccess(ctx context.Context, remote *remoteMachine, machine, jobI
 			passed = slices.DeleteFunc(passed, func(id string) bool { return id == missing.Model })
 			lacking = append(lacking, missing.Model)
 		default:
-			return nil, nil, nil, fmt.Errorf("%s has no login for %s, and this machine's model gateway could not start: %w", machine, model, err)
+			return nil, nil, nil, hubFault{fmt.Errorf("%s has no login for %s, and this machine's model gateway could not start: %w", machine, model, err)}
 		}
 	}
 	access.Gateway = passed

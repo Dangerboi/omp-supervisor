@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
 
@@ -48,7 +46,7 @@ func (e holdEnv) ask(machine, mode, session, prompt string, extra map[string]any
 	for key, value := range extra {
 		args[key] = value
 	}
-	res, out := callTool(e.t, exit("run", handleRun), args)
+	res, out := callTool(e.t, handleRun, args)
 	return res.IsError, out
 }
 
@@ -490,6 +488,8 @@ func TestAHeldJobWaitsOutAConfigFileThatCannotBeRead(t *testing.T) {
 				t.Fatal(err)
 			}
 			write(file, `{"half`)
+			// An attempt that had read the file before is over by then.
+			time.Sleep(4 * holdRetryDelayMax)
 			e.up()
 			e.waits(job, machine+": "+filepath.Base(file))
 			write(file, string(good))
@@ -612,15 +612,6 @@ func TestASkipForAJobThatAlreadyRunsIsIgnored(t *testing.T) {
 	}
 }
 
-// exit is a tool as the server answers it.
-func exit(name string, tool server.ToolHandlerFunc) server.ToolHandlerFunc {
-	wrapped := hiddenHostsMiddleware(tool)
-	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		request.Params.Name = name
-		return wrapped(ctx, request)
-	}
-}
-
 func TestNoAnswerNamesAHiddenHost(t *testing.T) {
 	e := newHoldEnv(t)
 	// The hidden machine is a jump host under an alias, a user@host and the name ssh resolves it to.
@@ -634,9 +625,9 @@ func TestNoAnswerNamesAHiddenHost(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(e.bin, "config-broke"), []byte("proxyjump me@bastion:22\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	quiet := func(what, name string, tool server.ToolHandlerFunc, args map[string]any) map[string]any {
+	quiet := func(what string, tool server.ToolHandlerFunc, args map[string]any) map[string]any {
 		t.Helper()
-		_, out := callTool(t, exit(name, tool), args)
+		_, out := callTool(t, tool, args)
 		data, _ := json.Marshal(out)
 		for _, name := range []string{"jumpbox", "bastion", "gate.internal"} {
 			if strings.Contains(string(data), name) {
@@ -647,7 +638,7 @@ func TestNoAnswerNamesAHiddenHost(t *testing.T) {
 	}
 	args := e.args("x")
 	args["machine"], args["host_down"], args["root_session_id"] = "broke", "skip", "s0"
-	quiet("a named launch that skips", "run", handleRun, args)
+	quiet("a named launch that skips", handleRun, args)
 
 	// A held job that starts elsewhere keeps what was said of the host that stayed away.
 	e.configure(e.host.Alias, e.host.Home, map[string]any{"tags": []string{"gpu"}})
@@ -656,13 +647,13 @@ func TestNoAnswerNamesAHiddenHost(t *testing.T) {
 	args = e.args("[write c.txt]")
 	args["machine"], args["host_down"], args["root_session_id"] = "auto", "ask", "s1"
 	args["sync"] = map[string]any{"needs": []any{"gpu"}}
-	receipt := quiet("the held receipt", "run", handleRun, args)
+	receipt := quiet("the held receipt", handleRun, args)
 	job := e.job(receipt)
 	e.up()
 	e.final(job)
-	quiet("status", "status", handleStatus, map[string]any{"job_id": job.ID})
-	quiet("result", "result", handleResult, map[string]any{"job_id": job.ID})
-	quiet("jobs", "jobs", handleJobs, map[string]any{})
+	quiet("status", handleStatus, map[string]any{"job_id": job.ID})
+	quiet("result", handleResult, map[string]any{"job_id": job.ID})
+	quiet("jobs", handleJobs, map[string]any{})
 }
 
 func TestOnlyJobsThatAreAliveTakeAPlace(t *testing.T) {
@@ -676,9 +667,23 @@ func TestOnlyJobsThatAreAliveTakeAPlace(t *testing.T) {
 func TestAutoIsNoMachineName(t *testing.T) {
 	e := newHoldEnv(t)
 	e.addHost("auto", nil)
+	e.configure("auto", t.TempDir(), map[string]any{"default": true})
 	res, out := callTool(t, handleMachines, nil)
-	if !res.IsError || !strings.Contains(out["__error_text"].(string), "reserved") {
+	if res.IsError {
 		t.Fatalf("machines: %v", out)
+	}
+	rows := map[string]string{}
+	for _, item := range out["machines"].([]any) {
+		row := item.(map[string]any)
+		said, _ := row["error"].(string)
+		rows[row["id"].(string)] = said
+	}
+	if !strings.Contains(rows["auto"], "reserved") || rows[e.host.Alias] != "" || len(rows) < 2 {
+		t.Fatalf("machines: %v", rows)
+	}
+	// An entry nobody may name cannot be the default either.
+	if machine, err := defaultLaunchMachine(); err != nil || machine != "" {
+		t.Fatalf("default machine %q, %v", machine, err)
 	}
 }
 
@@ -696,7 +701,7 @@ func TestPlacingSettingsOnABackendAreRefused(t *testing.T) {
 func TestNoCompletionNoticeNamesAHiddenHost(t *testing.T) {
 	e := newHoldEnv(t)
 	e.addHost("jumpbox", map[string]any{"policy": hidden()})
-	job := &Job{ID: "sub_note", Status: "error", Report: "The synced job could not start: ssh: connect to host jumpbox port 22: refused"}
+	job := &Job{ID: "sub_note", Status: "error", Report: "The synced job could not start: ssh: connect to host jumpbox port 22: refused", ReportFrom: "sync-host"}
 	payload, err := json.Marshal(buildCompletionPayload(job))
 	if err != nil {
 		t.Fatal(err)

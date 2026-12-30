@@ -625,7 +625,7 @@ func TestLateCollectionStopsTheOmpASecondCancelCouldNot(t *testing.T) {
 	e.awaitTasks()
 	omp := e.omps()[0].PID
 	job.mu.RLock()
-	live, failed := job.Sync.HostLive, job.Sync.Error
+	live, failed := job.Sync.HostLive, job.Sync.Error.Text
 	job.mu.RUnlock()
 	if !live || failed == "" || !isProcessAlive(omp) {
 		t.Fatalf("after the second cancel: host_live=%v error=%q omp alive=%v", live, failed, isProcessAlive(omp))
@@ -646,7 +646,7 @@ func TestLateCollectionStopsTheOmpASecondCancelCouldNot(t *testing.T) {
 	}
 	e.allGone()
 	job.mu.RLock()
-	live, failed = job.Sync.HostLive, job.Sync.Error
+	live, failed = job.Sync.HostLive, job.Sync.Error.Text
 	job.mu.RUnlock()
 	if live || failed != "" || e.branchFile(job, "kept.txt") != "kept.txt" {
 		t.Fatalf("host_live=%v error=%q", live, failed)

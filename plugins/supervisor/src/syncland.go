@@ -46,12 +46,12 @@ var (
 
 // landState is guarded by the job's mu.
 type landState struct {
-	State       string `json:"state"`
-	FrameBase   string `json:"frame_base,omitempty"`
-	FrameResult string `json:"frame_result,omitempty"`
-	Commit      string `json:"commit,omitempty"`
-	Reason      string `json:"reason,omitempty"`
-	Verified    bool   `json:"verified,omitempty"`
+	State       string   `json:"state"`
+	FrameBase   string   `json:"frame_base,omitempty"`
+	FrameResult string   `json:"frame_result,omitempty"`
+	Commit      string   `json:"commit,omitempty"`
+	Reason      hostNote `json:"reason"`
+	Verified    bool     `json:"verified,omitempty"`
 	// HooksChanged says the hooks changed files after the check.
 	HooksChanged bool `json:"hooks_changed,omitempty"`
 	// Worktree is where the move of Commit writes files, "" where the branch is checked out
@@ -194,11 +194,11 @@ func (s *JobStore) finishLanding(j *Job, outcome landOutcome) bool {
 	l.Partial = sanitizeSecretString(outcome.partial)
 	l.Held, l.Verified, l.Handed = outcome.held || outcome.landed, outcome.verified, outcome.handed
 	if outcome.landed {
-		l.State, l.Commit, l.Reason, l.HooksChanged = landLanded, outcome.commit, "", outcome.hooksChanged
+		l.State, l.Commit, l.Reason, l.HooksChanged = landLanded, outcome.commit, hostNote{}, outcome.hooksChanged
 		l.Applied, l.Before, l.Worktree = outcome.applied, "", ""
 		st.Landed = true
 	} else {
-		l.State, l.Commit, l.Reason, l.Verified = landWaiting, "", outcome.reason, false
+		l.State, l.Commit, l.Reason, l.Verified = landWaiting, "", hostNote{j.Machine, outcome.reason}, false
 		if outcome.unknown {
 			l.Commit = outcome.commit
 		}
@@ -563,7 +563,7 @@ func (s *JobStore) warnUnclean(ctx context.Context, j *Job, t *target, commit st
 
 func (s *JobStore) addWarning(j *Job, warning string) {
 	j.mu.Lock()
-	j.Sync.Warnings = append(j.Sync.Warnings, warning)
+	j.Sync.addWarningsLocked(j.Machine, warning)
 	j.mu.Unlock()
 }
 

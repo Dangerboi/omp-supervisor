@@ -71,6 +71,9 @@ func newCronMessage(c *Cron, run CronRun) cronMessage {
 			report = string(data)
 		}
 	}
+	view := viewFor(callerIdentity{Name: c.Caller})
+	report = view.text(hostNote{run.ReportFrom, report})
+	run.Error = view.text(hostNote{run.ErrorFrom, run.Error})
 	return cronMessage{
 		CronID: c.ID, CronName: c.Name, Status: run.Status, Trigger: run.Trigger, JobID: run.JobID,
 		SessionID: run.SessionID, Machine: run.Machine, ScheduledFor: run.ScheduledFor, EndedAt: run.EndedAt,

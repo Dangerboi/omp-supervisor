@@ -233,6 +233,8 @@ type Job struct {
 
 	Sync *jobSync `json:"sync,omitempty"`
 
+	// ReportFrom is the machine whose words, or ssh's about it, the hub quoted in Report.
+	ReportFrom string `json:"report_from,omitempty"`
 	// hostDown is what the answer to this job's launch says about hosts that did not answer.
 	hostDown          []hostDownInfo
 	Subagents         []subagentRecord `json:"subagents,omitempty"`
@@ -2138,8 +2140,12 @@ func startJob(spec jobSpec) (*Job, error) {
 				} else {
 					job.ExitCode = -1
 				}
-				if job.Report == "" {
-					job.Report = startupFailure
+				if job.Report == "" && startupFailure != "" {
+					if job.Machine == localMachineName() {
+						job.Report = startupFailure
+					} else {
+						job.hostReportLocked(startupFailure)
+					}
 				}
 			} else if job.CaptureError != "" {
 
@@ -2307,7 +2313,7 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		}()
 		job, err := launchRun(spec, getStringArg(args, "resume_job_id", ""))
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolError(ctx, err), nil
 		}
 		reserved = false
 		globalIdempotency.finish(idempotencyRun, spec.IdempotencyScope, idempotencyKey, job.ID)
@@ -2315,7 +2321,7 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 	}
 	job, err := launchRun(spec, getStringArg(args, "resume_job_id", ""))
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return toolError(ctx, err), nil
 	}
 	return runReceipt(job, false, spec.Caller)
 }
@@ -2378,8 +2384,10 @@ func runReceipt(job *Job, replay bool, caller callerIdentity) (*mcp.CallToolResu
 	}
 	job.addExecutionMetadataLocked(respData)
 	job.mu.RUnlock()
-	job.addHostAnswers(respData, caller)
-	job.addHostDown(respData, caller)
+	view := viewFor(caller)
+	view.show(respData)
+	job.addHostAnswers(respData, view)
+	job.addHostDown(respData, view)
 
 	jsonBytes, err := json.Marshal(respData)
 	if err != nil {
@@ -2430,7 +2438,9 @@ func handleStatus(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	}
 	job.addExecutionMetadataLocked(respData)
 	job.mu.RUnlock()
-	job.addHostAnswers(respData, callerFrom(ctx))
+	view := viewFor(callerFrom(ctx))
+	view.show(respData)
+	job.addHostAnswers(respData, view)
 
 	if globalSchedules != nil {
 		var queued []map[string]any
@@ -2489,7 +2499,9 @@ func handleResult(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	}
 	job.addExecutionMetadataLocked(respData)
 	job.mu.RUnlock()
-	job.addHostAnswers(respData, callerFrom(ctx))
+	view := viewFor(callerFrom(ctx))
+	view.show(respData)
+	job.addHostAnswers(respData, view)
 	if truncated {
 		respData["truncated"] = true
 	}
@@ -2507,6 +2519,9 @@ func (j *Job) addExecutionMetadataLocked(out map[string]any) {
 	out["session_id"] = j.SessionID
 	if view := j.syncViewLocked(); view != nil {
 		out["sync"] = view
+	}
+	if report, ok := out["report"].(string); ok && j.ReportFrom != "" {
+		out["report"] = hostNote{j.ReportFrom, report}
 	}
 	if j.ContinuedFromJobID != "" {
 		out["continued_from_job_id"] = j.ContinuedFromJobID

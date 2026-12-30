@@ -102,7 +102,7 @@ func (e *syncEnv) decided(j *Job, state string, reason ...string) proposalState 
 		e.t.Fatalf("proposal %+v, want %s", p, state)
 	}
 	for _, want := range reason {
-		if !strings.Contains(p.Reason, want) {
+		if !strings.Contains(p.Reason.Text, want) {
 			e.t.Fatalf("reason %q lacks %q", p.Reason, want)
 		}
 	}

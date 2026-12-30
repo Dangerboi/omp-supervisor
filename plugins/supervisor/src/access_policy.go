@@ -163,7 +163,7 @@ func loadAccessPolicy() (*accessPolicy, error) {
 	if path == "" {
 		return nil, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		if !explicit && errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -417,7 +417,6 @@ func newSupervisorMCPServer() *server.MCPServer {
 	s := server.NewMCPServer("Supervisor", "1.0.0",
 		server.WithToolHandlerMiddleware(accessToolMiddleware),
 		server.WithToolHandlerMiddleware(subagentIDMiddleware),
-		server.WithToolHandlerMiddleware(hiddenHostsMiddleware),
 		server.WithToolFilter(accessToolFilter),
 	)
 	registerTools(s)
