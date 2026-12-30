@@ -43,8 +43,8 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 **The hub or the host**
 
 - **`sync needs a session on the hub's own machine`** (also `/supervisor repo needs ...`): the hub reads your files, and this session uses a hub elsewhere. Start the job from a session on the hub machine that uses the local hub.
-- **`sync needs a Supervisor hub newer than 0.13.0`** or **`did not confirm sync.agent`**: update the hub.
-- **`the launcher on "<name>" is too old for sync`**: run the `/supervisor target add ...` command from the error on the hub machine, then launch again. Updating the hub does not update the hosts. The command drops the entry's `policy` from `machines.json`; copy it first and put it back.
+- **`sync needs a Supervisor hub newer than 0.13.0`**: update the hub.
+- **`the launcher on "<name>" is too old for sync`**: run the `/supervisor target add ...` command from the error on the hub machine, then launch again. Updating the hub does not update the hosts. Read [what the command rewrites](../../../../README.md#running-a-job-on-a-copy-of-your-files) before you run it.
 - **`this launch targets the Supervisor host`** or **`sync needs an SSH host`**: set `machine` to an SSH `omp` host.
 - **`no answer from the host to hello`**: ssh failed or the host is off. Check `ssh -o BatchMode=yes <sshHost> echo ok` on the hub machine.
 - **`sync reads and writes a repository on the Supervisor host`**, followed by a policy error: the access policy does not let this caller use the hub's own machine. An administrator has to allow it.
@@ -90,7 +90,7 @@ To run on a host regardless, name it as `machine`.
 **The secret scan and the size limit**
 
 - **`gitleaks is not installed`**: install it on the hub machine, or set `SUPERVISOR_GITLEAKS` to its path for the Supervisor service. To send files unscanned, set `"secret_scan": false` in the repo's entry of `repos.json`.
-- **`gitleaks found secrets`**: remove each secret. For one in an earlier commit, rewrite that commit. If it is not a secret, add `path:rule:line` to `.gitleaksignore` with the values from the error. A `.gitleaks.toml` in the repo sets the scan's rules and allowlists.
+- **`gitleaks found secrets`**: remove each secret. For one in an earlier commit, rewrite that commit. If it is not a secret, add `path:rule:line` to `.gitleaksignore` with the values from the error.
 - **`the secret scan failed`**: run `gitleaks git` in the repo to see why. git older than 2.36 causes this too. `gitleaks did not finish within 3m0s` means that there is too much to scan: push your commits first, since commits on a remote are not scanned again.
 - **`over the limit of <n> MB (max_new_mb)`**: ignore or remove the files it names. If they belong in the snapshot, raise `max_new_mb`, or launch once with `"sync": {"allow_large": true}`.
 
@@ -106,22 +106,20 @@ To run on a host regardless, name it as `machine`.
 **Agents**
 
 - **`No agent is named "<name>"`** or **`is disabled by task.disabledAgents`**: use one of the names in the error.
-- **`needs what a remote job cannot have`**: the agent uses MCP servers, preloaded skills or a skill allowlist. Run it with `task`, or remove that from its definition.
+- **`needs what a remote job cannot have`**: the agent's definition names something [a job cannot run](../../../../README.md#running-as-an-agent). Run it with `task`, or remove that from its definition.
 - **`would get no tool`**: the agent's tools, the `tools` of the call and the policy have none in common. Change one of them.
 - **`over the limit of 256 KB`**: shorten the agent's system prompt.
 - **`agent needs omp's own agent discovery`**: update `omp` on the hub machine.
 
 ### `task` subagents do not move to another host
 
-The plugin moves a spawn only when all of these hold. It says nothing otherwise.
+The plugin says nothing when a spawn stays. Compare the call with [when a spawn moves](../../../../README.md#subagents-on-other-hosts), then check:
 
-- The session is on the hub's own machine, the repo is turned on (`/supervisor repo show`), `offload` is not `on_request` and `land` is not `branch`.
-- This machine is full (`offload: when_full`), or `offload` is `remote_first`. `remote` op `machines` shows each machine's count and limits.
-- An SSH `omp` host fits: it answered within a few seconds, has room and a login or gateway access for the model, and has what the repo `needs`. A first call after a quiet time can miss a slow host; the next one has its answer.
-- The spawn is one that [can move](../../../../README.md#subagents-on-other-hosts): for example no `isolated`, `tools`, `outputSchema`, `effort` or `model`, and the call is not in plan mode and needs no approval.
-- The launch is accepted before `omp`'s handler limit. A large repo can take longer than 27 seconds for its snapshot and secret scan; raise `extensionHandlers.toolCallTimeoutMs` (the plugin then waits up to 60 seconds).
-
-A launch that fails is tried nowhere else, and the spawn runs here. The hub's log says why `place` found no host.
+- **The repo:** `/supervisor repo show` prints whether `sync` is on and the `offload` mode.
+- **A broken `repos.json`:** `omp`'s log has `Supervisor offload failed` with the error. Fix the file it names.
+- **The machines:** `remote` op `machines` shows each machine's count and limits.
+- **No host was chosen:** the hub's log says why. A first call after a quiet time can miss a slow host; the next one has its answer.
+- **A slow launch:** a large repo can take longer than `omp`'s handler limit for its snapshot and secret scan. Raise `extensionHandlers.toolCallTimeoutMs`.
 
 ### A moved subagent's work is not in the folder
 
@@ -149,12 +147,12 @@ The result says why. Its work is on `supervisor/<job id>`; see it with `git diff
 
 **While the agent started or worked**
 
-- **`Unknown tools in --tools`**: the host's `omp` has no tool of that name. Remove it from the call's `tools`, the agent or the policy. `generate_image` and `tts` are gone in `omp` 19.9.0.
+- **`Unknown tools in --tools`**: the host's `omp` has no [tool of that name](../../../../README.md#running-as-an-agent). Remove it from the call's `tools`, the agent or the policy.
 - **`The model gateway extension did not route omp on this host`**: no request was sent. Update `omp` on the host. If that does not help, log in to the provider there.
 - **`the request does not go through the Supervisor's model gateway`**: the agent or a subagent asked for a provider this job has no access to. Name a model of a listed provider, or log in on the host.
 - **`Windows cannot start a process in a folder with a path of <n> characters`**: start the job from a folder higher up in the repo.
 - **Exit code `3` and `cost_cap`**: the job reached `maxCost`. Its work was collected. Start a new run with a higher limit; a continued job counts what the session already spent.
-- **`did not come back within 30m0s`**: the host was away too long. Steer the job once the host is back. `SUPERVISOR_SYNC_RECONNECT_MINUTES` raises the limit.
+- **`did not come back within 30m0s`**: the host was away longer than the hub [keeps trying](../../../../README.md#lost-connections). Steer the job once the host is back.
 - **`was lost again after 3 resumes in a row`**: the connection drops each time before the agent finishes a step. Fix the connection, then steer the job.
 - **`Another omp on <host> holds the session`**: someone opened the job's session on the host. Close that `omp`, then steer the job.
 - **`omp forked the session`**: another process wrote to the session, so `omp` moved to a new one and the job was stopped. Its work was collected. Start a new run.
@@ -211,13 +209,13 @@ git fetch <sshHost>:<folder> HEAD:refs/heads/recovered
 - **`the checkout of job <id> ... was removed`**: the job cannot be continued. The error names the branch that holds its work. Start a new run.
 - **`caller session is not a parent of this job`**: the `remote` tool only removes checkouts of its own session's jobs. Use `/supervisor checkouts rm <job id>`.
 - **`the job ended before a checkout was made on the host`**: there is nothing to continue. Start a new run.
-- **`ovnfs was not used, the job runs in a git checkout`**: the job works, but without the host's build folders. The warning has the reason. `ovnfs` must be 0.13.6 or newer and on the host's `PATH`, in `~/.local/bin` or in `~/go/bin`. The folder in `host_copies` must be the top of a git checkout of the same repo.
+- **`ovnfs was not used, the job runs in a git checkout`**: the job works, but without the host's build folders. The warning has the reason; compare the host with [what `ovnfs` checkouts need](../../../../README.md#faster-checkouts-with-ovnfs).
 - **`has ignored files of the host's own copy`**: the agent can read the named files. Move secrets out of that folder, or remove `host_copies`.
 - **`The agent left an unfinished ...`**: the files were committed as they were. Look for conflict markers before you use the branch.
 - **`Commits or stashes of the agent that the result does not reach`**: look at each with `git show refs/omp-supervisor/<job id>/extra/<n>`, and take what you need with `git cherry-pick`. For a stash, use `git stash apply <commit id>`.
 - **`This host cannot create symlinks`**: turn on Developer Mode on the Windows host.
 - **A checkout is listed as `stays: ...`**: the reason follows. If it holds work that cannot be brought back, copy what you need from the host. Then delete `~/.omp/supervisor-host/checkouts/<id>` and `~/.omp/supervisor-host/jobs/<id>.json` there, where `<id>` is the folder the row names, else the job id. For an `ovnfs` checkout, run `ovnfs rm <name>` in place of the first.
-- **`this hub cannot list or remove checkouts yet`**: update the hub to a release newer than 0.13.0.
+- **`this Supervisor hub cannot list or remove checkouts yet`**: update the hub to a release newer than 0.13.0.
 - **The job has no `team` tool, with the warning `this host's omp has no RPC host tools`**: update `omp` on the host.
 - **The job has no `team` tool and no warning**: a `tools` cap in `policy.json` or `machines.json` applies to it and does not name `team`.
 - **The agent's `team` call is denied**: the host's `tools.approvalMode` asks before tools run. The hub answers every prompt with no, so set it to `yolo` there or launch with `yolo: true`.

@@ -401,7 +401,7 @@ These are not sent:
 
 Both checks run before any of your files leave the machine. A launch that fails one starts no job and leaves nothing in your repo: the snapshot's new objects are held in a temporary folder inside `.git/objects` until the launch is accepted.
 
-- **Secrets:** `gitleaks` scans the snapshot and every commit that is on no remote-tracking branch. In a repo without a remote, that is the whole history. A finding is reported with file, line and rule, never with its value. Remove the secret; if it is in an earlier commit, rewrite that commit. If it is not a secret, add `path:rule:line` to `.gitleaksignore`. `gitleaks` also reads a `.gitleaks.toml` in the repo, committed or not, and its allowlists can hide any finding, so check that file in a repo you do not trust. The scan finds known patterns, so it can miss a secret.
+- **Secrets:** `gitleaks` scans the snapshot and every commit that is on no remote-tracking branch. In a repo without a remote, that is the whole history. A finding is reported with file, line and rule, never with its value. `gitleaks` reads a `.gitleaks.toml` in the repo, committed or not, and its allowlists can hide any finding, so check that file in a repo you do not trust. The scan finds known patterns, so it can miss a secret.
 - **Size:** New files may add up to 100 MB (`max_new_mb`). New means in no commit of a remote-tracking branch, or, without a remote, not in your current commit. The refusal names the biggest files. History that is already pushed does not count, but it is sent to a host that does not have it yet.
 
 #### Config files
@@ -572,7 +572,7 @@ It needs `omp` 18.11.2 or newer and a stored login on the hub's machine; an API 
 The job gets the agent's system prompt, tools, model and thinking level, and keeps them when it is continued or reconnected. The agent must be one that `task` finds in your session.
 
 - `model` and `thinking` in the call win over the agent's.
-- `tools` in the call and the access policy can only narrow the agent's tools. Extension tools installed on the host are offered as well. `omp` 19.9.0 has no `generate_image` or `tts`; passing either fails with `Unknown tools in --tools`.
+- `tools` in the call and the access policy can only narrow the agent's tools. Extension tools installed on the host are offered as well. `omp` 19.9.0 has no `generate_image` or `tts`.
 - An agent without `spawns` cannot start subagents. If `spawns` names agents, the job is only asked to keep to them, with a warning.
 - An agent that needs MCP servers, preloaded skills or a skill allowlist is refused.
 - An output schema, `memory`, `prewalk`, `advisor` and `readSummarize: false` are left out, with a warning.
@@ -580,7 +580,7 @@ The job gets the agent's system prompt, tools, model and thinking level, and kee
 
 #### Faster checkouts with ovnfs
 
-A normal checkout has no build folders, so setup starts from nothing. If the host has `ovnfs` 0.13.6 or newer and its own copy of the repo, name that folder in the private entry:
+A normal checkout has no build folders, so setup starts from nothing. If the host has `ovnfs` 0.13.6 or newer (on its `PATH`, in `~/.local/bin` or in `~/go/bin`) and its own copy of the repo, name that folder in the private entry:
 
 ```json
 {
@@ -643,7 +643,7 @@ A host only lets the hub that made a checkout touch it. The hub knows itself by 
 - `schedule` and `cron` do not support `sync`, and `schedule` cannot follow a synced job.
 - `sync` cannot be combined with `continue` or `sessionId`.
 - A merge, rebase, cherry-pick, revert or unresolved conflict in your repo refuses the launch, unless you use `from: "commit"`.
-- Bare repositories and shallow clones are refused. Run `git fetch --unshallow` in a shallow clone.
+- Bare repositories and shallow clones are refused.
 
 For errors and their fixes, see [`TROUBLESHOOTING.md`](plugins/supervisor/src/client/TROUBLESHOOTING.md#synced-jobs).
 
