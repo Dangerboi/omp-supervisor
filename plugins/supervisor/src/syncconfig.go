@@ -23,11 +23,13 @@ const (
 // repoConfig is what one launch of a turned-on repository does, its commands chosen for the host.
 type repoConfig struct {
 	Setup, Check, EnvFile string
-	Needs                 []string
-	SecretScan            bool
-	HostCopies            map[string]string
-	MaxNewMB              int
-	Source                string
+	// Land is "branch" for a repository whose work always waits on its branch.
+	Land       string
+	Needs      []string
+	SecretScan bool
+	HostCopies map[string]string
+	MaxNewMB   int
+	Source     string
 }
 
 var commandPlatforms = []string{"linux", "darwin", "win32", "default"}
@@ -38,6 +40,7 @@ type configKeys struct {
 	setup, check        map[string]string
 	needs               []string
 	envFile             *string
+	land                *string
 	hostCopies          map[string]string
 	maxNewMB            *int
 }
@@ -123,6 +126,16 @@ func parseConfigKeys(raw json.RawMessage, where string, committed bool) (*config
 					}
 				}
 			}
+		case "land":
+			want := `"auto" or "branch"`
+			if committed {
+				want = `"branch": a committed file can only keep work from landing`
+			}
+			var land string
+			if err = decodeValue(value, &land, want); err == nil && land != "branch" && (committed || land != "auto") {
+				err = fmt.Errorf("must be %s", want)
+			}
+			keys.land = &land
 		case "setup":
 			keys.setup, err = decodeCommand(value)
 		case "check":
@@ -265,6 +278,9 @@ func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*
 		}
 		if keys.needs != nil {
 			cfg.Needs = keys.needs
+		}
+		if keys.land != nil {
+			cfg.Land = *keys.land
 		}
 		if keys.envFile != nil {
 			cfg.EnvFile = *keys.envFile

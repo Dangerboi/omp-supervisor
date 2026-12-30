@@ -75,7 +75,10 @@ type hostCheckout struct {
 }
 
 type hostCollected struct {
-	Commit             string   `json:"commit"`
+	Commit string `json:"commit"`
+	// SetupBase is the commit of what setup left, and Unfinished what the agent left half done.
+	SetupBase          string   `json:"setup_base"`
+	Unfinished         []string `json:"unfinished"`
 	CommittedLeftovers bool     `json:"committed_leftovers"`
 	Changed            bool     `json:"changed"`
 	Extras             []string `json:"extras"`

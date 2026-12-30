@@ -49,6 +49,12 @@ func (q *commandQueue) grantLocked() {
 // acquireCommandSlot waits for one of the host's command slots. A wait that ctx ends gives its
 // place up.
 func acquireCommandSlot(ctx context.Context, host string, limit int) (release func(), err error) {
+	return reserveCommandSlot(host, limit)(ctx)
+}
+
+// reserveCommandSlot takes a place in line at once; the returned func waits for its turn and must be
+// called.
+func reserveCommandSlot(host string, limit int) func(context.Context) (func(), error) {
 	if limit <= 0 {
 		limit = defaultMaxCommands
 	}
@@ -64,29 +70,31 @@ func acquireCommandSlot(ctx context.Context, host string, limit int) (release fu
 	q.grantLocked()
 	commandQueues.Unlock()
 
-	select {
-	case <-ready:
-	case <-ctx.Done():
-	}
-	release = func() {
+	return func(ctx context.Context) (func(), error) {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+		}
+		release := func() {
+			commandQueues.Lock()
+			defer commandQueues.Unlock()
+			q.running--
+			q.grantLocked()
+		}
+		if ctx.Err() == nil {
+			return release, nil
+		}
 		commandQueues.Lock()
-		defer commandQueues.Unlock()
-		q.running--
-		q.grantLocked()
+		queued := slices.Index(q.waiting, ready)
+		if queued >= 0 {
+			q.waiting = slices.Delete(q.waiting, queued, queued+1)
+		}
+		commandQueues.Unlock()
+		if queued < 0 {
+			release()
+		}
+		return nil, ctx.Err()
 	}
-	if ctx.Err() == nil {
-		return release, nil
-	}
-	commandQueues.Lock()
-	queued := slices.Index(q.waiting, ready)
-	if queued >= 0 {
-		q.waiting = slices.Delete(q.waiting, queued, queued+1)
-	}
-	commandQueues.Unlock()
-	if queued < 0 {
-		release()
-	}
-	return nil, ctx.Err()
 }
 
 type hostCommand struct {
@@ -95,6 +103,8 @@ type hostCommand struct {
 	Command   string `json:"command"`
 	EnvFile   string `json:"env_file"`
 	TimeoutMS int64  `json:"timeout_ms"`
+	// CommitSetup has the host commit what the command left, before omp starts.
+	CommitSetup bool `json:"commit_setup,omitempty"`
 }
 
 type hostCommandResult struct {
@@ -222,12 +232,46 @@ func hostExec(ctx context.Context, target *remoteMachine, command hostCommand, o
 	return result, &hostUnreachable{Op: op, Err: readErr}
 }
 
+// runHostCommand runs one command in a checkout, again when the connection dropped. timedOut covers
+// the limit on the host and the hub's own.
+func runHostCommand(ctx context.Context, jobID string, target *remoteMachine, command hostCommand, what string, output func(string)) (result hostCommandResult, timedOut bool, err error) {
+	deadline := time.Now().Add(syncSetupLimit)
+	for retries := 0; ; retries++ {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return result, true, err
+		}
+		command.TimeoutMS = max(left.Milliseconds(), 1)
+		attempt, cancel := context.WithTimeout(ctx, left+execReplyGrace)
+		result, err = hostExec(attempt, target, command, output)
+		overdue := attempt.Err() != nil
+		cancel()
+		if ctx.Err() != nil {
+			return result, false, err
+		}
+		if overdue && err != nil {
+			return result, true, nil
+		}
+		var unreachable *hostUnreachable
+		if !errors.As(err, &unreachable) || retries == maxSetupRetries {
+			return result, result.TimedOut, err
+		}
+		log.Printf("job %s: the connection dropped during %s, running it again: %v", jobID, what, err)
+		output("\n[the connection to the host dropped; running " + what + " again]\n")
+		select {
+		case <-ctx.Done():
+			return result, false, err
+		case <-time.After(syncRetryDelay):
+		}
+	}
+}
+
 // runSetup prepares a new checkout before omp starts. A failure ends the job here; an error is
 // returned only for what stopped it from being tried. ctx ends with the job, its deadline included.
 func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, hub string) error {
 	j.mu.RLock()
 	machine, logPath := j.Machine, j.LogPath+".stderr"
-	command := hostCommand{JobID: j.Sync.CheckoutID, HubID: hub, Command: j.Sync.Setup, EnvFile: j.Sync.EnvFile}
+	command := hostCommand{JobID: j.Sync.CheckoutID, HubID: hub, Command: j.Sync.Setup, EnvFile: j.Sync.EnvFile, CommitSetup: true}
 	j.mu.RUnlock()
 
 	// Without a command the call only checks that the env file is there.
@@ -244,53 +288,17 @@ func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, 
 	}
 	defer logFile.Close()
 
-	limit := syncSetupLimit
-	deadline := time.Now().Add(limit)
 	tail := &tailBuffer{max: setupTailBytes}
 	output := func(data string) {
 		_, _ = io.WriteString(logFile, data)
 		_, _ = io.WriteString(tail, data)
 	}
-	var result hostCommandResult
-	var timedOut bool
-	for retries := 0; ; retries++ {
-		left := time.Until(deadline)
-		if left <= 0 {
-			timedOut = true
-			break
-		}
-		command.TimeoutMS = max(left.Milliseconds(), 1)
-		attempt, cancel := context.WithTimeout(ctx, left+execReplyGrace)
-		result, err = hostExec(attempt, target, command, output)
-		overdue := attempt.Err() != nil
-		cancel()
-		if ctx.Err() != nil {
-			break
-		}
-		if overdue && err != nil {
-			timedOut, err = true, nil
-			break
-		}
-		var unreachable *hostUnreachable
-		if !errors.As(err, &unreachable) || retries == maxSetupRetries {
-			timedOut = result.TimedOut
-			break
-		}
-		log.Printf("job %s: the connection dropped during setup, running it again: %v", j.ID, err)
-		output("\n[the connection to the host dropped; running setup again]\n")
-		select {
-		case <-ctx.Done():
-		case <-time.After(syncRetryDelay):
-		}
-		if ctx.Err() != nil {
-			break
-		}
-	}
+	result, timedOut, err := runHostCommand(ctx, j.ID, target, command, "setup", output)
 
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if len(result.ChangedTracked) > 0 {
-		j.Sync.Warnings = append(j.Sync.Warnings, "Setup changed tracked files, which is part of the job's work now: "+strings.Join(result.ChangedTracked, ", "))
+		j.Sync.Warnings = append(j.Sync.Warnings, "Setup changed tracked files. That is committed before the agent starts and is not landed: "+strings.Join(result.ChangedTracked, ", "))
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -303,7 +311,7 @@ func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, 
 	case err != nil:
 		why = "could not run: " + sanitizeSecretString(err.Error())
 	case timedOut:
-		why = fmt.Sprintf("did not finish within %s", limit)
+		why = fmt.Sprintf("did not finish within %s", syncSetupLimit)
 	case result.ExitCode != 0:
 		why = fmt.Sprintf("failed with exit code %d", result.ExitCode)
 	default:

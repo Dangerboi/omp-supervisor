@@ -1537,6 +1537,8 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 		return nil, fmt.Errorf("job %s is still running setup on the host; send the message again once status shows sync.phase working", jobID)
 	case syncReconnecting:
 		return nil, fmt.Errorf("job %s lost the connection to its host and is reconnecting; send the message again once status shows sync.phase working", jobID)
+	case syncLanding:
+		return nil, fmt.Errorf("job %s's agent has finished and its work is being landed; send the message again once the job is final, which continues it in the same checkout", jobID)
 	case syncCollecting:
 		return nil, fmt.Errorf("job %s's agent has finished and its work is being collected; send the message again once the job is final, which continues it in the same checkout", jobID)
 	}

@@ -125,7 +125,8 @@ func newSyncEnv(t *testing.T) *syncEnv {
 	}
 	host := newSyncTestHost(t, omp)
 	repos := filepath.Join(host.Dir, "repos.json")
-	enabled, _ := json.Marshal(map[string]any{repo: map[string]any{"enabled": true, "secret_scan": false}})
+	// Work waits on its branch here, so a test of the way there sees the repository as it was.
+	enabled, _ := json.Marshal(map[string]any{repo: map[string]any{"enabled": true, "secret_scan": false, "land": "branch"}})
 	if err := os.WriteFile(repos, enabled, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -815,7 +816,7 @@ func TestSyncIsRefusedBeforeAnythingIsTouched(t *testing.T) {
 	}{
 		"Supervisor host": {map[string]any{"machine": "hub-test"}, "SSH host"},
 		"agent backend":   {map[string]any{"machine": "cloud"}, "SSH host"},
-		"unknown key":     {map[string]any{"sync": map[string]any{"land": true}}, `no option "land"`},
+		"unknown key":     {map[string]any{"sync": map[string]any{"push": true}}, `no option "push"`},
 		"unknown from":    {map[string]any{"sync": map[string]any{"from": "stash"}}, "sync.from"},
 		"continue":        {map[string]any{"continue": true}, "drop continue"},
 		"no cwd":          {map[string]any{"cwd": ""}, "needs cwd"},

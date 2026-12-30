@@ -90,6 +90,7 @@ const RUNS_AS_PLUGIN = (() => {
 })();
 const RPC_HOST_SOURCE = fileURLToPath(new URL("../src/client/omp-rpc-host.mjs", import.meta.url));
 const RESULT_MAX_CHARS = 8000;
+const SYNC_SPAWN_TIMEOUT_MS = 10 * 60 * 1000;
 const REMOTE_JOB_DEFAULT_MAX_TIME = "6h";
 const JOB_ENTRY_TYPE = "supervisor-job";
 const RESULT_MESSAGE_TYPE = "supervisor-result";
@@ -562,6 +563,8 @@ async function callSupervisorTool(endpoint, name, args, { signal, timeoutMs = 30
             method: "POST",
             redirect: "error",
             signal: combined,
+            // Bun otherwise ends a request after five minutes, whatever the signal allows.
+            timeout: false,
             headers,
             body: JSON.stringify({ jsonrpc: "2.0", id: `omp-plugin-${Date.now()}`, method: "tools/call", params: { name, arguments: args } }),
         });
@@ -845,8 +848,12 @@ const checkoutNote = sync => sync?.removed ? `checkout removed ${sync.removed}` 
 function syncLine(sync) {
     if (!isRecord(sync)) return "";
     if (sync.error) return `Its work could not be fetched. ${oneLine(sync.error, 1500)}`;
+    const landing = isRecord(sync.landing) ? sync.landing : undefined;
+    if (sync.landed && landing?.commit) return `Its work landed as ${String(landing.commit).slice(0, 8)} on ${landing.branch} (${landing.verified ? "checks passed" : "unverified: no check command"}).`;
     if (!sync.branch) return "Nothing changed, so there is no branch.";
-    return `Its work is on branch ${sync.branch}${sync.base ? `; see it with \`git diff ${sync.base}...${sync.branch}\`` : ""}.`;
+    const diff = sync.base ? `; see it with \`git diff ${sync.base}...${sync.branch}\`` : "";
+    if (landing?.state === "waiting" && landing.reason) return `Its work waits on ${sync.branch} because ${oneLine(landing.reason, 1500)}${diff}.`;
+    return `Its work is on branch ${sync.branch}${diff}.`;
 }
 
 function createJobTracker(pi) {
@@ -1059,8 +1066,10 @@ function createJobTracker(pi) {
         if (isShutdown?.()) return `Remote job ${jobLabel(job)} keeps running; this session ended.`;
         const res = await callSupervisorTool(resolveEndpoint(), "cancel", { job_id: job.jobId }, { timeoutMs: 15000 });
         if (settle(job, "canceled")) hand(job, undefined);
-        const collecting = res.ok && parseRecord(res.text)?.phase === "collecting";
-        return `Remote job ${jobLabel(job)} canceled.${collecting ? ` Its work is still being collected; remote op result with to ${job.jobId} says where it arrived.` : ""}`;
+        const answer = res.ok ? parseRecord(res.text) : undefined;
+        if (answer?.canceled === false) return `Remote job ${jobLabel(job)} was not canceled: ${oneLine(answer.reason, 500)} Read it with remote op result with to ${job.jobId}.`;
+        const unfinished = answer?.phase === "collecting" ? " Its work is still being collected" : answer?.phase === "landing" ? " Its work was about to land and stays on its branch" : "";
+        return `Remote job ${jobLabel(job)} canceled.${unfinished ? `${unfinished}; remote op result with to ${job.jobId} says where it arrived.` : ""}`;
     };
 
     const runHookJob = job => async ({ signal, isShutdown, reportProgress }) => {
@@ -1431,7 +1440,7 @@ function createRemoteTool(pi, tracker, identity) {
         query: str("models: substring of provider, id or selector; list/sessions: substring match"),
         machine: str("spawn/models/session/machines: exact id from machines; omitted means the default launch target"),
         cwd: str("spawn/schedule: working directory on the destination (spawn with sync: a directory of your repo on the hub's machine, default this session's); sessions: working-directory substring"),
-        sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])), allow_large: bool("only for after the user agreed to send large files") })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>, and your branch, index and files are not changed." })),
+        sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])), land: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("branch")])), allow_large: bool("only for after the user agreed to send large files") })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>. When the job ends done it is also put on the branch it started from as one commit, after a clean merge and the repo's check command; otherwise, or with {land: \"branch\"}, it only waits on supervisor/<job id>. Uncommitted work is never overwritten." })),
         agent: str("spawn with sync: run the job as this `task` agent, sending the hub its name, system prompt, tools, model, thinking level, spawns, source and your omp version."),
         model: str("spawn/schedule: model override, interpreted on the destination"),
         thinking: str("spawn/schedule: reasoning effort"),
@@ -1511,7 +1520,7 @@ function createRemoteTool(pi, tracker, identity) {
         parameters,
         approval: "read",
         loadMode: "essential",
-        async execute(toolCallId, params, signal, _onUpdate, ctx) {
+        async execute(toolCallId, params, signal, onUpdate, ctx) {
             const op = params.op;
             if (op !== "subagents" && params.subagentId?.trim()) return fail(`subagentId only works with op subagents; ${op} would act on the whole job. Use op subagents with action read, steer or cancel. Nothing was sent.`, { op });
             const pick = (pairs) => {
@@ -1522,7 +1531,7 @@ function createRemoteTool(pi, tracker, identity) {
             const sync = params.sync === true ? {} : params.sync || undefined;
             if (sync !== undefined) {
                 if (op !== "spawn") return fail(`sync only works with op spawn: the snapshot of your files is taken when a job starts, and ${op} starts none from them. Leave sync out. Nothing was sent.`, { op });
-                if (!isRecord(sync)) return fail("sync takes true or {from: \"working\" | \"commit\"}. Nothing was sent.", { op });
+                if (!isRecord(sync)) return fail("sync takes true or {from: \"working\" | \"commit\", land: \"auto\" | \"branch\"}. Nothing was sent.", { op });
             }
             const agentName = params.agent?.trim();
             if (agentName && (op !== "spawn" || sync === undefined)) return fail("agent only works with op spawn together with sync. Add sync, or leave agent out. Nothing was sent.", { op });
@@ -1576,8 +1585,13 @@ function createRemoteTool(pi, tracker, identity) {
                     ["tools", params.tools], ["max_cost", params.maxCost], ["caller_model_policy", ompCallerModelPolicy(ctx)],
                     ["secondary_parents", params.parents ?? params.secondaryParents], ["options", params.options], ...durable.pairs,
                 ]);
-                const res = await callSupervisorTool(resolveEndpoint(), "run", args, { signal, timeoutMs: 60000 });
-                if (!res.ok) return fail(`Supervisor run failed: ${res.error}. ${params.idempotencyKey !== undefined ? "A retry with the same idempotencyKey and arguments returns the job if this call launched one." : "Inspect the roster (op jobs) before retrying a spawn."}`, { op });
+                // With sync the hub scans the files and may start a model gateway before it answers.
+                if (sync) onUpdate?.({ content: [{ type: "text", text: `Starting ${name}${args.machine ? ` on ${args.machine}` : ""}: the hub is taking and checking a snapshot of your repo, which can take several minutes.` }], details: { op } });
+                const res = await callSupervisorTool(resolveEndpoint(), "run", args, { signal, timeoutMs: sync ? SYNC_SPAWN_TIMEOUT_MS : 60000 });
+                if (!res.ok) {
+                    const unanswered = sync && (res.error === "aborted" || res.error.endsWith("timed out")) ? "The hub goes on without this call, so the job may still start: find it with op jobs before spawning again. " : "";
+                    return fail(`Supervisor run failed: ${res.error}. ${unanswered}${params.idempotencyKey !== undefined ? "A retry with the same idempotencyKey and arguments returns the job if this call launched one." : "Inspect the roster (op jobs) before retrying a spawn."}`, { op });
+                }
                 const receipt = parseRecord(res.text) ?? {};
                 const jobId = typeof receipt.job_id === "string" ? receipt.job_id : "";
                 if (!jobId.startsWith("sub_")) return fail(`Supervisor returned no job id: ${res.text}. Inspect the roster before retrying.`, { op });

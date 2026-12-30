@@ -25,6 +25,7 @@ const (
 	syncWorking      = "working"
 	syncReconnecting = "reconnecting"
 	syncCollecting   = "collecting"
+	syncLanding      = "landing"
 
 	syncPromptPrefix = "You are working in a copy of the repository, made for this job. Uncommitted work is brought back to the original by itself when you finish, so do not push."
 )
@@ -52,7 +53,9 @@ var hubIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
 type syncSpec struct {
 	From       string
 	AllowLarge bool
-	agent      *agentSpec
+	// Land is "branch" when the call asks the work to wait, else empty.
+	Land  string
+	agent *agentSpec
 	// prior is set by a continuation, which reuses the finished job's checkout.
 	prior *jobSync
 }
@@ -108,6 +111,17 @@ type jobSync struct {
 	Agent    *jobAgent `json:"agent,omitempty"`
 	// Access is what the job's models run on; a continuation keeps it.
 	Access *modelAccess `json:"access,omitempty"`
+	// Land is "branch" for work that must wait on its branch.
+	Land string `json:"land,omitempty"`
+	// SetupBase is the commit that holds what setup left, and FrameBase the result an earlier landing
+	// took: a landing merges what came after the newest of them.
+	SetupBase string `json:"setup_base,omitempty"`
+	FrameBase string `json:"frame_base,omitempty"`
+	// Unfinished names what the agent left half done, which keeps the work from landing.
+	Unfinished []string   `json:"unfinished,omitempty"`
+	Landing    *landState `json:"landing,omitempty"`
+	// LandCheckout says the host may still hold the checkout the check ran in.
+	LandCheckout bool `json:"land_checkout,omitempty"`
 	// Landed marks work the user's branch has taken, so the checkout is not needed any more.
 	Landed bool `json:"landed,omitempty"`
 	// Removed is when the host's checkout was deleted.
@@ -150,8 +164,18 @@ func syncArg(args map[string]any) (*syncSpec, error) {
 			spec.agent = agent
 			continue
 		}
+		if key == "land" {
+			land, _ := value.(string)
+			if land != "auto" && land != "branch" {
+				return nil, fmt.Errorf(`sync.land must be "auto" or "branch"`)
+			}
+			if land == "branch" {
+				spec.Land = land
+			}
+			continue
+		}
 		if key != "from" {
-			return nil, fmt.Errorf(`sync has no option %q; it takes from: "working" (the default) or "commit", allow_large and agent`, key)
+			return nil, fmt.Errorf(`sync has no option %q; it takes from: "working" (the default) or "commit", land, allow_large and agent`, key)
 		}
 		from, _ := value.(string)
 		if from != "working" && from != "commit" {
@@ -170,7 +194,12 @@ func (spec jobSpec) childPrompt() string {
 }
 
 func (s *jobSync) next() *jobSync {
+	frame := s.FrameBase
+	if s.Landing != nil && s.Landing.Held {
+		frame = s.Landing.FrameResult
+	}
 	return &jobSync{
+		SetupBase: s.SetupBase, FrameBase: frame, Land: s.Land,
 		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
 		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind, HostCopy: s.HostCopy,
 		Setup: s.Setup, Check: s.Check, EnvFile: s.EnvFile, Agent: s.Agent, Access: s.Access, PickID: s.PickID,
@@ -208,8 +237,18 @@ func (j *Job) syncViewLocked() map[string]any {
 	if st.Changed != nil {
 		view["changed"] = *st.Changed
 	}
-	if st.Landed {
-		view["landed"] = true
+	if j.Status != "running" || st.Landing != nil {
+		view["landed"] = st.Landed
+	}
+	if l := st.Landing; l != nil {
+		landed := map[string]any{"state": l.State, "verified": l.Verified, "branch": st.Branch}
+		if l.State == landLanded {
+			landed["commit"] = l.Commit
+		}
+		if l.Reason != "" {
+			landed["reason"] = l.Reason
+		}
+		view["landing"] = landed
 	}
 	if !st.Removed.IsZero() {
 		view["removed"] = st.Removed.UTC().Format(time.RFC3339)
@@ -332,6 +371,10 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	}
 	logFile.Close()
 
+	land := spec.Sync.Land
+	if config.Land == "branch" {
+		land = config.Land
+	}
 	var kept *jobAgent
 	warnings := append(snap.Warnings, modelWarnings...)
 	if agent != nil {
@@ -349,6 +392,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		Root: snap.Root, CommonDir: snap.CommonDir, Subdir: snap.Subdir, Branch: snap.Branch, Head: snap.Head, Base: snap.Base,
 		RepoKey: syncRepoKey(hub, snap.CommonDir), CheckoutID: job.ID,
 		Setup: config.Setup, Check: config.Check, EnvFile: config.EnvFile, HostCopy: config.HostCopies[spec.Machine],
+		Land:     land,
 		Warnings: warnings,
 		Agent:    kept,
 		Access:   access,
@@ -733,9 +777,9 @@ func stopProcessGroup(pid int) {
 }
 
 type syncResult struct {
-	commit, branch string
-	changed        bool
-	warnings       []string
+	commit, branch, setup string
+	changed               bool
+	warnings, unfinished  []string
 }
 
 func (s *JobStore) collectSync(j *Job) {
@@ -776,6 +820,7 @@ func (s *JobStore) collectSync(j *Job) {
 		changed := result.changed
 		j.Sync.Changed = &changed
 		j.Sync.Warnings = append(j.Sync.Warnings, result.warnings...)
+		j.Sync.SetupBase, j.Sync.Unfinished = result.setup, result.unfinished
 	}
 	if j.Status != "running" || j.Sync.Pending == nil {
 		// A second cancel already published the job. Say where the work is if it arrived anyway.
@@ -789,6 +834,15 @@ func (s *JobStore) collectSync(j *Job) {
 	if err != nil {
 		j.Sync.Error = fmt.Sprintf("The work could not be collected: %s. It is still on %s in %s.", sanitizeSecretString(err.Error()), machine, st.Checkout)
 		log.Printf("job %s: %s", j.ID, j.Sync.Error)
+	} else if j.Sync.Pending.Status == "done" && j.Sync.Land != "branch" {
+		if result.changed {
+			land := s.startLandingLocked(j)
+			j.mu.Unlock()
+			s.save(j)
+			land()
+			return
+		}
+		j.Sync.Landing = &landState{State: landWaiting, Reason: "the job changed nothing"}
 	}
 	j.settleSyncLocked()
 	j.mu.Unlock()
@@ -831,12 +885,25 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 				commit = found.Commit
 			}
 		}
+		// fetchResult reads nothing when there is neither a result nor an extra to fetch, and the
+		// setup commit may be in the bundle only.
+		if found.SetupBase != "" && commit == "" && len(found.Extras) == 0 {
+			if err := runGit(ctx, root, nil, bundle, nil, "bundle", "unbundle", "-"); err != nil {
+				return err
+			}
+			return pruneExtras(ctx, root, j.ID, 0)
+		}
 		var err error
 		branch, err = fetchResult(ctx, root, j.ID, commit, found.Extras, bundle)
 		return err
 	})
 	if err != nil {
 		return result, err
+	}
+	if collected.Changed && isObjectID(collected.SetupBase) {
+		if _, err := gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+j.ID+"/setup", collected.SetupBase); err != nil {
+			return result, err
+		}
 	}
 	// Without a bundle there are no extras; an earlier collection may have left some.
 	if collected.Bytes == 0 {
@@ -849,7 +916,7 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 			return result, err
 		}
 	}
-	return syncResult{commit: collected.Commit, branch: branch, changed: collected.Changed, warnings: collected.Warnings}, nil
+	return syncResult{commit: collected.Commit, branch: branch, setup: collected.SetupBase, changed: collected.Changed, warnings: collected.Warnings, unfinished: collected.Unfinished}, nil
 }
 
 func (s *JobStore) discardSync(j *Job) {
@@ -886,8 +953,22 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 		return nil, false
 	}
 	pid := j.PID
+	landingNow := j.Sync.Phase == syncLanding
+	if landingNow && j.Sync.Landing.moving {
+		j.Sync.Landing.cancelAsked = true
+		resp := map[string]any{
+			"job_id": j.ID, "id": j.ID, "status": j.Status, "canceled": false, "phase": syncLanding,
+			"reason": fmt.Sprintf("too late to cancel: the work is being put on %s right now. If that fails, it waits on %s.", j.Sync.Branch, j.Sync.ResultBranch),
+		}
+		j.mu.Unlock()
+		return resp, true
+	}
 	if pending := j.Sync.Pending; pending != nil && pending.Status == "canceled" {
-		j.Sync.Error = fmt.Sprintf("Canceled again before the work was collected. It is still on %s in %s.", j.Machine, j.Sync.Checkout)
+		if landingNow {
+			j.Sync.Landing.State, j.Sync.Landing.Reason = landWaiting, landCanceledBy
+		} else {
+			j.Sync.Error = fmt.Sprintf("Canceled again before the work was collected. It is still on %s in %s.", j.Machine, j.Sync.Checkout)
+		}
 		cancel, child, monitor := j.Sync.cancel, j.rpc, j.monitorDone
 		live, machine, checkoutID := j.Sync.HostLive, j.Machine, j.Sync.CheckoutID
 		j.settleSyncLocked()
@@ -919,6 +1000,10 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 		j.mu.Lock()
 	} else {
 		s.endSyncLocked(j, syncEnd{Status: "canceled", ExitCode: -1})
+		// A landing has no agent to stop: its command and its wait in line end here.
+		if landingNow {
+			j.Sync.cancel()
+		}
 	}
 	resp := map[string]any{
 		"job_id":     j.ID,
@@ -957,7 +1042,8 @@ func (s *JobStore) recoverSync(j *Job) {
 	s.save(j)
 }
 
-// resumeSyncJobs takes up what a restart interrupted. It runs once the other stores are open.
+// resumeSyncJobs takes up what a restart interrupted. It runs once the other stores are open, and
+// before anything can start a landing.
 func (s *JobStore) resumeSyncJobs() {
 	s.mu.RLock()
 	var jobs []*Job
@@ -967,6 +1053,24 @@ func (s *JobStore) resumeSyncJobs() {
 		}
 	}
 	s.mu.RUnlock()
+
+	// No landing runs yet. Landings are taken up first, so that each holds its place in line before
+	// a job that is still collecting can ask for one.
+	ctx, cancel := context.WithTimeout(context.Background(), landCleanupLimit)
+	defer cancel()
+	if err := cleanLandingWorktrees(ctx, landDir()); err != nil {
+		log.Printf("what an interrupted landing left could not all be removed: %v", err)
+	}
+	slices.SortFunc(jobs, func(a, b *Job) int { return a.EndTime.Compare(b.EndTime) })
+	jobs = slices.DeleteFunc(jobs, func(j *Job) bool {
+		j.mu.RLock()
+		landingNow := j.Status == "running" && j.Sync.Pending != nil && j.Sync.Phase == syncLanding
+		j.mu.RUnlock()
+		if landingNow {
+			s.recoverLanding(j)
+		}
+		return landingNow
+	})
 	for _, j := range jobs {
 		j.mu.Lock()
 		switch {

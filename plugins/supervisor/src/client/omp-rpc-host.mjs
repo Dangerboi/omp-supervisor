@@ -210,6 +210,7 @@ const GIT_SETTINGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.longpaths=tr
 const LFS_POINTERS = ["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"];
 const UNFINISHED = { MERGE_HEAD: "merge", CHERRY_PICK_HEAD: "cherry-pick", REVERT_HEAD: "revert", "rebase-merge": "rebase", "rebase-apply": "rebase" };
 const EXTRA_REFS = "refs/supervisor-extra/";
+const SETUP_REF = `${EXTRA_REFS}setup`;
 const MAX_EXTRAS = 50;
 const GATEWAY_TOKEN_ENV = "OMP_SUPERVISOR_GATEWAY_TOKEN";
 const GATEWAY_WAIT = 120000;
@@ -832,7 +833,7 @@ function addedWorktrees(repo) {
 }
 // The newest-first tips of what the checkout's refs, stashes and worktrees hold that neither the result
 // nor the snapshot reaches.
-function extraCommits(repo, gitDir, worktrees, commit, base) {
+function extraCommits(repo, gitDir, worktrees, commit, base, setup) {
     const refs = git([...repo, "for-each-ref", "--format=%(objectname) %(refname)"]).split("\n").filter(Boolean)
         .map(line => line.split(" ")).filter(([, name]) => !name.startsWith(EXTRA_REFS));
     const candidates = [...refs.map(([id]) => id), ...worktrees.map(({ head }) => head)];
@@ -843,7 +844,7 @@ function extraCommits(repo, gitDir, worktrees, commit, base) {
         for (const file of ["rebase-merge/autostash", "rebase-apply/autostash", "MERGE_AUTOSTASH"])
             candidates.push(readOptional(path.join(own, file)).trim());
     const revisions = [...new Set(candidates)].filter(id => COMMIT_ID.test(id) && !/^0+$/.test(id));
-    const input = [...revisions, `^${commit}`, `^${base}`, ""].join("\n");
+    const input = [...revisions, `^${commit}`, `^${base}`, ...setup ? [`^${setup}`] : [], ""].join("\n");
     const unreached = git([...repo, "log", "--no-show-signature", "--ignore-missing", "--date-order", "--format=%H%x00%P%x00%s", "--stdin"], "git_failed", undefined, input)
         .split("\n").filter(Boolean).map(line => line.split("\0"));
     const reached = new Set(unreached.flatMap(([, parents]) => parents.split(" ")));
@@ -856,6 +857,23 @@ function extraWarning(found, checkout) {
         list.push(`and ${kept - named} more`);
     const dropped = found.length > kept ? ` Only the newest ${kept} were brought back; the others are only in ${checkout}.` : "";
     return `Commits or stashes of the agent that the result does not reach: ${found.length}. They are kept as extra refs of this job: ${list.join("; ")}.${dropped}`;
+}
+// What a setup that passed left becomes a commit of its own before omp starts, so that only what comes
+// after it counts as the job's work.
+function commitSetup(paths, home, jobId) {
+    const marker = readMarker(paths.marker(jobId));
+    const { dir, gitDir } = checkoutOf(paths, home, jobId, marker);
+    const repo = checkoutRepo(dir, gitDir);
+    const add = tryGit([...repo, "add", "-A", "--ignore-errors"]);
+    if (add.status !== 0 && add.status !== 1)
+        throw new HostError("git_failed", gitFailure([...repo, "add"], add));
+    if (git([...repo, "write-tree"]) !== git([...repo, "rev-parse", "HEAD^{tree}"])) {
+        ensureIdentity(repo);
+        git([...repo, "commit", "-q", "--no-verify", "--no-gpg-sign", "-m", `Setup of ${jobId}`]);
+    }
+    const head = git([...repo, "rev-parse", "HEAD"]);
+    const { setup: _, ...plain } = marker;
+    writeMarker(paths.marker(jobId), head === marker.base ? plain : { ...plain, setup: head });
 }
 // Returns the collect header; a bundle is written to bundleFile when bytes is above 0.
 function collectCheckout(paths, home, request, bundleFile) {
@@ -878,6 +896,7 @@ function collectCheckout(paths, home, request, bundleFile) {
         fs.rmSync(path.join(gitDir, lock), { force: true });
     if (tryGit([...repo, "rev-parse", "-q", "--verify", "HEAD^{commit}"]).status !== 0)
         throw broken();
+    const setup = marker.setup ?? "";
     const warnings = [];
     const unfinished = new Set(Object.keys(UNFINISHED).filter(name => fs.existsSync(path.join(gitDir, name)))
         .map(name => name === "rebase-apply" && fs.existsSync(path.join(gitDir, name, "applying")) ? "git am" : UNFINISHED[name]));
@@ -895,6 +914,8 @@ function collectCheckout(paths, home, request, bundleFile) {
     }
     else if (add.status !== 0)
         throw new HostError("git_failed", gitFailure(addArgs, add));
+    if (onlyHere)
+        unfinished.add("commit of files that could not be added");
     for (const line of git([...repo, "diff-index", "--cached", "--no-renames", "HEAD"]).split("\n"))
         if (/^:(?!160000)\d{6} 160000 /.test(line))
             warnings.push(`${line.slice(line.indexOf("\t") + 1)} is a git repository of its own: only its commit id is in the result. Its files are in ${checkout}.`);
@@ -923,8 +944,8 @@ function collectCheckout(paths, home, request, bundleFile) {
         git([...repo, "commit", "-q", "--no-verify", "--no-gpg-sign", "--allow-empty", "-m", `Uncommitted work of ${jobId}`]);
     }
     const commit = git([...repo, "rev-parse", "HEAD"]);
-    const changed = git([...repo, "rev-parse", "HEAD^{tree}"]) !== git([...repo, "rev-parse", `${base}^{tree}`])
-        || Boolean(tip) && !holds(base, tip);
+    const changed = git([...repo, "rev-parse", "HEAD^{tree}"]) !== git([...repo, "rev-parse", `${setup || base}^{tree}`])
+        || Boolean(tip) && !holds(setup || base, tip);
     const worktrees = addedWorktrees(repo);
     for (const { dir } of worktrees) {
         if (!lstat(dir))
@@ -939,7 +960,7 @@ function collectCheckout(paths, home, request, bundleFile) {
     for (const entry of git([...repo, "ls-files", "-s", "-z"]).split("\0"))
         if (entry.startsWith("160000 ") && lstat(path.join(checkout, entry.slice(entry.indexOf("\t") + 1), ".git")))
             onlyHere = true;
-    const found = extraCommits(repo, gitDir, worktrees, commit, base);
+    const found = extraCommits(repo, gitDir, worktrees, commit, base, setup);
     const extras = found.slice(0, MAX_EXTRAS).map(({ id }) => id);
     if (found.length)
         warnings.push(extraWarning(found, checkout));
@@ -949,19 +970,23 @@ function collectCheckout(paths, home, request, bundleFile) {
     // After a reset to an ancestor of the snapshot the hub already has HEAD, and git refuses an empty bundle.
     const wanted = changed && git([...repo, "rev-list", "--count", "HEAD", `^${base}`]) !== "0" ? ["HEAD"] : [];
     wanted.push(...refs);
+    // The hub merges from the setup commit, which the result need not hold after a reset.
+    const own = changed && setup ? [SETUP_REF] : [];
+    wanted.push(...own);
     let bytes = 0;
     if (wanted.length) {
         try {
             refs.forEach((ref, i) => git([...repo, "update-ref", ref, extras[i]]));
+            own.forEach(ref => git([...repo, "update-ref", ref, setup]));
             git([...repo, "bundle", "create", bundleFile, ...wanted, `^${base}`]);
         }
         finally {
-            for (const ref of refs)
+            for (const ref of [...refs, ...own])
                 tryGit([...repo, "update-ref", "-d", ref]);
         }
         bytes = fs.statSync(bundleFile).size;
     }
-    return { type: "sync_collect", commit, committed_leftovers: committed, changed, extras, bytes, warnings, only_here: onlyHere };
+    return { type: "sync_collect", commit, setup_base: setup, committed_leftovers: committed, changed, extras, bytes, warnings, only_here: onlyHere, unfinished: [...unfinished] };
 }
 // The checkout's id, once its marker says it belongs to the hub that asks.
 function ownedJob(paths, request) {
@@ -2091,7 +2116,7 @@ async function runExec(request, { home, header, paths }) {
     const { dir: checkout, gitDir, present } = checkoutOf(paths, home, jobId, readMarker(paths.marker(jobId)));
     if (!present?.isDirectory())
         throw new HostError("unknown_checkout", `The checkout ${checkout} is gone.`);
-    const { command = "", timeout_ms: timeout } = request;
+    const { command = "", timeout_ms: timeout, commit_setup: commit } = request;
     if (typeof command !== "string" || command.includes("\0"))
         throw new HostError("invalid_request", "Invalid command");
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 86400000)
@@ -2114,7 +2139,10 @@ async function runExec(request, { home, header, paths }) {
                 fs.rmSync(record, { force: true });
         }
     }
-    await sendReply({ type: "exec", ...result, changed_tracked: command ? changedTracked(checkout, gitDir) : [] });
+    const changed = command ? changedTracked(checkout, gitDir) : [];
+    if (command && commit && result.exit_code === 0 && !result.timed_out)
+        commitSetup(paths, home, jobId);
+    await sendReply({ type: "exec", ...result, changed_tracked: changed });
     process.stdin.destroy();
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)

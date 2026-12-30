@@ -246,7 +246,8 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) error {
 		return fmt.Errorf("the checkout holds work that cannot be brought back: %s", hostText(strings.Join(collected.Warnings, " ")))
 	}
 	want := collected.Extras
-	if collected.Commit != st.Base {
+	// A setup commit alone is not the job's work.
+	if collected.Commit != st.Base && collected.Commit != collected.SetupBase {
 		want = append(slices.Clone(want), collected.Commit)
 	}
 	if collected.Changed {
@@ -325,6 +326,7 @@ func listCheckouts(machine string) (*remoteMachine, map[string]hostListed, error
 // cleanCheckouts removes every checkout that is due, one host at a time. A host with nothing due is
 // not contacted.
 func (s *JobStore) cleanCheckouts() {
+	s.cleanLandCheckouts()
 	due := map[string][]checkoutKey{}
 	now := time.Now()
 	for key, jobs := range s.checkoutJobs() {
@@ -357,6 +359,23 @@ func (s *JobStore) cleanCheckouts() {
 				break
 			}
 		}
+	}
+}
+
+// cleanLandCheckouts removes the checkouts of checks that a landing could not remove itself.
+func (s *JobStore) cleanLandCheckouts() {
+	s.mu.RLock()
+	var left []*Job
+	for _, j := range s.jobs {
+		j.mu.RLock()
+		if j.Sync != nil && j.Sync.LandCheckout && j.Sync.Phase != syncLanding {
+			left = append(left, j)
+		}
+		j.mu.RUnlock()
+	}
+	s.mu.RUnlock()
+	for _, j := range left {
+		_ = s.removeLandCheckout(context.Background(), j)
 	}
 }
 
@@ -403,6 +422,10 @@ func checkoutRow(machine string, entry hostListed, jobs []*Job) map[string]any {
 	row := map[string]any{"host": machine, "job_id": entry.JobID, "bytes": entry.Bytes}
 	if created, err := time.Parse(time.RFC3339, entry.Created); err == nil {
 		row["age"] = time.Since(created).Truncate(time.Minute).String()
+	}
+	if job, ok := strings.CutPrefix(entry.JobID, landCheckStem); ok && len(jobs) == 0 {
+		row["stays"] = fmt.Sprintf("it holds the check of job %s's landing and goes with it", job)
+		return row
 	}
 	if len(jobs) == 0 {
 		row["stays"] = "this hub has no record of the job"
