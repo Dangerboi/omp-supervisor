@@ -145,6 +145,30 @@ func gitCommit(ctx context.Context, root, rev string) (string, error) {
 	return id, err
 }
 
+// unheldCommit returns the first of ids that no ref of the repository reaches.
+func unheldCommit(ctx context.Context, root string, ids []string) (string, error) {
+	for _, id := range ids {
+		if !isObjectID(id) {
+			return id, nil
+		}
+		have, err := gitCommit(ctx, root, id)
+		if err != nil {
+			return "", err
+		}
+		if have == "" {
+			return id, nil
+		}
+		ref, err := gitOutput(ctx, root, nil, "for-each-ref", "--count=1", "--format=%(refname)", "--contains="+id)
+		if err != nil {
+			return "", err
+		}
+		if ref == "" {
+			return id, nil
+		}
+	}
+	return "", nil
+}
+
 // repoCommonDir returns the git common dir of the checkout cwd is in, and refuses a folder a
 // snapshot cannot be taken of.
 func repoCommonDir(ctx context.Context, cwd string) (string, error) {

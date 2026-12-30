@@ -620,7 +620,11 @@ func TestRemovalRecordsWhatItCollected(t *testing.T) {
 				job.mu.RLock()
 				st := *job.Sync
 				job.mu.RUnlock()
-				collected, err := collectOnce(context.Background(), job, job.Machine, &st)
+				target, err := syncTarget(job.Machine)
+				if err != nil {
+					t.Fatal(err)
+				}
+				collected, err := collectOnce(context.Background(), job, target, &st, false)
 				if err != nil {
 					t.Fatal(err)
 				}

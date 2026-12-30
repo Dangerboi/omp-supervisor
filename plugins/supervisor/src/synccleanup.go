@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"slices"
@@ -230,91 +229,24 @@ func (s *JobStore) setRemoving(jobs []*Job, at time.Time) {
 func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 	ctx, cancel := context.WithTimeout(context.Background(), syncCollectLimit)
 	defer cancel()
-	root := st.gitRoot()
-	if _, err := os.Stat(root); err != nil {
+	if _, err := os.Stat(st.gitRoot()); err != nil {
 		return false, fmt.Errorf("the source repository %s is gone: %w", st.Root, err)
 	}
-	var branch string
-	aside := st.setsAside(j.ID)
-	collected, err := hostSyncCollect(ctx, target, st.RepoKey, st.CheckoutID, st.Base, func(found hostCollected, bundle io.Reader) error {
-		if aside {
-			found, _ = setAside(found, st.Result)
-		}
-		want := found.Extras
-		if found.Changed {
-			want = append(slices.Clone(want), found.Commit)
-		}
-		// With nothing new, fetching could only drop extra refs an earlier collection brought back.
-		missing, err := unheldCommit(ctx, root, want)
-		if err != nil {
-			return err
-		}
-		// The setup commit is under a ref of its own, written below, so it only has to be there.
-		if missing == "" && found.Changed && isObjectID(found.SetupBase) {
-			have, err := gitCommit(ctx, root, found.SetupBase)
-			if err != nil {
-				return err
-			}
-			if have == "" {
-				missing = found.SetupBase
-			}
-		}
-		if missing == "" {
-			return nil
-		}
-		branch, err = readCollected(ctx, root, j.ID, found, bundle)
-		return err
-	})
+	result, err := collectOnce(ctx, j, target, &st, true)
 	if err != nil {
 		return false, err
 	}
-	if aside {
-		collected, aside = setAside(collected, st.Result)
+	var onlyHere error
+	if result.onlyHere {
+		onlyHere = fmt.Errorf("the checkout holds work that cannot be brought back: %s", hostText(strings.Join(result.warnings, " ")))
 	}
-	want := collected.Extras
-	// A setup commit alone is not the job's work.
-	if collected.Commit != st.Base && collected.Commit != collected.SetupBase {
-		want = append(slices.Clone(want), collected.Commit)
-	}
-	if collected.Changed {
-		// Also where another ref holds the commit: the job names a branch of its own for its result.
-		if branch == "" && (st.ResultBranch == "" || st.Result != collected.Commit) {
-			if branch, err = setResult(ctx, root, j.ID, collected.Commit); err != nil {
-				return false, err
-			}
-		}
-		if isObjectID(collected.SetupBase) {
-			if _, err := gitOutput(ctx, root, nil, "update-ref", jobRef(j.ID, "setup"), collected.SetupBase); err != nil {
-				return false, err
-			}
-		}
-	}
-	missing, err := unheldCommit(ctx, root, want)
-	if err != nil {
-		return false, err
-	}
-	if missing != "" {
-		return false, fmt.Errorf("commit %s of the checkout is under no ref in %s", clipText(missing, 80), root)
-	}
-	changed := collected.Changed || aside
-	built, err := st.Repair.buildsOn(ctx, root, collected.Commit)
-	if err != nil {
-		return false, err
+	for i, warning := range result.warnings {
+		result.warnings[i] = hostText(warning)
 	}
 	j.mu.Lock()
-	closed := j.closeRepairLocked(built)
 	late = j.Sync.Error.Text != ""
-	j.Sync.Changed, j.Sync.Extras, j.Sync.Error = &changed, len(collected.Extras), hostNote{}
-	j.Sync.SetupBase, j.Sync.Unfinished = collected.SetupBase, collected.Unfinished
-	if changed {
-		j.Sync.Result = collected.Commit
-		if branch != "" {
-			j.Sync.ResultBranch = branch
-		}
-	}
-	for _, warning := range collected.Warnings {
-		j.Sync.addWarningsLocked(j.Machine, hostText(warning))
-	}
+	closed := j.recordResultLocked(result)
+	j.Sync.Error = hostNote{}
 	if late {
 		j.collectedLateLocked()
 		if l := j.Sync.Landing; closed && l != nil && l.State == landWaiting {
@@ -322,34 +254,7 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 		}
 	}
 	j.mu.Unlock()
-	if collected.OnlyHere {
-		return late, fmt.Errorf("the checkout holds work that cannot be brought back: %s", hostText(strings.Join(collected.Warnings, " ")))
-	}
-	return late, nil
-}
-
-// unheldCommit returns the first of ids that no ref of the repository reaches.
-func unheldCommit(ctx context.Context, root string, ids []string) (string, error) {
-	for _, id := range ids {
-		if !isObjectID(id) {
-			return id, nil
-		}
-		have, err := gitCommit(ctx, root, id)
-		if err != nil {
-			return "", err
-		}
-		if have == "" {
-			return id, nil
-		}
-		ref, err := gitOutput(ctx, root, nil, "for-each-ref", "--count=1", "--format=%(refname)", "--contains="+id)
-		if err != nil {
-			return "", err
-		}
-		if ref == "" {
-			return id, nil
-		}
-	}
-	return "", nil
+	return late, onlyHere
 }
 
 // listCheckouts asks one host for this hub's checkouts, by job id.
@@ -450,15 +355,10 @@ func (s *JobStore) collectLateOne(key checkoutKey) error {
 	if target == nil {
 		return fmt.Errorf("machine %s is no longer configured as a remote host", key.machine)
 	}
-	if st.HostLive {
-		ctx, cancel := context.WithTimeout(context.Background(), checkoutHostLimit)
-		defer cancel()
-		if err := stopHostAgent(ctx, target, st.CheckoutID, ""); err != nil {
-			return err
-		}
-		jobs[0].mu.Lock()
-		jobs[0].Sync.HostLive = false
-		jobs[0].mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), checkoutHostLimit)
+	defer cancel()
+	if err := stopLeftAgent(ctx, jobs[0], target, &st); err != nil {
+		return err
 	}
 	late, err := bringBack(target, jobs[0], st)
 	s.recordCollected(jobs)
@@ -523,35 +423,6 @@ func (s *JobStore) noticeLateWork(j *Job) {
 	j.mu.RUnlock()
 	if note != "" {
 		s.deliverNote(j, hostNote{Text: note}, "collected-late")
-	}
-}
-
-// deliverNote brings a note about a job to whoever launched it, once it is in the job's record.
-func (s *JobStore) deliverNote(j *Job, note hostNote, event string) {
-	j.mu.Lock()
-	id, parent, caller := j.ID, j.ParentSessionID, j.Caller
-	durable, ended := j.CompletionNotify != nil, j.Status != "running"
-	if durable && ended {
-		// The completion notice goes out again, and carries the note.
-		j.resetCompletionNotificationLocked()
-	}
-	j.mu.Unlock()
-	s.save(j)
-	switch {
-	case durable:
-		// A job that still runs sends its notice when it ends.
-		if ended {
-			armCompletionNotification(j)
-		}
-	case completionAgent(parent) != nil:
-		err := checkCompletionAgentPermission(parent, callerIdentity{Name: caller})
-		if err == nil {
-			text := viewFor(callerIdentity{Name: caller}).text(note)
-			_, err = deliverToAgent(parent, id, fmt.Sprintf("Supervisor job %s: %s", id, text), id+":"+event)
-		}
-		if err != nil {
-			log.Printf("job %s: its parent was not told: %v", id, err)
-		}
 	}
 }
 
