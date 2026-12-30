@@ -164,7 +164,7 @@ func loadAccessPolicy() (*accessPolicy, error) {
 	if path == "" {
 		return nil, nil
 	}
-	data, err := readConfigFile(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if !explicit && errors.Is(err, os.ErrNotExist) {
 			return nil, nil

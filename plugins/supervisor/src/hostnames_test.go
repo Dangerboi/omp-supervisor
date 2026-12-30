@@ -183,37 +183,26 @@ func TestACronAndAScheduleKeepHiddenHostsToThemselves(t *testing.T) {
 	}
 }
 
-func TestAnswersReadNoFileWhereNothingIsHidden(t *testing.T) {
-	newHoldEnv(t)
-	plain := jobFrom(t, `{"id":"sub_local","status":"done","machine":"hub-test","report":"go test"}`)
-	synced := syncedRecord(t, "sub_synced", "jumpbox")
-	// The hub reads the machines to launch anything.
-	if _, err := loadRemoteMachines(); err != nil {
+func TestAnswersAskSSHNothingWhereNothingIsHidden(t *testing.T) {
+	e := newHoldEnv(t)
+	e.addHost("jumpbox", nil)
+	fake := filepath.Join(filepath.SplitList(os.Getenv("PATH"))[0], "ssh")
+	data, err := os.ReadFile(fake)
+	if err != nil {
 		t.Fatal(err)
 	}
-	reads := 0
-	old := readConfigFile
-	readConfigFile = func(path string) ([]byte, error) {
-		reads++
-		return old(path)
-	}
-	t.Cleanup(func() { readConfigFile = old })
-	for _, job := range []*Job{plain, synced} {
-		for name, handler := range map[string]func() string{
-			"status": func() string {
-				_, out := callTool(t, handleStatus, map[string]any{"job_id": job.ID})
-				data, _ := json.Marshal(out)
-				return string(data)
-			},
-			"notice": func() string { return completionAgentText(job, "event") },
-		} {
-			if text := handler(); job == synced && !strings.Contains(text, "jumpbox") {
-				t.Errorf("%s changed: %s", name, text)
-			}
+	log := filepath.Join(e.bin, "asked")
+	e.write(fake, `[ "$1" = -G ] && echo x >> `+shellQuote(log)+`
+`+strings.TrimPrefix(string(data), "#!/bin/sh\n"))
+	sshResolutions.Clear()
+	job := syncedRecord(t, "sub_synced", "jumpbox")
+	for _, tool := range []string{"status", "result"} {
+		if _, text := served(t, tool, map[string]any{"job_id": job.ID}); !strings.Contains(text, "jumpbox") {
+			t.Errorf("%s changed: %s", tool, text)
 		}
 	}
-	if reads != 0 {
-		t.Errorf("%d reads of the machines and policy files", reads)
+	if asked, _ := os.ReadFile(log); len(asked) != 0 {
+		t.Errorf("ssh was asked about a host %d times", strings.Count(string(asked), "x"))
 	}
 }
 

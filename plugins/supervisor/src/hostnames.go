@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -85,9 +84,7 @@ func (v *hostView) clean(text string) string {
 	}
 	if !v.loaded {
 		v.loaded = true
-		if !nobodyHidden() {
-			v.hide, v.err = hiddenHosts(context.Background(), v.caller)
-		}
+		v.hide, v.err = hiddenHosts(context.Background(), v.caller)
 	}
 	switch {
 	case v.err != nil:
@@ -202,41 +199,14 @@ func toolError(ctx context.Context, err error) *mcp.CallToolResult {
 	return mcp.NewToolResultError(errorText(callerFrom(ctx), err))
 }
 
-type machinesStamp struct {
-	path      string
-	modified  time.Time
-	size      int64
-	restricts bool
-}
-
-// machinesSeen is what the machines file said the last time the hub read it.
-var machinesSeen atomic.Pointer[machinesStamp]
-
-// nobodyHidden reports, without reading a file, that there is no policy and that the machines file is
-// the one in which the hub last saw no machine closed to anyone.
-func nobodyHidden() bool {
-	if path, explicit := accessPolicyPath(); path != "" {
-		if _, err := os.Stat(path); explicit || !errors.Is(err, os.ErrNotExist) {
-			return false
-		}
-	}
-	path, err := remoteMachinesFile()
-	if err != nil {
-		return false
-	}
-	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return true
-	}
-	seen := machinesSeen.Load()
-	return err == nil && seen != nil && !seen.restricts && seen.path == path && seen.size == info.Size() && seen.modified.Equal(info.ModTime())
-}
-
 type sshResolved struct {
 	hostname string
 	jumps    []string
 	at       time.Time
 }
+
+// How long what ssh made of a destination is believed.
+const sshResolvedTTL = 10 * time.Minute
 
 // sshResolutions caches what ssh makes of a destination, a failure too, which answering would else
 // ask for again and again.
@@ -258,7 +228,7 @@ func sshResolve(ctx context.Context, target *remoteMachine) sshResolved {
 		return sshResolved{}
 	}
 	key := strings.Join(args, "\x00")
-	if cached, ok := sshResolutions.Load(key); ok && time.Since(cached.(sshResolved).at) < hostToolsTTL {
+	if cached, ok := sshResolutions.Load(key); ok && time.Since(cached.(sshResolved).at) < sshResolvedTTL {
 		return cached.(sshResolved)
 	}
 	call, cancel := context.WithTimeout(ctx, 10*time.Second)

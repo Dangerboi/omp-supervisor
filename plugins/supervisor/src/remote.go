@@ -59,30 +59,18 @@ func remoteMachinesFile() (string, error) {
 	return filepath.Join(home, ".omp", "supervisor", "machines.json"), nil
 }
 
-// readConfigFile reads the files that say which machines there are and who may use them.
-var readConfigFile = os.ReadFile
-
 func loadRemoteMachines() (map[string]remoteMachine, error) {
 	p, err := remoteMachinesFile()
 	if err != nil {
 		return nil, err
 	}
-	// Looked at before the read, so that a later write shows.
-	info, statErr := os.Stat(p)
-	data, err := readConfigFile(p)
+	data, err := os.ReadFile(p)
 	if err != nil {
 		return nil, unreadable(fmt.Errorf("read remote machines: %w", err))
 	}
 	var targets map[string]remoteMachine
 	if err = json.Unmarshal(data, &targets); err != nil {
 		return nil, unreadable(fmt.Errorf("remote machine configuration: %w", err))
-	}
-	if statErr == nil {
-		seen := machinesStamp{path: p, modified: info.ModTime(), size: info.Size()}
-		for _, target := range targets {
-			seen.restricts = seen.restricts || target.Policy != nil && target.Policy.Callers != nil
-		}
-		machinesSeen.Store(&seen)
 	}
 	return targets, nil
 }
