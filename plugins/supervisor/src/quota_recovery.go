@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -123,14 +124,20 @@ func (s *JobStore) resumeAfterQuota(j *Job) {
 func (s *JobStore) launchQuotaResume(j *Job) (int, error) {
 
 	continuationMu.Lock()
-	defer continuationMu.Unlock()
+	unlock := sync.OnceFunc(continuationMu.Unlock)
+	defer unlock()
 	j.mu.Lock()
-	if !j.quotaPausedLocked() || j.deadlinePassedLocked(time.Now()) {
+	if j.quotaResuming || !j.quotaPausedLocked() || j.deadlinePassedLocked(time.Now()) {
 		j.mu.Unlock()
 		return 0, nil
 	}
 	resume := &workerAttach{job: j, attempt: j.Retry.RecoveryAttempt, logPath: j.LogPath}
 	spec := j.continuationSpecLocked()
+	if j.Sync != nil {
+		// Ending the job ends what this start waits for.
+		ctx, cancel := context.WithCancel(context.Background())
+		spec.ctx, j.Sync.cancel = ctx, cancel
+	}
 	caller := j.Caller
 	j.mu.Unlock()
 
@@ -146,6 +153,19 @@ func (s *JobStore) launchQuotaResume(j *Job) (int, error) {
 	spec.Prompt = quotaResumePrompt
 	spec.Caller = callerIdentity{Name: caller}
 	spec.attach = resume
+	if spec.Sync != nil && spec.Sync.prior.Access.throughGateway() {
+		// The start waits for the gateway and ssh, which no other continuation should wait for. The
+		// mark keeps a second resume of this job out; the claim is checked again when omp has started.
+		j.mu.Lock()
+		j.quotaResuming = true
+		j.mu.Unlock()
+		unlock()
+		defer func() {
+			j.mu.Lock()
+			j.quotaResuming = false
+			j.mu.Unlock()
+		}()
+	}
 	_, err := startJob(spec)
 	return resume.attempt, err
 }

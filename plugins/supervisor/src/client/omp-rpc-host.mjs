@@ -188,6 +188,106 @@ const LFS_POINTERS = ["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "
 const UNFINISHED = { MERGE_HEAD: "merge", CHERRY_PICK_HEAD: "cherry-pick", REVERT_HEAD: "revert", "rebase-merge": "rebase", "rebase-apply": "rebase" };
 const EXTRA_REFS = "refs/supervisor-extra/";
 const MAX_EXTRAS = 50;
+const GATEWAY_TOKEN_ENV = "OMP_SUPERVISOR_GATEWAY_TOKEN";
+const GATEWAY_WAIT = 120000;
+const HELD_BACK_EXCEPT = /"type"\s*:\s*"(extension_ui_response|set_ask_dialog)"/;
+// The extension of a job that reaches models through the hub's gateway. It is written into a file from
+// its own source, so it may use nothing but what it is passed.
+export function gatewayExtension(pi, { baseUrl, tokenEnv, providers }, confirm) {
+    const routed = model => model?.transport === "pi-native" && model.baseUrl === baseUrl;
+    const refuse = (provider, id) => {
+        throw new Error(`Nothing was sent to ${provider}${id ? ` for ${provider}/${id}` : ""}: the request does not go through the Supervisor's model gateway, which this job routes only ${providers.join(", ")} through.`);
+    };
+    // omp asks a stream hook only for a request that does not take the gateway, so the hook sends nothing.
+    const guard = provider => ({ stream: model => refuse(provider, model?.id), generateImage: async model => refuse(provider, model?.id) });
+    for (const provider of providers)
+        pi.registerProvider(provider, { baseUrl, apiKey: tokenEnv, transport: "pi-native", ...guard(provider), webSearch: async () => refuse(provider) });
+    const guarded = new Set(providers);
+    const guardOthers = ctx => {
+        for (const model of [...ctx.modelRegistry.getAll(), ...ctx.modelRegistry.getAll("image")])
+            if (!guarded.has(model.provider)) {
+                guarded.add(model.provider);
+                pi.registerProvider(model.provider, guard(model.provider));
+            }
+    };
+    pi.on("session_start", async (_event, ctx) => {
+        try {
+            guardOthers(ctx);
+            // A model chosen before its provider was routed still points at the provider itself.
+            const chosen = ctx.model;
+            if (chosen && providers.includes(chosen.provider) && !routed(chosen)) {
+                const fresh = ctx.modelRegistry.find(chosen.provider, chosen.id);
+                if (!routed(fresh) || !await pi.setModel(fresh))
+                    throw new Error(`${chosen.provider}/${chosen.id} cannot be routed through the gateway`);
+            }
+            confirm("routed");
+        }
+        catch (error) {
+            confirm(`failed: ${error.message}`);
+        }
+    });
+    // A provider can be discovered after the session started.
+    pi.on("before_agent_start", (_event, ctx) => guardOthers(ctx));
+    // An agent can print the token it inherited. It is masked in what tools answer, so that omp neither
+    // saves it nor shows it to the model, and in what goes out to the model, which also carries what
+    // no tool_result hook sees: the output of a job that finished in the background.
+    const scrub = (value, secret, depth) => {
+        if (typeof value === "string")
+            return value.includes(secret) ? value.replaceAll(secret, "[redacted]") : value;
+        if (!value || typeof value !== "object" || ArrayBuffer.isView(value) || depth > 32)
+            return value;
+        let out;
+        for (const key of Object.keys(value)) {
+            const clean = scrub(value[key], secret, depth + 1);
+            if (clean !== value[key])
+                (out ??= Array.isArray(value) ? value.slice() : { ...value })[key] = clean;
+        }
+        return out ?? value;
+    };
+    const masked = value => {
+        const secret = process.env[tokenEnv];
+        return secret ? scrub(value, secret, 0) : value;
+    };
+    pi.on("tool_result", event => {
+        const content = masked(event.content), details = masked(event.details);
+        if (content !== event.content || details !== event.details)
+            return { content, details };
+    });
+    pi.on("context", event => {
+        const messages = masked(event.messages);
+        if (messages !== event.messages)
+            return { messages };
+    });
+    pi.on("before_subagent_spawn", event => {
+        const unrouted = pattern => pattern.includes("/") && !providers.includes(pattern.slice(0, pattern.indexOf("/")));
+        if (event.patterns.length && event.patterns.every(unrouted))
+            return { block: true, reason: `The ${event.agent} agent asks for ${event.patterns.join(", ")}, but this job reaches only ${providers.join(", ")} through the Supervisor's model gateway.` };
+    });
+}
+function gatewayLaunch(value) {
+    const strings = list => Array.isArray(list) && list.length > 0 && list.every(item => typeof item === "string" && item && !item.includes("\0"));
+    if (!value || !Number.isInteger(value.port) || value.port < 1 || value.port > 65535
+        || typeof value.token !== "string" || !/^[A-Za-z0-9_-]+$/.test(value.token) || !strings(value.providers))
+        throw new Error("Invalid gateway");
+    return value;
+}
+// What a launch with a gateway writes for omp. The folder is the job's own, so that a later launch or
+// removal of the job clears what a killed launcher left.
+function launchDir(paths, jobId) {
+    return path.join(paths.tmp, `launch-${jobId}`);
+}
+function writeGateway(dir, gateway) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const config = { baseUrl: `http://127.0.0.1:${gateway.port}`, tokenEnv: GATEWAY_TOKEN_ENV, providers: gateway.providers };
+    const confirmed = path.join(dir, "routed");
+    const extension = path.join(dir, "gateway.mjs");
+    fs.writeFileSync(extension, `import { writeFileSync } from "node:fs";
+export default function (pi) {
+    (${gatewayExtension.toString()})(pi, ${JSON.stringify(config)}, outcome => writeFileSync(${JSON.stringify(confirmed)}, outcome));
+}
+`, { mode: 0o600 });
+    return { extension, confirmed };
+}
 class HostError extends Error {
     constructor(code, message) {
         super(message);
@@ -666,6 +766,7 @@ function removeCheckout(paths, request) {
     if (aliveIn(paths, jobId))
         throw new HostError("busy", `Something is still running in the checkout of job ${jobId}, so nothing was removed.`);
     removeTree(checkout);
+    removeTree(launchDir(paths, jobId));
     if (fs.existsSync(paths.checkouts))
         for (const name of fs.readdirSync(paths.checkouts))
             if (name.startsWith(`.new-${jobId}.`))
@@ -759,6 +860,16 @@ const SYNC_OPS = {
     async job_state(request, { home, paths }) {
         await sendReply({ type: "job_state", ...runState(ownedJob(paths, request), home) });
     },
+    async model_access(request, { binary }) {
+        const asked = request.models;
+        if (!Array.isArray(asked) || asked.length > 200 || !asked.every(model => typeof model === "string"))
+            throw new HostError("invalid_request", "Invalid models");
+        const catalog = ompJson(binary, ["models", "--json"]);
+        if (!Array.isArray(catalog?.models))
+            throw new HostError("models_failed", "`omp models --json` failed on the host, so it cannot be told which models it has a login for.");
+        const listed = new Set(catalog.models.map(model => model?.selector ?? `${model?.provider}/${model?.id}`));
+        await sendReply({ type: "model_access", available: asked.filter(model => listed.has(model)) });
+    },
     async job_stop(request, { paths }) {
         const record = readMarker(runRecord(paths, ownedJob(paths, request)));
         await sendReply({ type: "job_stop", stopped: !record || await stopRun(record) });
@@ -813,6 +924,7 @@ export async function runHost() {
     const binary = process.env.OMP_BIN || (process.platform === "win32"
         ? path.join(home, "AppData", "Local", "omp", "omp.exe") : path.join(home, ".local", "bin", "omp"));
     let lines, child, run, deadline, killTimer, closing = false, timedOut = false;
+    let gate, gateFailed = false;
     const stop = () => {
         if (closing)
             return;
@@ -844,6 +956,12 @@ export async function runHost() {
     };
     process.on("SIGTERM", stop);
     process.on("SIGINT", stop);
+    const deliver = line => {
+        if (!child.stdin.write(line + "\n")) {
+            process.stdin.pause();
+            child.stdin.once("drain", () => process.stdin.resume());
+        }
+    };
     const forward = line => {
         if (closing || !child)
             return;
@@ -852,10 +970,36 @@ export async function runHost() {
             stop();
             return;
         }
-        if (!child.stdin.write(line + "\n")) {
-            process.stdin.pause();
-            child.stdin.once("drain", () => process.stdin.resume());
-        }
+        // Nothing that could make omp send a request passes until the extension has routed the providers.
+        if (gate && !HELD_BACK_EXCEPT.test(line.slice(0, 200)))
+            gate.held.push(line);
+        else
+            deliver(line);
+    };
+    const closeGate = () => {
+        if (gate)
+            clearInterval(gate.poll);
+        gate = undefined;
+    };
+    const openGate = (confirmed, secret) => {
+        const giveUp = Date.now() + (Number(process.env.OMP_SUPERVISOR_GATEWAY_WAIT_MS) || GATEWAY_WAIT);
+        gate = { held: [] };
+        gate.poll = setInterval(() => {
+            const outcome = readOptional(confirmed);
+            if (!outcome && Date.now() < giveUp)
+                return;
+            const { held } = gate;
+            closeGate();
+            if (outcome === "routed") {
+                if (!closing)
+                    held.forEach(deliver);
+                return;
+            }
+            gateFailed = true;
+            const said = outcome.replaceAll(secret, "[redacted]");
+            process.stderr.write(`The model gateway extension did not route omp on this host, so no request was sent: ${said || "it did not load"}\n`);
+            stop();
+        }, 50);
     };
     const header = await readHeader(process.stdin);
     if (closing)
@@ -867,7 +1011,14 @@ export async function runHost() {
     try {
         if (header.line.length > 65536)
             throw new Error("Launch configuration exceeds limit");
-        const input = JSON.parse(header.line.toString("utf8"));
+        let input;
+        try {
+            input = JSON.parse(header.line.toString("utf8"));
+        }
+        catch {
+            // The parser's message quotes the line, which can hold the gateway token.
+            throw new Error("Launch configuration is not valid JSON");
+        }
         if (input && Object.hasOwn(SYNC_OPS, input.op)) {
             await runSyncOp(input, { home, binary, header, paths: hostPaths(home) });
             return;
@@ -892,6 +1043,10 @@ export async function runHost() {
             }
             if (!fs.statSync(options.cwd).isDirectory())
                 throw new Error("Working directory is not a directory");
+            const gateway = input.gateway === undefined ? undefined : gatewayLaunch(input.gateway);
+            if (gateway && input.job_id === undefined)
+                throw new Error("A gateway needs a job_id");
+            let gatewayDir = "", routing;
             if (input.job_id !== undefined) {
                 const paths = hostPaths(home);
                 const record = runRecord(paths, ownedJob(paths, input));
@@ -903,14 +1058,10 @@ export async function runHost() {
                     return;
                 run = newRun(record, input.session_id, () => closing);
                 process.on("SIGHUP", stop);
+                gatewayDir = launchDir(paths, input.job_id);
+                removeTree(gatewayDir);
             }
             let overlayDir = "";
-            if (options.config) {
-                overlayDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rpc-host-"));
-                const overlay = path.join(overlayDir, "config.json");
-                fs.writeFileSync(overlay, JSON.stringify(options.config), { mode: 0o600 });
-                options.args = [`--config=${overlay}`, ...options.args];
-            }
             const dropOverlay = () => { if (overlayDir) {
                 try {
                     fs.rmSync(overlayDir, { recursive: true, force: true });
@@ -919,16 +1070,31 @@ export async function runHost() {
                 overlayDir = "";
             } };
             process.on("exit", dropOverlay);
+            if (gateway) {
+                overlayDir = gatewayDir;
+                routing = writeGateway(overlayDir, gateway);
+                options.args = ["-e", routing.extension, ...options.args];
+            }
+            if (options.config) {
+                overlayDir ||= fs.mkdtempSync(path.join(os.tmpdir(), "omp-rpc-host-"));
+                const overlay = path.join(overlayDir, "config.json");
+                fs.writeFileSync(overlay, JSON.stringify(options.config), { mode: 0o600 });
+                options.args = [`--config=${overlay}`, ...options.args];
+            }
             const env = childEnv({ ...process.env, ...envFileValues(input.env_file, home) });
             if (run)
                 env[RUN_MARKER] = run.token;
+            if (gateway)
+                env[GATEWAY_TOKEN_ENV] = gateway.token;
             child = spawn(binary, options.args, { cwd: options.cwd, env, stdio: ["pipe", "pipe", run ? "pipe" : "inherit"], detached: process.platform !== "win32", windowsHide: true });
             if (run)
-                run.attach(child);
+                run.attach(child, gateway?.token);
             else
                 child.stdout.pipe(process.stdout);
-            child.on("error", error => { process.stderr.write(`OMP launch failed: ${error.message}\n`); process.exitCode = 1; lines?.close(); process.stdin.destroy(); clearTimeout(deadline); });
-            child.on("exit", code => { clearTimeout(deadline); clearTimeout(killTimer); lines?.close(); process.stdin.destroy(); process.exitCode = timedOut ? 124 : code ?? 1; run?.ended(process.exitCode); });
+            if (routing)
+                openGate(routing.confirmed, gateway.token);
+            child.on("error", error => { process.stderr.write(`OMP launch failed: ${error.message}\n`); process.exitCode = 1; lines?.close(); process.stdin.destroy(); clearTimeout(deadline); closeGate(); });
+            child.on("exit", code => { clearTimeout(deadline); clearTimeout(killTimer); closeGate(); lines?.close(); process.stdin.destroy(); process.exitCode = timedOut ? 124 : gateFailed ? 1 : code ?? 1; run?.ended(process.exitCode); });
             child.stdin.on("error", stop);
             deadline = setTimeout(() => { timedOut = true; process.stderr.write("Remote agent deadline exceeded\n"); stop(); }, options.timeout);
             if (!header.ended) {
@@ -1332,8 +1498,131 @@ function frameWatcher(record, save, stopping) {
         }
     };
 }
-// The marker and record of one launch. omp's output goes on to the hub as it is; a hub that stops
-// reading, or is gone, does not stop the record.
+const CHUNK_HEAD = Buffer.from('{"type":"rpc_chunk"');
+// Replaces a secret in a byte stream with a mask of the same length, so that the byte counts of omp's
+// frames stay right. The secret holds no newline, and no character a JSON string escapes.
+export function redaction(secret) {
+    const needle = Buffer.from(secret), mask = Buffer.from("[redacted]".padEnd(needle.length, "*").slice(0, needle.length));
+    const none = Buffer.alloc(0);
+    const cover = bytes => {
+        let found = false;
+        for (let at = bytes.indexOf(needle); at >= 0; at = bytes.indexOf(needle, at + needle.length)) {
+            mask.copy(bytes, at);
+            found = true;
+        }
+        return found;
+    };
+    // The length of the longest end of bytes that begins the secret.
+    const begun = bytes => {
+        for (let length = Math.min(needle.length - 1, bytes.length); length > 0; length--)
+            if (bytes.subarray(bytes.length - length).equals(needle.subarray(0, length)))
+                return length;
+        return 0;
+    };
+    // For plain output: only an end that may be the start of the secret waits for the next chunk.
+    const text = () => {
+        let carry = none;
+        return {
+            push(chunk) {
+                const bytes = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+                cover(bytes);
+                const kept = bytes.length - begun(bytes);
+                carry = Buffer.from(bytes.subarray(kept));
+                return bytes.subarray(0, kept);
+            },
+            end() {
+                const rest = carry;
+                carry = none;
+                return rest;
+            },
+        };
+    };
+    // For omp's frames: whole lines pass. A frame too large for one line is cut into base64 chunks, which
+    // are redacted decoded; a chunk that ends like the start of the secret waits for the next one.
+    const frames = () => {
+        let parts = [], size = 0, held;
+        const release = out => {
+            if (!held)
+                return;
+            out.push(held.changed ? Buffer.from(`${JSON.stringify({ ...held.frame, data: held.data.toString("base64") })}\n`) : held.line);
+            held = undefined;
+        };
+        const line = (bytes, out) => {
+            cover(bytes);
+            let chunk;
+            if (bytes.subarray(0, CHUNK_HEAD.length).equals(CHUNK_HEAD)) {
+                try {
+                    const frame = JSON.parse(bytes.toString("utf8"));
+                    const data = Buffer.from(String(frame.data), "base64");
+                    chunk = { line: bytes, frame, data, changed: cover(data) };
+                }
+                catch { }
+            }
+            if (chunk && held && held.frame.chunkId === chunk.frame.chunkId && chunk.frame.index === held.frame.index + 1)
+                for (let length = 1; length < needle.length; length++) {
+                    const tail = held.data.length - length;
+                    if (tail >= 0 && held.data.subarray(tail).equals(needle.subarray(0, length))
+                        && chunk.data.subarray(0, needle.length - length).equals(needle.subarray(length))) {
+                        mask.copy(held.data, tail, 0, length);
+                        mask.copy(chunk.data, 0, length);
+                        held.changed = chunk.changed = true;
+                    }
+                }
+            release(out);
+            if (!chunk)
+                out.push(bytes);
+            else {
+                held = chunk;
+                if (!begun(chunk.data) || chunk.frame.index >= chunk.frame.count - 1)
+                    release(out);
+            }
+        };
+        const join = out => out.length === 1 ? out[0] : Buffer.concat(out);
+        return {
+            push(bytes) {
+                const out = [];
+                let from = 0;
+                for (let at; (at = bytes.indexOf(10, from)) >= 0; from = at + 1) {
+                    const tail = bytes.subarray(from, at + 1);
+                    line(parts.length ? Buffer.concat([...parts, tail]) : tail, out);
+                    parts = [];
+                    size = 0;
+                }
+                if (from < bytes.length) {
+                    parts.push(bytes.subarray(from));
+                    size += bytes.length - from;
+                }
+                // A line this long is no frame: it passes in pieces.
+                if (size > WATCH_LINE_LIMIT) {
+                    const whole = Buffer.concat(parts);
+                    cover(whole);
+                    const kept = whole.length - begun(whole);
+                    release(out);
+                    out.push(whole.subarray(0, kept));
+                    parts = [Buffer.from(whole.subarray(kept))];
+                    size = whole.length - kept;
+                }
+                return join(out);
+            },
+            end() {
+                const out = [];
+                release(out);
+                if (parts.length) {
+                    const rest = Buffer.concat(parts);
+                    cover(rest);
+                    out.push(rest);
+                }
+                parts = [];
+                size = 0;
+                return join(out);
+            },
+        };
+    };
+    return { text, frames };
+}
+// The marker and record of one launch. omp's output goes on to the hub as it is, except that a secret
+// given to omp is masked before it is passed on or recorded; a hub that stops reading, or is gone, does
+// not stop the record.
 function newRun(file, sessionId = "", stopping) {
     const token = randomBytes(16).toString("hex");
     const record = { token, launcher: process.pid, launcher_start: processStart(process.pid), session_id: sessionId };
@@ -1350,7 +1639,9 @@ function newRun(file, sessionId = "", stopping) {
     };
     const watch = frameWatcher(record, save, stopping);
     let lost = false, stall, closed;
-    const attach = child => {
+    const attach = (child, secret) => {
+        const masked = secret ? redaction(secret) : undefined;
+        const frames = masked?.frames(), errors = masked?.text();
         const drop = () => {
             lost = true;
             clearTimeout(stall);
@@ -1358,18 +1649,26 @@ function newRun(file, sessionId = "", stopping) {
         };
         process.stdout.on("error", drop);
         process.stderr.on("error", () => { });
-        child.stdout.on("data", chunk => {
-            watch(chunk);
-            if (lost || process.stdout.write(chunk))
+        const emit = bytes => {
+            if (!bytes.length)
+                return;
+            watch(bytes);
+            if (lost || process.stdout.write(bytes))
                 return;
             child.stdout.pause();
             stall = setTimeout(drop, Number(process.env.OMP_SUPERVISOR_STALL_MS) || STALL_LIMIT);
             process.stdout.once("drain", () => { clearTimeout(stall); child.stdout.resume(); });
-        });
-        child.stderr.on("data", chunk => {
-            if (process.stderr.writableLength < 1024 * 1024)
-                process.stderr.write(chunk);
-        });
+        };
+        child.stdout.on("data", frames ? chunk => emit(frames.push(chunk)) : emit);
+        const say = bytes => {
+            if (bytes.length && process.stderr.writableLength < 1024 * 1024)
+                process.stderr.write(bytes);
+        };
+        child.stderr.on("data", errors ? chunk => say(errors.push(chunk)) : say);
+        if (masked) {
+            child.stdout.on("end", () => emit(frames.end()));
+            child.stderr.on("end", () => say(errors.end()));
+        }
         closed = new Promise(resolve => child.on("close", resolve));
         if (child.pid) {
             record.omp = child.pid;

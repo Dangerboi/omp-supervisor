@@ -100,6 +100,8 @@ type jobSync struct {
 	Unsent string `json:"unsent,omitempty"`
 	// HostLive marks that the host may still run this job's omp: it is stopped before collecting.
 	HostLive bool `json:"host_live,omitempty"`
+	// Access is what the job's models run on; a continuation keeps it.
+	Access *modelAccess `json:"access,omitempty"`
 	// Landed marks work the user's branch has taken, so the checkout is not needed any more.
 	Landed bool `json:"landed,omitempty"`
 	// Removed is when the host's checkout was deleted.
@@ -154,7 +156,7 @@ func (s *jobSync) next() *jobSync {
 	return &jobSync{
 		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
 		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind,
-		Setup: s.Setup, Check: s.Check, EnvFile: s.EnvFile,
+		Setup: s.Setup, Check: s.Check, EnvFile: s.EnvFile, Access: s.Access,
 	}
 }
 
@@ -260,7 +262,7 @@ func syncRepoKey(hub, commonDir string) string {
 
 // startSyncJob takes the snapshot while the caller waits, so it holds the files as they were, and
 // leaves the transfer to a goroutine.
-func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Duration) (*Job, error) {
+func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Duration, want modelWanted) (_ *Job, err error) {
 	store := globalStore
 	if strings.TrimSpace(spec.CWD) == "" {
 		return nil, fmt.Errorf("sync needs cwd: the folder on the Supervisor host of the repository to copy")
@@ -278,6 +280,17 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	if err != nil {
 		return nil, fmt.Errorf("cannot read this hub's id: %w", err)
 	}
+	// Before anything of the repository is read: a host that cannot run the model gets no snapshot.
+	access, lease, modelWarnings, err := chooseModelAccess(ctx, remote, spec.Machine, job.ID, want)
+	if err != nil {
+		return nil, err
+	}
+	started := false
+	defer func() {
+		if !started && lease != nil {
+			hubGateway().Revoke(job.ID)
+		}
+	}()
 	snap, err := takeSnapshot(ctx, cwd, job.ID, spec.Sync.From == "commit")
 	if err != nil {
 		return nil, err
@@ -303,9 +316,12 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		Root: snap.Root, CommonDir: snap.CommonDir, Subdir: snap.Subdir, Branch: snap.Branch, Head: snap.Head, Base: snap.Base,
 		RepoKey: syncRepoKey(hub, snap.CommonDir), CheckoutID: job.ID,
 		Setup: config.Setup, Check: config.Check, EnvFile: config.EnvFile,
-		Warnings: snap.Warnings,
+		Warnings: append(snap.Warnings, modelWarnings...),
+		Access:   access,
 		cancel:   cancel, launched: launched,
 	}
+	job.reportAccessModel(access)
+	spec.lease = lease
 	job.captureDone = make(chan struct{})
 	if limit > 0 {
 		job.Deadline = job.StartTime.Add(limit)
@@ -315,13 +331,76 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	store.armDeadlineLocked(job)
 	job.mu.Unlock()
 
+	started = true
 	goSync(func() { store.prepareSync(prepareCtx, job, spec, remote, launched) })
 	return job, nil
 }
 
+// reportAccessModel makes a job name the model this machine resolved for it, until omp names its own.
+func (j *Job) reportAccessModel(access *modelAccess) {
+	if access != nil {
+		j.Model = modelBase(access.Model)
+		j.ModelResolved = j.Model
+	}
+}
+
+// continueGatewaySync answers for a continuation at once and starts its omp afterwards. The checkout
+// is already on the host, so the job is preparing until omp gets its launch line.
+func continueGatewaySync(spec jobSpec, job *Job, limit time.Duration) (*Job, error) {
+	store := globalStore
+	logFile, err := os.OpenFile(job.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open log file: %w", err)
+	}
+	logFile.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	launched := make(chan struct{})
+	job.Sync = spec.Sync.prior.next()
+	job.Sync.Phase, job.Sync.cancel, job.Sync.launched = syncPreparing, cancel, launched
+	job.reportAccessModel(job.Sync.Access)
+	job.captureDone = make(chan struct{})
+	if limit > 0 {
+		job.Deadline = job.StartTime.Add(limit)
+	}
+	store.add(job)
+	job.mu.Lock()
+	store.armDeadlineLocked(job)
+	job.mu.Unlock()
+
+	spec.attach = &workerAttach{job: job, logPath: job.LogPath}
+	spec.ctx = ctx
+	goSync(func() {
+		defer close(launched)
+		_, err := startJob(spec)
+		store.settlePrepare(job, err)
+	})
+	return job, nil
+}
+
+// beginWork ends the preparing of a synced job, right before its omp is started.
+func (s *JobStore) beginWork(j *Job) error {
+	j.mu.Lock()
+	if j.Status != "running" || j.Sync.Pending != nil {
+		j.mu.Unlock()
+		return fmt.Errorf("job %s ended before omp started", j.ID)
+	}
+	if j.Sync.Phase != syncPreparing {
+		j.mu.Unlock()
+		return nil
+	}
+	j.Sync.Phase = syncWorking
+	j.mu.Unlock()
+	return s.save(j)
+}
+
 func (s *JobStore) prepareSync(ctx context.Context, j *Job, spec jobSpec, remote *remoteMachine, launched chan struct{}) {
 	defer close(launched)
-	err := s.sendAndStart(ctx, j, spec, remote)
+	s.settlePrepare(j, s.sendAndStart(ctx, j, spec, remote))
+}
+
+// settlePrepare ends a job whose start failed, and drops what one that ended early left behind.
+func (s *JobStore) settlePrepare(j *Job, err error) {
 	j.mu.Lock()
 	if err != nil && j.Status == "running" && j.Sync.Pending == nil {
 		j.Report = fmt.Sprintf("The synced job could not start on %s: %s", j.Machine, sanitizeSecretString(err.Error()))
@@ -398,6 +477,7 @@ func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remot
 	}
 	spec.CWD = checkout.CWD
 	spec.attach = &workerAttach{job: j, logPath: logPath}
+	spec.ctx = ctx
 	_, err = startJob(spec)
 	return err
 }
@@ -440,26 +520,18 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 		j.deadlineTimer = nil
 	}
 	preparing := st.Phase == syncPreparing
-	if st.Phase == syncSetup {
-		// No omp runs yet: nothing else stops the command or closes the capture.
-		if st.cancel != nil {
-			st.cancel()
-		}
-		j.finishCaptureLocked()
+	// Ends a transfer, a setup command, a reconnect, or an omp start waiting for the gateway.
+	if st.cancel != nil {
+		st.cancel()
 	}
-	if st.Phase == syncReconnecting {
-		if st.cancel != nil {
-			st.cancel()
-		}
+	// No omp runs in these phases: nothing else closes the capture.
+	if preparing || st.Phase == syncSetup || st.Phase == syncReconnecting {
 		j.finishCaptureLocked()
 	}
 	st.Pending, st.Phase = &end, syncCollecting
 	if preparing {
-		st.Discard = true
-		if st.cancel != nil {
-			st.cancel()
-		}
-		j.finishCaptureLocked()
+		// A continuation's checkout holds the work of the jobs before it.
+		st.Discard = st.CheckoutID == j.ID
 		j.settleSyncLocked()
 	}
 	return true
@@ -532,6 +604,11 @@ func (j *Job) settleSyncLocked() {
 		j.TerminationReason = end.TerminationReason
 	}
 	j.Sync.Pending, j.Sync.Phase = nil, ""
+	if j.Sync.Access.throughGateway() {
+		// Outside the job's lock: the gateway asks jobs for their status under its own.
+		id := j.ID
+		goSync(func() { hubGateway().Revoke(id) })
+	}
 }
 
 // publishSync runs once, after the status turned final.

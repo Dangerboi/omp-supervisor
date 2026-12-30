@@ -99,7 +99,7 @@ func (s *JobStore) reconnect(ctx context.Context, j *Job) {
 			return
 		}
 		if err == nil {
-			err = s.resumeRun(j, state)
+			err = s.resumeRun(ctx, j, state)
 		}
 		if err == nil {
 			s.save(j)
@@ -173,7 +173,7 @@ func stopHostAgent(ctx context.Context, target *remoteMachine, checkoutID string
 
 // resumeRun ends the job from the host's record or starts omp again. An error it returns leaves the
 // job reconnecting.
-func (s *JobStore) resumeRun(j *Job, state hostRun) error {
+func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 	j.mu.Lock()
 	st := j.Sync
 	if j.Status != "running" || st.Pending != nil || st.Phase != syncReconnecting || j.deadlinePassedLocked(time.Now()) {
@@ -204,6 +204,7 @@ func (s *JobStore) resumeRun(j *Job, state hostRun) error {
 		}
 		spec.Caller = callerIdentity{Name: j.Caller}
 		spec.attach = &workerAttach{job: j, logPath: j.LogPath, reconnect: true}
+		spec.ctx = ctx
 		j.mu.Unlock()
 		s.save(j)
 		_, err := startJob(spec)
@@ -216,7 +217,8 @@ func (s *JobStore) resumeRun(j *Job, state hostRun) error {
 			return nil
 		}
 		// ssh ended before it read the launch line: the connection is still the problem.
-		if errors.Is(err, syscall.EPIPE) && st.Phase == syncReconnecting {
+		var unreachable *hostUnreachable
+		if (errors.Is(err, syscall.EPIPE) || errors.As(err, &unreachable)) && st.Phase == syncReconnecting {
 			st.Resumes--
 			return err
 		}

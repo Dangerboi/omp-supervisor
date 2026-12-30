@@ -31,6 +31,16 @@ function act(text) {
   streaming = true;
   for (const match of text.matchAll(/\[write ([\w.-]+)\]/g)) fs.writeFileSync(match[1], match[1] + "\n");
   if (text.includes("[side]")) require("child_process").execSync("git checkout -q -b side && git commit -q --allow-empty -m side-work && git checkout -q -");
+  if (text.includes("[env]")) {
+    // Not NAME=value, which the hub would mask by a rule of its own.
+    const env = Object.entries(process.env).map(([key, value]) => key + " is " + value).join("\n");
+    send({ type: "tool_execution_start", toolCallId: "1", toolName: "bash" });
+    send({ type: "tool_execution_end", toolCallId: "1", toolName: "bash", result: { content: [{ type: "text", text: env }] } });
+    process.stderr.write(env + "\n");
+    streaming = false;
+    say(env);
+    return end();
+  }
   if (text.includes("[hold]")) return;
   if (text.includes("[vanish]")) process.exit(0);
   if (text.includes("[cost]")) process.exit(3);
@@ -46,7 +56,10 @@ send({ type: "ready", supportsAgentPromptSourceAndAside: true });
 require("readline").createInterface({ input: process.stdin }).on("line", line => {
   const command = JSON.parse(line);
   const response = { type: "response", id: command.id, command: command.type, success: true };
-  if (command.type === "get_state") response.data = { sessionId: "fake-session-1", isStreaming: streaming, queuedMessageCount: 0 };
+  // A job without sync starts in the home folder and is another session than a synced one.
+  const resumed = argv.indexOf("-r") < 0 ? "" : argv[argv.indexOf("-r") + 1];
+  const session = resumed || (process.cwd() === os.homedir() ? "fake-session-plain" : "fake-session-1");
+  if (command.type === "get_state") response.data = { sessionId: session, isStreaming: streaming, queuedMessageCount: 0 };
   send(response);
   if (["prompt", "steer", "follow_up"].includes(command.type)) act(command.message);
 }).on("close", () => process.exit(0));

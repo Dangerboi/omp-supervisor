@@ -386,6 +386,20 @@ func (m *modelGateway) Close() {
 	m.stopServers()
 }
 
+// Revoke drops jobID's entry, whichever Acquire made it, also one an earlier hub made.
+func (m *modelGateway) Revoke(jobID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	client := m.clients[jobID]
+	if client == nil {
+		return
+	}
+	client.dropped = true
+	delete(m.clients, jobID)
+	m.saveLocked()
+	m.armIdleLocked()
+}
+
 func (m *modelGateway) restoreLocked(jobID string, current, previous *gatewayClient) {
 	if m.clients[jobID] != current {
 		return
@@ -820,6 +834,11 @@ func (m *modelGateway) awaitToken(ctx context.Context, addr, token, jobID string
 	}
 }
 
+// gatewayMissingModelError names a granted model the gateway has no login for.
+type gatewayMissingModelError struct{ Model, message string }
+
+func (e *gatewayMissingModelError) Error() string { return e.message }
+
 func missingGatewayModel(body []byte, models []string) error {
 	var list struct {
 		Data []struct {
@@ -836,7 +855,7 @@ func missingGatewayModel(body []byte, models []string) error {
 	for _, model := range models {
 		if !served[model] {
 			provider, _, _ := strings.Cut(model, "/")
-			return fmt.Errorf("the gateway cannot serve %s: omp on this machine has no login stored for %s (an API key in the environment alone does not count), or the model id is unknown. Log in with `omp auth-broker login %s`; store an API key with `omp auth import -`, given {\"version\":1,\"credentials\":[{\"provider\":%q,\"credential\":{\"type\":\"api_key\",\"key\":\"...\"}}]} on stdin (with a configured auth broker: `omp auth-broker migrate --from-local --include-env`); or name another model", model, provider, provider, provider)
+			return &gatewayMissingModelError{Model: model, message: fmt.Sprintf("the gateway cannot serve %s: omp on this machine has no login stored for %s (an API key in the environment alone does not count), or the model id is unknown. Log in with `omp auth-broker login %s`; store an API key with `omp auth import -`, given {\"version\":1,\"credentials\":[{\"provider\":%q,\"credential\":{\"type\":\"api_key\",\"key\":\"...\"}}]} on stdin (with a configured auth broker: `omp auth-broker migrate --from-local --include-env`); or name another model", model, provider, provider, provider)}
 		}
 	}
 	return nil

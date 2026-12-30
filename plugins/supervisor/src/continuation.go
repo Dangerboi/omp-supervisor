@@ -67,6 +67,9 @@ func continueFinishedJob(jobID, mode, text string, source *PromptSource, caller 
 		"session_id":       child.SessionID,
 		"log_path":         child.LogPath,
 	}
+	if child.phaseLocked() == syncPreparing {
+		resp["sync"] = child.syncViewLocked()
+	}
 	child.mu.RUnlock()
 	if tailID != jobID {
 		resp["requested_job_id"] = jobID

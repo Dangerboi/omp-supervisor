@@ -388,6 +388,22 @@ func hostSyncCollect(ctx context.Context, target *remoteMachine, repoKey, jobID,
 	return collected, err
 }
 
+// hostModelAccess returns the models of the asked ones that the host's omp has a login for.
+func hostModelAccess(ctx context.Context, target *remoteMachine, models []string) ([]string, error) {
+	const op = "model_access"
+	request := struct {
+		Op     string   `json:"op"`
+		Models []string `json:"models"`
+	}{op, models}
+	var reply struct {
+		Available []string `json:"available"`
+	}
+	err := hostCall(ctx, target, op, request, nil, func(line []byte, _ io.Reader) error {
+		return hostReply(op, line, &reply, func() bool { return reply.Available != nil })
+	})
+	return reply.Available, err
+}
+
 // hostRun is what the host recorded about the omp it last started for a checkout.
 type hostRun struct {
 	State      string `json:"state"`

@@ -240,6 +240,8 @@ type Job struct {
 	TerminationReason string `json:"termination_reason,omitempty"`
 
 	quotaTimer *time.Timer `json:"-"`
+	// quotaResuming is set while a quota resume starts omp outside continuationMu.
+	quotaResuming bool
 
 	backendMu        sync.Mutex `json:"-"`
 	backendDelivered bool       `json:"-"`
@@ -1501,6 +1503,10 @@ type jobSpec struct {
 	Sync *syncSpec
 
 	attach *workerAttach
+	// ctx ends when a synced job stops wanting the omp that is being started.
+	ctx context.Context
+	// lease is the one the launch chose its model access with, for the first omp start.
+	lease *gatewayLease
 }
 
 func startJob(spec jobSpec) (*Job, error) {
@@ -1681,14 +1687,52 @@ func startJob(spec jobSpec) (*Job, error) {
 		}
 	}
 	if spec.Sync != nil && spec.Sync.prior == nil && spec.attach == nil {
-		return startSyncJob(spec, remote, newJob(), limit)
+		return startSyncJob(spec, remote, newJob(), limit, modelWanted{
+			Raw: rawModel, Model: modelName, Thinking: thinking, Plan: plan, Rules: modelRules,
+			Destination: policyForMachine(spec.Machine, remote),
+		})
+	}
+
+	var access *modelAccess
+	if spec.Sync != nil {
+		access = spec.accessKept()
+	}
+	// The gateway and ssh's port take long, and a continuation is launched under a lock every
+	// continuation waits for.
+	if spec.attach == nil && access.throughGateway() {
+		return continueGatewaySync(spec, newJob(), limit)
+	}
+	if access != nil {
+		name, level, _ := parseModelAndThinking(access.Model, thinking)
+		modelName, thinking = name, level
+	}
+	var lease *gatewayLease
+	workerStarted := false
+	if access.throughGateway() {
+		if remote == nil {
+			return nil, fmt.Errorf("machine %s is no longer a remote host", spec.Machine)
+		}
+		if lease, err = spec.gatewayLease(jobID, access); err != nil {
+			return nil, err
+		}
+		defer func() {
+			// A lease outlives only a job that still runs.
+			if !workerStarted && (spec.attach == nil || !spec.attach.running()) {
+				hubGateway().Revoke(jobID)
+			}
+		}()
 	}
 
 	execCtx, cancelFn := context.WithCancel(context.Background())
 	var cmd *exec.Cmd
-	var remoteInit []byte
+	var launch map[string]any
+	var forwarded *forwardStderr
 	if remote != nil {
-		cmd, err = remoteCommand(execCtx, remote)
+		var forward []string
+		if lease != nil {
+			forward = forwardArgs(lease.Addr)
+		}
+		cmd, err = remoteCommand(execCtx, remote, forward...)
 		if err != nil {
 			cancelFn()
 			return nil, err
@@ -1714,12 +1758,10 @@ func startJob(spec jobSpec) (*Job, error) {
 				return nil, err
 			}
 		}
-		remoteInit, err = json.Marshal(init)
-		if err != nil {
-			cancelFn()
-			return nil, err
+		if lease != nil {
+			init["config"] = access.overlay(plan.Overlay)
 		}
-		remoteInit = append(remoteInit, '\n')
+		launch = init
 	} else {
 		ompBin, lookupErr := locateOmpBinary()
 		if lookupErr != nil {
@@ -1786,6 +1828,7 @@ func startJob(spec jobSpec) (*Job, error) {
 		if spec.Sync != nil {
 			job.Sync = spec.Sync.prior.next()
 			job.Sync.Phase = syncWorking
+			job.reportAccessModel(access)
 		}
 	}
 
@@ -1817,8 +1860,24 @@ func startJob(spec jobSpec) (*Job, error) {
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 	}
+	if lease != nil {
+		if stderrFile == nil {
+			logFile.Close()
+			cancelFn()
+			return nil, fmt.Errorf("the model gateway needs a steerable job")
+		}
+		if forwarded, err = newForwardStderr(cmd); err != nil {
+			logFile.Close()
+			stderrFile.Close()
+			cancelFn()
+			return nil, fmt.Errorf("failed to open stderr pipe: %w", err)
+		}
+	}
 
 	if err := cmd.Start(); err != nil {
+		if forwarded != nil {
+			forwarded.discard()
+		}
 		logFile.Close()
 		if stderrFile != nil {
 			stderrFile.Close()
@@ -1830,19 +1889,46 @@ func startJob(spec jobSpec) (*Job, error) {
 		job.PID = cmd.Process.Pid
 	}
 	if remote != nil {
-		if _, err := stdin.Write(remoteInit); err != nil {
+		// abandon ends an ssh whose launch never reached the host.
+		abandon := func(err error) (*Job, error) {
 			stdin.Close()
 			cancelFn()
 			cmd.Wait()
+			if forwarded != nil {
+				forwarded.finish()
+			}
 			logFile.Close()
 			stderrFile.Close()
-			return nil, fmt.Errorf("remote bootstrap failed: %w", err)
+			return nil, err
+		}
+		if forwarded != nil {
+			forwarded.start(stderrFile)
+			port, err := forwarded.awaitPort(spec.context(), spec.Machine, remoteConnectLimit(remote))
+			if err != nil {
+				return abandon(err)
+			}
+			launch["gateway"] = map[string]any{"port": port, "token": lease.Token, "providers": access.providers()}
+		}
+		if spec.attach != nil && !spec.attach.reconnect && spec.attach.attempt == 0 {
+			if err := store.beginWork(spec.attach.job); err != nil {
+				return abandon(err)
+			}
+		}
+		line, err := json.Marshal(launch)
+		if err != nil {
+			return abandon(err)
+		}
+		if _, err := stdin.Write(append(line, '\n')); err != nil {
+			return abandon(fmt.Errorf("remote bootstrap failed: %w", err))
 		}
 	}
 
 	var child *rpcChild
 	if spec.attach != nil {
 		if child, err = store.attachWorker(spec, grant.ModelRules, cmd, cancelFn, stdin, stdout, logFile, stderrFile); err != nil {
+			if forwarded != nil {
+				forwarded.finish()
+			}
 			return nil, err
 		}
 	} else {
@@ -1861,6 +1947,7 @@ func startJob(spec jobSpec) (*Job, error) {
 		}
 	}
 
+	workerStarted = true
 	synced := spec.Sync != nil
 	exited := make(chan struct{})
 	if child != nil {
@@ -1894,6 +1981,10 @@ func startJob(spec jobSpec) (*Job, error) {
 		}
 		err := cmd.Wait()
 		close(exited)
+		if forwarded != nil {
+			// The stderr log is read below and closed on return.
+			forwarded.finish()
+		}
 
 		job.mu.RLock()
 		deadlineMessage := job.deadlineMessage
@@ -2638,6 +2729,7 @@ func main() {
 	startCompletionOutbox()
 
 	globalStore.resumeQuotaWaits()
+	pruneModelGateway(globalStore)
 	globalStore.resumeSyncJobs()
 	startCheckoutCleaner()
 	if globalAgents.auth.disabled {

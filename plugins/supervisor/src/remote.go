@@ -139,7 +139,8 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func remoteSSHArgs(target *remoteMachine) ([]string, error) {
+// remoteSSHArgs builds the ssh arguments for one call; extra are the options of that call alone.
+func remoteSSHArgs(target *remoteMachine, extra ...string) ([]string, error) {
 	proxy := target.ProxyCommand
 	if target.FactoryComputer != "" {
 		self, err := os.Executable()
@@ -157,18 +158,20 @@ func remoteSSHArgs(target *remoteMachine) ([]string, error) {
 	if proxy != "" {
 		args = append(args, "-o", "ProxyCommand="+proxy)
 	}
+	// ssh keeps the first value of an option, so the call's own come before the machine's.
+	args = append(args, extra...)
 	for _, opt := range target.SSHOptions {
 		args = append(args, "-o", opt)
 	}
 	return append(args, "--", target.SSHHost, target.Command), nil
 }
 
-func remoteCommand(ctx context.Context, target *remoteMachine) (*exec.Cmd, error) {
+func remoteCommand(ctx context.Context, target *remoteMachine, extra ...string) (*exec.Cmd, error) {
 	if err := validateRemoteCommand(target); err != nil {
 		return nil, err
 	}
 
-	args, err := remoteSSHArgs(target)
+	args, err := remoteSSHArgs(target, extra...)
 	if err != nil {
 		return nil, err
 	}
