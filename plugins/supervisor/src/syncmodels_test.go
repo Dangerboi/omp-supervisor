@@ -429,18 +429,12 @@ func TestForwardStderrFindsThePortAndKeepsTheLog(t *testing.T) {
 		defer log.Close()
 		cmd := exec.Command("sh", "-c", script)
 		configureChildProcess(cmd)
-		forwarded, err := newForwardStderr(cmd)
-		if err != nil {
+		port, wait, err := startForward(context.Background(), cmd, log, "the-host", limit)
+		if wait == nil {
 			t.Fatal(err)
 		}
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		forwarded.start(log)
-		port, err := forwarded.awaitPort(context.Background(), "the-host", limit)
 		killProcessGroup(cmd.Process.Pid)
-		_ = cmd.Wait()
-		forwarded.finish()
+		_ = wait()
 		data, readErr := os.ReadFile(path)
 		if readErr != nil {
 			t.Fatal(readErr)

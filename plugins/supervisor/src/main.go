@@ -1839,7 +1839,6 @@ func startJob(spec jobSpec) (*Job, error) {
 	execCtx, cancelFn := context.WithCancel(context.Background())
 	var cmd *exec.Cmd
 	var launch map[string]any
-	var forwarded *forwardStderr
 	if remote != nil {
 		var forward []string
 		if lease != nil {
@@ -1981,30 +1980,23 @@ func startJob(spec jobSpec) (*Job, error) {
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 	}
+	// wait stands for cmd.Wait; an ssh with a forward has its own.
+	var wait func() error
+	var port int
 	if lease != nil {
-		if stderrFile == nil {
-			logFile.Close()
-			cancelFn()
-			return nil, fmt.Errorf("the model gateway needs a steerable job")
-		}
-		if forwarded, err = newForwardStderr(cmd); err != nil {
-			logFile.Close()
-			stderrFile.Close()
-			cancelFn()
-			return nil, fmt.Errorf("failed to open stderr pipe: %w", err)
-		}
+		port, wait, err = startForward(spec.context(), cmd, stderrFile, spec.Machine, remoteConnectLimit(remote))
+	} else if err = cmd.Start(); err != nil {
+		err = fmt.Errorf("failed to start omp: %w", err)
+	} else {
+		wait = cmd.Wait
 	}
-
-	if err := cmd.Start(); err != nil {
-		if forwarded != nil {
-			forwarded.discard()
-		}
+	if wait == nil {
 		logFile.Close()
 		if stderrFile != nil {
 			stderrFile.Close()
 		}
 		cancelFn()
-		return nil, fmt.Errorf("failed to start omp: %w", err)
+		return nil, err
 	}
 	if spec.attach == nil {
 		job.PID = cmd.Process.Pid
@@ -2014,17 +2006,12 @@ func startJob(spec jobSpec) (*Job, error) {
 		abandon := func(err error) (*Job, error) {
 			stdin.Close()
 			cancelFn()
-			cmd.Wait()
-			if forwarded != nil {
-				forwarded.finish()
-			}
+			wait()
 			logFile.Close()
 			stderrFile.Close()
 			return nil, err
 		}
-		if forwarded != nil {
-			forwarded.start(stderrFile)
-			port, err := forwarded.awaitPort(spec.context(), spec.Machine, remoteConnectLimit(remote))
+		if lease != nil {
 			if err != nil {
 				return abandon(err)
 			}
@@ -2058,10 +2045,7 @@ func startJob(spec jobSpec) (*Job, error) {
 		worker.mu.Unlock()
 	}
 	if spec.attach != nil {
-		if child, err = store.attachWorker(spec, grant.ModelRules, cmd, cancelFn, stdin, stdout, logFile, stderrFile); err != nil {
-			if forwarded != nil {
-				forwarded.finish()
-			}
+		if child, err = store.attachWorker(spec, grant.ModelRules, cmd, cancelFn, stdin, stdout, logFile, stderrFile, wait); err != nil {
 			return nil, err
 		}
 	} else {
@@ -2116,12 +2100,8 @@ func startJob(spec jobSpec) (*Job, error) {
 		if child != nil {
 			<-child.readDone
 		}
-		err := cmd.Wait()
+		err := wait()
 		close(exited)
-		if forwarded != nil {
-			// The stderr log is read below and closed on return.
-			forwarded.finish()
-		}
 
 		job.mu.RLock()
 		deadlineMessage := job.deadlineMessage

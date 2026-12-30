@@ -1,18 +1,13 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log"
 	"maps"
-	"os"
-	"os/exec"
-	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -387,122 +382,6 @@ func pruneModelGateway(store *JobStore) {
 			return job.Status == "running"
 		})
 	})
-}
-
-var allocatedPortPattern = regexp.MustCompile(`^Allocated port (\d+) for remote forward to `)
-
-// forwardStderr copies the stderr of an ssh with a remote forward into the job's log, and reads from it
-// the port ssh allocated on the host.
-type forwardStderr struct {
-	read, write *os.File
-	port        chan int
-	done        chan struct{}
-	said        tailBuffer
-}
-
-func forwardArgs(addr string) []string {
-	return []string{
-		// A shared connection would own the forward, and a quiet config would hide the port.
-		"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "LogLevel=INFO",
-		"-o", "ExitOnForwardFailure=yes", "-R", "0:" + addr,
-	}
-}
-
-func newForwardStderr(cmd *exec.Cmd) (*forwardStderr, error) {
-	read, write, err := os.Pipe()
-	if err != nil {
-		return nil, err
-	}
-	cmd.Stderr = write
-	return &forwardStderr{read: read, write: write, port: make(chan int, 1), done: make(chan struct{}), said: tailBuffer{max: hostMessageLimit}}, nil
-}
-
-// start copies until ssh and everything that inherited its stderr closed it. It runs once ssh started.
-func (f *forwardStderr) start(log *os.File) {
-	f.write.Close()
-	go func() {
-		defer close(f.done)
-		defer f.read.Close()
-		var line []byte
-		found := false
-		buf := make([]byte, 4096)
-		for {
-			n, err := f.read.Read(buf)
-			if n > 0 {
-				chunk := buf[:n]
-				_, _ = log.Write(chunk)
-				f.said.Write(chunk)
-				for !found && len(chunk) > 0 {
-					at := bytes.IndexByte(chunk, '\n')
-					if at < 0 {
-						// The line sought is short; a longer one is not it.
-						if len(line) < 512 {
-							line = append(line, chunk...)
-						}
-						break
-					}
-					line = append(line, chunk[:at]...)
-					chunk = chunk[at+1:]
-					if match := allocatedPortPattern.FindSubmatch(line); match != nil {
-						if port, err := strconv.Atoi(string(match[1])); err == nil && port > 0 && port <= 65535 {
-							f.port <- port
-							found = true
-						}
-					}
-					line = line[:0]
-				}
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-}
-
-// discard closes the pipe of an ssh that never started.
-func (f *forwardStderr) discard() {
-	f.write.Close()
-	f.read.Close()
-}
-
-// awaitPort returns the port ssh listens on at the host.
-func (f *forwardStderr) awaitPort(ctx context.Context, machine string, limit time.Duration) (int, error) {
-	timer := time.NewTimer(limit)
-	defer timer.Stop()
-	var cause string
-	select {
-	case port := <-f.port:
-		return port, nil
-	case <-f.done:
-		select {
-		case port := <-f.port:
-			return port, nil
-		default:
-		}
-		cause = "ssh ended"
-	case <-timer.C:
-		cause = fmt.Sprintf("ssh named no port within %s", limit)
-	case <-ctx.Done():
-		return 0, ctx.Err()
-	}
-	said := hostText(f.said.String())
-	if strings.Contains(said, "remote port forwarding failed") {
-		return 0, fmt.Errorf("the sshd on %s refused the port forward the model gateway needs: set `AllowTcpForwarding yes` (or `remote`) in its sshd_config, then launch again. ssh said: %s", machine, said)
-	}
-	if said != "" {
-		cause += ": " + said
-	}
-	return 0, &hostUnreachable{Op: "launch", Err: errors.New(cause)}
-}
-
-// finish waits for the rest of ssh's stderr to reach the log, after ssh is gone.
-func (f *forwardStderr) finish() {
-	select {
-	case <-f.done:
-	case <-time.After(deadlineGrace):
-		f.read.Close()
-		<-f.done
-	}
 }
 
 // accessKept is the model access of the job this omp continues or belongs to.

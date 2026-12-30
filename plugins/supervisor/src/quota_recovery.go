@@ -177,7 +177,7 @@ func (s *JobStore) launchQuotaResume(j *Job) (int, error) {
 	return resume.attempt, err
 }
 
-func (s *JobStore) attachWorker(spec jobSpec, rules []modelRule, cmd *exec.Cmd, cancelFn context.CancelFunc, stdin io.WriteCloser, stdout io.ReadCloser, logFile, stderrFile *os.File) (*rpcChild, error) {
+func (s *JobStore) attachWorker(spec jobSpec, rules []modelRule, cmd *exec.Cmd, cancelFn context.CancelFunc, stdin io.WriteCloser, stdout io.ReadCloser, logFile, stderrFile *os.File, wait func() error) (*rpcChild, error) {
 	j := spec.attach.job
 	claim := s.claimQuotaResume
 	switch {
@@ -213,7 +213,7 @@ func (s *JobStore) attachWorker(spec jobSpec, rules []modelRule, cmd *exec.Cmd, 
 	}
 	stdin.Close()
 	cancelFn()
-	cmd.Wait()
+	wait()
 	logFile.Close()
 	stderrFile.Close()
 	if claimed && spec.attach.attempt > 0 {
