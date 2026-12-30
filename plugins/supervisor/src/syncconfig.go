@@ -46,6 +46,9 @@ type configKeys struct {
 	hostCopies          map[string]string
 	maxNewMB            *int
 	repairTries         *int
+	proposals           map[string]proposedRecord
+	// name is the key the entry has in the private file.
+	name string
 }
 
 func reposFile() string {
@@ -153,6 +156,16 @@ func parseConfigKeys(raw json.RawMessage, where string, committed bool) (*config
 				err = fmt.Errorf("must be %s", want)
 			}
 			keys.repairTries = &tries
+		case "proposed", "proposals":
+			if committed {
+				return nil, fmt.Errorf("%s: %q cannot be set by a committed file; it is the Supervisor's note in the private %s", where, name, reposFile())
+			}
+			if name == "proposed" {
+				var flag bool
+				err = decodeValue(value, &flag, "true or false")
+			} else {
+				err = decodeValue(value, &keys.proposals, "an object of the proposed commands for each platform")
+			}
 		case "needs":
 			err = decodeValue(value, &keys.needs, "a list of strings")
 		case "env_file":
@@ -230,6 +243,7 @@ func privateEntry(file, folder string) (*configKeys, error) {
 			return nil, fmt.Errorf("%s: %q and %q both name %s; keep one", file, foundKey, key, folder)
 		}
 		found, foundKey = keys, key
+		found.name = key
 	}
 	return found, nil
 }
@@ -325,6 +339,19 @@ func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*
 		}
 	}
 	cfg.Setup, cfg.Check = platformCommand(setup, platform), platformCommand(check, platform)
+	// A proposal that failed on the unchanged branch is run no more, its setup neither.
+	if private.untrusted(platform, "check", cfg.Check) {
+		cfg.Check = ""
+		if private.wrote(platform, "setup", cfg.Setup) {
+			cfg.Setup = ""
+		}
+	}
+	if private.untrusted(platform, "setup", cfg.Setup) {
+		cfg.Setup = ""
+		if private.wrote(platform, "check", cfg.Check) {
+			cfg.Check = ""
+		}
+	}
 	return cfg, nil
 }
 

@@ -1,5 +1,5 @@
 import { test, expect, beforeEach, afterEach, spyOn } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import supervisorAgent from "./supervisor-agent.extension.js";
@@ -161,3 +161,25 @@ test.skipIf(process.platform === "win32")("target add over an existing entry kee
   expect(await run("target add box box.example")).toContain(`replaced box in ${machines}`);
   expect(JSON.parse(readFileSync(machines, "utf8")).box).toMatchObject({ sshHost: "box.example", description: "build box", maxCommands: 5 });
 }, 30000);
+
+test("on waits while the hub rewrites the file, and takes over a lock a killed writer left", async () => {
+  writeRepos({ "/elsewhere": { enabled: true } });
+  const { run } = load();
+  writeFileSync(`${reposFile}.lock`, "");
+  const pending = run("repo on");
+  await Bun.sleep(200);
+  expect(readRepos()).toEqual({ "/elsewhere": { enabled: true } });
+  // What the hub wrote while it held the lock survives.
+  writeRepos({ "/elsewhere": { enabled: true, check: "make" } });
+  rmSync(`${reposFile}.lock`);
+  expect(await pending).toContain(`sync is on for ${repo}`);
+  expect(readRepos()).toEqual({ "/elsewhere": { enabled: true, check: "make" }, [repo]: { enabled: true } });
+  expect(existsSync(`${reposFile}.lock`)).toBe(false);
+
+  writeFileSync(`${reposFile}.lock`, "");
+  const old = new Date(Date.now() - 60000);
+  utimesSync(`${reposFile}.lock`, old, old);
+  await run("repo off");
+  expect(readRepos()[repo]).toEqual({ enabled: false });
+  expect(existsSync(`${reposFile}.lock`)).toBe(false);
+});

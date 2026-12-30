@@ -285,6 +285,7 @@ Settings come from two files. Both are read again at every launch.
 | `land` | Yes | `branch` only | `auto` | `branch` keeps the work from landing. A private `auto` overrides a committed `branch`; `sync.land: "branch"` in the call always applies. |
 | `repair_tries` | Yes | No | `2` | How often the job's agent may [repair](#repair) a failed landing, from `0` to `10`. |
 | `needs` | Yes | Yes | None | List of strings. Not used in this version. |
+| `proposed`, `proposals` | Yes | No | None | Written by the hub with the [commands it worked out](#proposed-commands). |
 
 Example for `repos.json`:
 
@@ -334,7 +335,7 @@ To follow up, send `steer` or `message` to the finished job. It continues in the
 
 A job that ends `done` is merged onto the current tip of the branch it started from and committed there as one commit. Your uncommitted edits from the snapshot are not part of it. The commit has your identity, the job's title and the trailers `Supervisor-Job:` and `Checks: passed`, `Checks: passed, before the hooks changed files` or `Checks: none (unverified)`.
 
-- **Checks:** with a `check` command, the hub runs `setup` and then `check` on the job's host, in a fresh checkout of the merged files, each for at most 30 minutes. Without one the work lands as unverified. Before files are sent, the secret scan and the size limit run again over what the host does not have yet, such as commits you made since the launch. A finding keeps the work from landing; `sync.allow_large` does not apply here.
+- **Checks:** with a `check` command, the hub runs `setup` and then `check` on the job's host, in a fresh checkout of the merged files, each for at most 30 minutes. Without one the work lands as unverified, and the hub [works the commands out](#proposed-commands) for later jobs. Before files are sent, the secret scan and the size limit run again over what the host does not have yet, such as commits you made since the launch. A finding keeps the work from landing; `sync.allow_large` does not apply here.
 - **Hooks and signing:** `pre-commit`, `prepare-commit-msg` and `commit-msg` run on the hub's machine, for at most 5 minutes together. The commit is signed when `commit.gpgsign` is on. Neither gets a terminal. Hooks run in a temporary worktree that has no ignored files, so a hook that needs something like `node_modules` refuses every landing. A hooks folder inside the repo (`core.hooksPath`) is used as it was before the job: a job that changes it, or a file a hook there links to, does not land. A hook can still run other files that the job changed, as it does when an agent on your machine commits.
 - **Your worktree:** if the branch is checked out, staged, unstaged and untracked work stays as it is. If the landing touches a file you have changed or not committed, nothing lands. While the branch moves, the hub holds the worktree's `index.lock`, so `git switch`, `add` and `commit` wait or fail for that moment. If git is busy there, the hub tries again for 20 seconds. A cancel does not stop the move. If the hub restarts during it, the next start finishes or undoes it; files you changed meanwhile keep your content and the result names them.
 - **Order:** one landing per repo at a time. If the branch moves during the checks, the hub merges and checks again, up to 3 times.
@@ -352,6 +353,17 @@ The work of a job that ended `done` waits on that branch, with the reason in `sy
 - The agent left something unfinished, or conflict markers in a file.
 - The branch already holds the change.
 - The scan or the size check found something in what would be sent to the host.
+
+##### Proposed commands
+
+The first job that would land in a repo where neither config file has a `check` key starts a proposal. That job does not wait for it and lands unverified. A `check` of `""` says you want none.
+
+- **The proposal job:** a synced job on the same host and model, on the tip of the start branch without your uncommitted edits, limited to 1 USD and 30 minutes. `jobs` shows it as `Propose setup and check commands for <repo>`. It never lands, its changes are thrown away and it leaves no branch.
+- **Verification:** the hub runs the proposed `setup` and `check` itself in a fresh checkout of that unchanged commit. A `setup` of your own, private or committed, is used instead of a proposed one. The hub refuses a check that cannot fail: one made only of `true`, `:`, `echo`, `printf`, `rem`, `ver` or `exit 0`, or one that ends in `|| true` or another of these. It cannot tell whether any other command checks something, so read what it saved.
+- **What is saved:** if both pass, the private entry gets `check` (and `setup`, if you have none) for the job's platform, `"proposed": true`, and `proposals`, which records what the hub wrote. The session that started the first job is told what was saved and where, as a warning on that job and, when the session is registered or asked for completion notices, as a message. Edit or delete the commands as you like. Because `check` is then set, other platforms get no proposal of their own.
+- **Your edits win:** if the repo's `setup`, `check` or other private keys, or the committed file, change while the proposal runs, nothing is saved.
+- **When a saved command stops working:** if it fails on the branch without any job's change, the hub marks it `"trusted": false` in `proposals`, tells the session, and runs neither the proposed `setup` nor `check` any more: jobs land unverified. A command you wrote or changed is never marked; a failing one keeps work from landing as usual.
+- **When nothing works:** nothing is saved and jobs land unverified. The hub tries again after 7 days, or when the private entry or the committed file changes. One proposal per repo runs at a time. The proposal job's `sync.proposal` in `status` shows `checking`, `saved`, `failed` or `dropped`, with the reason.
 
 ##### Repair
 

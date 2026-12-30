@@ -482,10 +482,14 @@ func completionAgentText(job *Job, eventID string) string {
 }
 
 func (j *Job) completionReportLocked() string {
-	if note := j.lateNoteLocked(); note != "" {
-		return note + "\n\n" + j.Report
+	report := j.Report
+	if j.Sync != nil && j.Sync.Notice != "" {
+		report = j.Sync.Notice + "\n\n" + report
 	}
-	return j.Report
+	if note := j.lateNoteLocked(); note != "" {
+		return note + "\n\n" + report
+	}
+	return report
 }
 
 func deliverCompletionToAgent(target string, job *Job, eventID string) (string, error) {

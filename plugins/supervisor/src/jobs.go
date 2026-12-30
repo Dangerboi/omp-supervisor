@@ -19,14 +19,16 @@ type jobSummary struct {
 	ParentSessionID string `json:"parent_session_id,omitempty"`
 	RootSessionID   string `json:"root_session_id,omitempty"`
 
-	SecondaryParents   []JobParent `json:"secondary_parents,omitempty"`
-	SessionID          string      `json:"session_id,omitempty"`
-	ContinuedFromJobID string      `json:"continued_from_job_id,omitempty"`
-	ContinuedByJobID   string      `json:"continued_by_job_id,omitempty"`
-	IdempotencyKey     string      `json:"idempotency_key,omitempty"`
-	StartTime          time.Time   `json:"start_time"`
-	MaxTime            string      `json:"max_time,omitempty"`
-	Deadline           string      `json:"deadline,omitempty"`
+	SecondaryParents []JobParent `json:"secondary_parents,omitempty"`
+	SessionID        string      `json:"session_id,omitempty"`
+	// Title names the jobs the hub started by itself.
+	Title              string    `json:"title,omitempty"`
+	ContinuedFromJobID string    `json:"continued_from_job_id,omitempty"`
+	ContinuedByJobID   string    `json:"continued_by_job_id,omitempty"`
+	IdempotencyKey     string    `json:"idempotency_key,omitempty"`
+	StartTime          time.Time `json:"start_time"`
+	MaxTime            string    `json:"max_time,omitempty"`
+	Deadline           string    `json:"deadline,omitempty"`
 
 	Sync map[string]any `json:"sync,omitempty"`
 
@@ -65,6 +67,9 @@ func (s *JobStore) retainedJobs(limit int, offset int64) retainedJobsPage {
 			idempotencyScope:   job.IdempotencyScope,
 			MaxTime:            job.MaxTime,
 			Sync:               job.syncViewLocked(),
+		}
+		if job.Sync != nil && job.Sync.Proposal != nil {
+			row.Title = job.Title
 		}
 		if !job.Deadline.IsZero() {
 			row.Deadline = job.Deadline.UTC().Format(time.RFC3339)

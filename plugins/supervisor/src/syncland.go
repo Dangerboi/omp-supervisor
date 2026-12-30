@@ -27,6 +27,7 @@ const (
 	// landLine marks the command queues that hold one landing per repository.
 	landLine       = "land\x00"
 	landCheckStem  = "land-"
+	setupStepName  = "the setup of the check"
 	landCanceledBy = "the job was canceled during the landing"
 )
 
@@ -82,6 +83,8 @@ type landOutcome struct {
 	hooksChanged bool
 	// unknown keeps the commit: whether the branch holds it could not be read.
 	unknown bool
+	// distrusted says the check failed by itself and was proposed by the hub, so it is not asked.
+	distrusted bool
 }
 
 func landWait(format string, args ...any) landOutcome {
@@ -210,6 +213,9 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		return landWait("the result holds conflict markers in %s", namedPaths(marked))
 	}
 
+	if private.untrusted(st.Platform, "check", st.Check) || private.untrusted(st.Platform, "setup", st.Setup) {
+		st.Check = ""
+	}
 	verified := false
 	for moves := 0; ; moves++ {
 		if moves > maxLandMoves {
@@ -219,6 +225,10 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		t, err := landTarget(ctx, root, st.Branch)
 		if err != nil {
 			return landWait("%v", err)
+		}
+		if moves == 0 && st.Check == "" {
+			asked, tip := st, t.Tip
+			goSync(func() { s.proposeCommands(j, asked, tip) })
 		}
 		tree, conflicts, err := mergeFrame(ctx, root, l.FrameBase, t.Tip, l.FrameResult)
 		if err != nil {
@@ -276,6 +286,10 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 			if err := dropSnapshot(context.WithoutCancel(ctx), root, landCheckStem+j.ID); err != nil {
 				log.Printf("job %s: the ref of the checked commit could not be removed: %v", j.ID, err)
 			}
+			if outcome != nil && outcome.distrusted {
+				st.Check = ""
+				continue
+			}
 			if outcome != nil {
 				return *outcome
 			}
@@ -332,7 +346,10 @@ func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync,
 
 func (s *JobStore) setLanding(j *Job, state string) {
 	j.mu.Lock()
-	j.Sync.Landing.State = state
+	// A proposal job sends a commit to check too, and never lands.
+	if j.Sync.Landing != nil {
+		j.Sync.Landing.State = state
+	}
 	j.mu.Unlock()
 	s.save(j)
 }
@@ -530,6 +547,7 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 
 	key := strings.Join([]string{machine, st.CommonDir, tip, st.Setup, st.Check, st.EnvFile}, "\x00")
 	broken, known := tipChecks.Load(key)
+	tipWhy, _ := broken.(string)
 	if !known {
 		unknown := func(err error) *landOutcome {
 			return fail("%s; whether %s fails without the job's change too could not be told: %v", why, st.Branch, err)
@@ -537,7 +555,6 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 		if _, err := gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+landCheckStem+j.ID+"/base", tip); err != nil {
 			return unknown(err)
 		}
-		tipWhy := ""
 		if _, err = s.sendCheckCommit(ctx, j, st, root, tip); err == nil {
 			tipWhy, _, err = s.runCheckSteps(ctx, j, st, target, "landing: "+st.Branch+" without the job's change")
 		}
@@ -547,10 +564,12 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 		case err != nil:
 			return unknown(err)
 		}
-		broken = tipWhy != ""
-		tipChecks.Store(key, broken)
+		tipChecks.Store(key, tipWhy)
 	}
-	if broken.(bool) {
+	if tipWhy != "" {
+		if s.distrust(j, st, tipWhy) {
+			return &landOutcome{distrusted: true}
+		}
 		return fail("%s, and %s fails without the job's change too, so no repair was tried%s", why, st.Branch, strings.TrimPrefix(reason, why))
 	}
 	full, _ := tailCut(said, maxRepairOutput)
@@ -631,7 +650,7 @@ func (s *JobStore) runCheckSteps(ctx context.Context, j *Job, st *jobSync, targe
 		_, _ = io.WriteString(logFile, data)
 		_, _ = io.WriteString(tail, data)
 	}
-	steps := []struct{ what, command string }{{"the setup of the check", st.Setup}, {"the check", st.Check}}
+	steps := []struct{ what, command string }{{setupStepName, st.Setup}, {"the check", st.Check}}
 	for _, step := range steps {
 		if step.command == "" {
 			continue

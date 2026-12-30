@@ -106,7 +106,7 @@ func (j *Job) removalLocked() (due time.Time, stays string) {
 		used = j.StartTime
 	}
 	// A removal that began is finished, whatever the age.
-	if st.Landed || !st.Removing.IsZero() {
+	if st.Landed || !st.Removing.IsZero() || st.Proposal != nil && st.Proposal.State != "" {
 		return used, ""
 	}
 	return used.Add(checkoutKeep()), ""
@@ -183,7 +183,8 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 	switch {
 	case present && entry.Running:
 		err = errors.New("something is still running in the checkout on the host")
-	case present:
+	// A proposal job's work is thrown away: fetching it would bring its branch back.
+	case present && st.Proposal == nil:
 		late, err = bringBack(target, newest, st)
 		s.recordCollected(jobs)
 		// A removal that began refuses a collection; the work was fetched before it did.
@@ -430,7 +431,7 @@ func (s *JobStore) collectLate() {
 		newest := jobs[0]
 		newest.mu.RLock()
 		st := newest.Sync
-		failed := newest.Status != "running" && st.Error != "" && st.Checkout != "" && st.Removed.IsZero() && !st.Discard
+		failed := newest.Status != "running" && st.Error != "" && st.Checkout != "" && st.Removed.IsZero() && !st.Discard && st.Proposal == nil
 		newest.mu.RUnlock()
 		if !failed || away[key.machine] {
 			continue
@@ -527,26 +528,38 @@ func (j *Job) lateNoteLocked() string {
 // noticeLateWork tells whoever launched the job that its branch arrived. A parent that is not
 // registered finds it in the job's result.
 func (s *JobStore) noticeLateWork(j *Job) {
-	j.mu.Lock()
+	j.mu.RLock()
 	note := j.lateNoteLocked()
+	j.mu.RUnlock()
+	if note != "" {
+		s.deliverNote(j, note, "collected-late")
+	}
+}
+
+// deliverNote brings a note about a job to whoever launched it, once it is in the job's record.
+func (s *JobStore) deliverNote(j *Job, note, event string) {
+	j.mu.Lock()
 	id, parent, caller := j.ID, j.ParentSessionID, j.Caller
-	durable := note != "" && j.CompletionNotify != nil
-	if durable {
-		// The completion notice goes out again, and says where the work is.
+	durable, ended := j.CompletionNotify != nil, j.Status != "running"
+	if durable && ended {
+		// The completion notice goes out again, and carries the note.
 		j.resetCompletionNotificationLocked()
 	}
 	j.mu.Unlock()
+	s.save(j)
 	switch {
 	case durable:
-		s.save(j)
-		armCompletionNotification(j)
-	case note != "" && completionAgent(parent) != nil:
+		// A job that still runs sends its notice when it ends.
+		if ended {
+			armCompletionNotification(j)
+		}
+	case completionAgent(parent) != nil:
 		err := checkCompletionAgentPermission(parent, callerIdentity{Name: caller})
 		if err == nil {
-			_, err = deliverToAgent(parent, id, fmt.Sprintf("Supervisor job %s: %s", id, note), id+":collected-late")
+			_, err = deliverToAgent(parent, id, fmt.Sprintf("Supervisor job %s: %s", id, note), id+":"+event)
 		}
 		if err != nil {
-			log.Printf("job %s: its parent was not told that the work arrived: %v", id, err)
+			log.Printf("job %s: its parent was not told: %v", id, err)
 		}
 	}
 }
@@ -557,7 +570,8 @@ func (s *JobStore) cleanLandCheckouts() {
 	var left []*Job
 	for _, j := range s.jobs {
 		j.mu.RLock()
-		if j.Sync != nil && j.Sync.LandCheckout && j.Sync.Phase != syncLanding {
+		// A proposal being checked holds its check checkout like a landing.
+		if j.Sync != nil && j.Sync.LandCheckout && j.Sync.Phase != syncLanding && (j.Sync.Proposal == nil || j.Sync.Proposal.State != "") {
 			left = append(left, j)
 		}
 		j.mu.RUnlock()

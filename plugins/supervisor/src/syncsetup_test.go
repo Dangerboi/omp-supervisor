@@ -16,6 +16,10 @@ import (
 func (e *syncEnv) configure(keys map[string]any) {
 	e.t.Helper()
 	keys["enabled"], keys["secret_scan"] = true, false
+	// No check, said outright: a repository that says nothing gets a job that works one out.
+	if _, ok := keys["check"]; !ok {
+		keys["check"] = ""
+	}
 	writePrivateRepos(e.t, map[string]any{e.repo: keys})
 }
 

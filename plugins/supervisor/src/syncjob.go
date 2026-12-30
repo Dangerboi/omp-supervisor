@@ -61,6 +61,9 @@ type syncSpec struct {
 	agent *agentSpec
 	// prior is set by a continuation, which reuses the finished job's checkout.
 	prior *jobSync
+	// commit replaces HEAD as what a proposal job gets, and propose marks that job.
+	commit  string
+	propose *proposalState
 }
 
 type syncEnd struct {
@@ -86,6 +89,7 @@ type jobSync struct {
 	// The commands and env file the launch chose, which a continuation and a later check keep.
 	Setup        string   `json:"setup,omitempty"`
 	Check        string   `json:"check,omitempty"`
+	Platform     string   `json:"platform,omitempty"`
 	EnvFile      string   `json:"env_file,omitempty"`
 	Checkout     string   `json:"checkout,omitempty"`
 	Kind         string   `json:"kind,omitempty"`
@@ -135,7 +139,10 @@ type jobSync struct {
 	// Landed marks work the user's branch has taken, so the checkout is not needed any more.
 	Landed bool `json:"landed,omitempty"`
 	// Removed is when the host's checkout was deleted.
-	Removed time.Time `json:"removed,omitempty"`
+	Removed  time.Time      `json:"removed,omitempty"`
+	Proposal *proposalState `json:"proposal,omitempty"`
+	// Notice is what the user has to be told besides the job's own report.
+	Notice string `json:"notice,omitempty"`
 	// CollectedLate marks work that came back after the job's end was reported.
 	CollectedLate bool `json:"collected_late,omitempty"`
 	// Removing is when a removal of the host's checkout began that is not known to have left it whole.
@@ -222,7 +229,7 @@ func (s *jobSync) next() *jobSync {
 		SetupBase: s.SetupBase, FrameBase: frame, Land: s.Land, RepairTries: s.RepairTries, Unsolved: unsolved,
 		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
 		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind, HostCopy: s.HostCopy,
-		Setup: s.Setup, Check: s.Check, EnvFile: s.EnvFile, Agent: s.Agent, Access: s.Access, PickID: s.PickID,
+		Setup: s.Setup, Check: s.Check, Platform: s.Platform, EnvFile: s.EnvFile, Agent: s.Agent, Access: s.Access, PickID: s.PickID,
 	}
 }
 
@@ -273,6 +280,13 @@ func (j *Job) syncViewLocked() map[string]any {
 	}
 	if st.Agent != nil {
 		view["agent"] = st.Agent.Name
+	}
+	if p := st.Proposal; p != nil && j.Status != "running" {
+		proposal := map[string]any{"state": firstNonEmpty(p.State, "checking")}
+		if p.Reason != "" {
+			proposal["reason"] = p.Reason
+		}
+		view["proposal"] = proposal
 	}
 	if st.Changed != nil {
 		view["changed"] = *st.Changed
@@ -428,6 +442,9 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		return nil, err
 	}
 	defer snap.discard()
+	if commit := spec.Sync.commit; commit != "" {
+		snap.Head, snap.Base, snap.Branch = commit, commit, ""
+	}
 	config, err := loadRepoConfig(ctx, snap, hello.Platform)
 	if err == nil {
 		err = checkSnapshotSafe(ctx, snap, config, spec.Sync.AllowLarge)
@@ -461,8 +478,9 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		From: spec.Sync.From, Phase: syncPreparing,
 		Root: snap.Root, CommonDir: snap.CommonDir, Subdir: snap.Subdir, Branch: snap.Branch, Head: snap.Head, Base: snap.Base,
 		RepoKey: syncRepoKey(hub, snap.CommonDir), CheckoutID: job.ID,
-		Setup: config.Setup, Check: config.Check, EnvFile: config.EnvFile, HostCopy: config.HostCopies[spec.Machine],
-		Land: land, RepairTries: config.RepairTries,
+		Setup: config.Setup, Check: config.Check, Platform: hello.Platform, EnvFile: config.EnvFile, HostCopy: config.HostCopies[spec.Machine],
+		Proposal: spec.Sync.propose,
+		Land:     land, RepairTries: config.RepairTries,
 		Warnings: warnings,
 		Agent:    kept,
 		Access:   access,
@@ -840,6 +858,12 @@ func (j *Job) settleSyncLocked() {
 func (s *JobStore) publishSync(j *Job) {
 	j.refreshSessionMetadata()
 	s.save(j)
+	j.mu.RLock()
+	propose := j.proposalPendingLocked()
+	j.mu.RUnlock()
+	if propose {
+		goSync(func() { s.decideProposal(j) })
+	}
 	armCompletionNotification(j)
 	if globalSchedules != nil {
 		globalSchedules.onJobTerminal(j.ID)
@@ -1241,6 +1265,9 @@ func (s *JobStore) recoverSync(j *Job) {
 		j.Report = "The Supervisor restarted during setup, so omp never ran. What setup changed is collected; start a new run."
 	}
 	j.Sync.loading = true
+	if p := j.Sync.Proposal; p != nil {
+		p.Unstarted = true
+	}
 	s.recordSyncEndLocked(j, syncEnd{Status: "error", ExitCode: -1})
 	j.Sync.loading = false
 	j.mu.Unlock()
@@ -1278,6 +1305,9 @@ func (s *JobStore) resumeSyncJobs() {
 	})
 	for _, j := range jobs {
 		j.mu.Lock()
+		if j.proposalPendingLocked() {
+			goSync(func() { s.decideProposal(j) })
+		}
 		switch {
 		case j.Sync.Discard:
 			goSync(func() { s.discardSync(j) })

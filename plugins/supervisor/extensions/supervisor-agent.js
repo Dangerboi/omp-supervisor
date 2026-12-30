@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2175,6 +2175,26 @@ async function gitPath(dir, ...args) {
     return res.stdout.replace(/\r?\n$/, "");
 }
 
+// Creating the file is the lock, as in syncpropose.go; one older than half a minute was left behind.
+async function lockFile(lock) {
+    mkdirSync(path.dirname(lock), { recursive: true });
+    for (const deadline = Date.now() + 10000; ; await sleep(20)) {
+        try {
+            writeFileSync(lock, "", { flag: "wx" });
+            return () => rmSync(lock, { force: true });
+        } catch (error) {
+            // Windows denies the creation while the last holder's file is going.
+            if (error?.code !== "EEXIST" && error?.code !== "EPERM") throw error;
+            let age = 0;
+            try {
+                age = Date.now() - statSync(lock).mtimeMs;
+            } catch { }
+            if (age > 30000) rmSync(lock, { force: true });
+            else if (Date.now() > deadline) throw new Error(`${lock} is held; remove it if nothing is writing the file`);
+        }
+    }
+}
+
 // The hub finds a repository's entry the same way (syncconfig.go), so linked worktrees share one.
 async function repoCommand(rest, ctx) {
     const [, verb, given] = /^\s*(\S*)\s*(.*?)\s*$/s.exec(rest);
@@ -2185,25 +2205,33 @@ async function repoCommand(rest, ctx) {
     const commonDir = path.resolve(await gitPath(dir, "--path-format=absolute", "--git-common-dir"));
     const folder = resolvedPath(path.basename(commonDir) === ".git" ? path.dirname(commonDir) : commonDir);
     const file = process.env.SUPERVISOR_REPOS_FILE || path.join(supervisorHome(), "repos.json");
-    let entries;
+    // The hub rewrites the file too, when it saves commands it worked out.
+    const release = verb === "show" ? () => {} : await lockFile(`${file}.lock`);
+    let keys, entry;
     try {
-        entries = readJsonObject(file) ?? {};
-    } catch (error) {
-        return `Cannot read the repo config ${file}: ${errorMessage(error)}. It was left as it is.`;
+        let entries;
+        try {
+            entries = readJsonObject(file) ?? {};
+        } catch (error) {
+            return `Cannot read the repo config ${file}: ${errorMessage(error)}. It was left as it is.`;
+        }
+        keys = Object.keys(entries).filter(key => {
+            const named = key.startsWith("~/") ? path.join(os.homedir(), key.slice(2)) : key;
+            return path.isAbsolute(named) && resolvedPath(named) === folder;
+        });
+        if (keys.length > 1) return `${file}: ${keys.map(key => JSON.stringify(key)).join(" and ")} both name ${folder}; keep one. It was left as it is.`;
+        const key = keys[0] ?? folder;
+        entry = keys.length ? entries[key] : {};
+        if (!isRecord(entry)) return `${file}: ${JSON.stringify(key)} is not a JSON object. It was left as it is.`;
+        if (verb !== "show") {
+            entries[key] = { ...entry, enabled: verb === "on" };
+            writeJsonFile(file, entries);
+            return `sync is ${verb} for ${folder} (entry ${JSON.stringify(key)} in ${file}).`;
+        }
+    } finally {
+        release();
     }
-    const keys = Object.keys(entries).filter(key => {
-        const named = key.startsWith("~/") ? path.join(os.homedir(), key.slice(2)) : key;
-        return path.isAbsolute(named) && resolvedPath(named) === folder;
-    });
-    if (keys.length > 1) return `${file}: ${keys.map(key => JSON.stringify(key)).join(" and ")} both name ${folder}; keep one. It was left as it is.`;
     const key = keys[0] ?? folder;
-    const entry = keys.length ? entries[key] : {};
-    if (!isRecord(entry)) return `${file}: ${JSON.stringify(key)} is not a JSON object. It was left as it is.`;
-    if (verb !== "show") {
-        entries[key] = { ...entry, enabled: verb === "on" };
-        writeJsonFile(file, entries);
-        return `sync is ${verb} for ${folder} (entry ${JSON.stringify(key)} in ${file}).`;
-    }
     const out = [
         `sync is ${entry.enabled === true ? "on" : "off"} for ${folder}`,
         keys.length ? `entry ${JSON.stringify(key)} in ${file}` : `no entry in ${file}; /supervisor repo on adds one`,
