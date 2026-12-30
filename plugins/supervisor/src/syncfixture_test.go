@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -350,6 +351,7 @@ function answer(op, line, buffered) {
     process.exit(1);
   }
   if (rule) {
+    append("refused", op);
     process.stderr.write(rule + "\n");
     process.exit(255);
   }
@@ -374,6 +376,33 @@ function answer(op, line, buffered) {
   relay.on("close", code => { process.exitCode = code ?? 1; process.stdin.destroy(); });
 }
 `
+
+// lockedLog is what the hub logged while a test ran.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+// count is how many times said was logged.
+func (l *lockedLog) count(said string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Count(l.buf.String(), said)
+}
+
+func captureLog(t *testing.T) *lockedLog {
+	logged := &lockedLog{}
+	before := log.Writer()
+	log.SetOutput(logged)
+	t.Cleanup(func() { log.SetOutput(before) })
+	return logged
+}
 
 var hubGlobalsKept sync.Map
 

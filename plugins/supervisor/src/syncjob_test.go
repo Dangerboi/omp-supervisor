@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -192,6 +194,23 @@ func (e *syncEnv) branchFile(job *Job, name string) string {
 	return syncRepoGit(e.t, e.repo, "show", "supervisor/"+job.ID+":"+name)
 }
 
+// endsSoon gives the job a time limit that runs out two to three seconds from now.
+func (e *syncEnv) endsSoon(job *Job) time.Time {
+	e.t.Helper()
+	job.mu.RLock()
+	limit := int(time.Since(job.StartTime).Seconds()) + 3
+	job.mu.RUnlock()
+	res, out := callTool(e.t, handleExtend, map[string]any{"job_id": job.ID, "max_time": fmt.Sprintf("%ds", limit)})
+	if res.IsError {
+		e.t.Fatalf("extend: %v", out)
+	}
+	deadline, err := time.Parse(time.RFC3339, out["deadline"].(string))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return deadline.Add(time.Second)
+}
+
 func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 	e := newSyncEnv(t)
 	writeRepoFile(t, e.repo, "dirty.txt", "not committed\n")
@@ -215,7 +234,12 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 		return nil
 	}
 
-	res, receipt := callTool(t, handleRun, e.args("[write new.txt] [hold]"))
+	webhook := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(webhook.Close)
+	t.Setenv("SUPERVISOR_CALLBACK_WEBHOOKS", `[{"id":"steps","url":"`+webhook.URL+`","key":"k"}]`)
+	args := e.args("[write new.txt] [hold]")
+	args["notify_on_completion"], args["completion_target"] = true, "steps"
+	res, receipt := callTool(t, handleRun, args)
 	if res.IsError {
 		t.Fatalf("run: %v", receipt)
 	}
@@ -232,21 +256,20 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 	if !strings.HasPrefix(first["text"], syncPromptPrefix) || !strings.Contains(first["text"], "[write new.txt]") || job.Prompt != "[write new.txt] [hold]" {
 		t.Fatalf("prompt sent %q, recorded %q", first["text"], job.Prompt)
 	}
-	job.mu.Lock()
-	job.CompletionNotify = newCompletionNotification(true, "parent")
-	job.mu.Unlock()
+	notice := func() any {
+		_, status := callTool(t, handleStatus, map[string]any{"job_id": job.ID})
+		view, _ := status["completion_notification"].(map[string]any)
+		return view["status"]
+	}
 	target.Store(job.ID)
 
 	e.cut("sync_collect", "connection reset")
 	e.steer(job, "go on", map[string]any{"mode": "follow_up"})
 	e.until("a second attempt to collect", func() bool { return e.ops("sync_collect") >= 2 })
 
-	status, phase := syncState(job)
-	job.mu.RLock()
-	notice, endTime := job.CompletionNotify.Status, job.EndTime
-	job.mu.RUnlock()
-	if status != "running" || phase != "collecting" || notice != completionWaiting || endTime.IsZero() {
-		t.Fatalf("while collecting: status=%s phase=%s notice=%s end=%v", status, phase, notice, endTime)
+	_, collecting := callTool(t, handleStatus, map[string]any{"job_id": job.ID})
+	if status, phase := syncState(job); status != "running" || phase != "collecting" || notice() != completionWaiting || collecting["end_time"] == nil {
+		t.Fatalf("while collecting: status=%s phase=%s notice=%v end=%v", status, phase, notice(), collecting["end_time"])
 	}
 	if res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "more"}); !res.IsError || !strings.Contains(out["__error_text"].(string), "being collected") {
 		t.Fatalf("steer while collecting: %v", out)
@@ -267,11 +290,8 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 	if repoState(t, e.repo) != before {
 		t.Fatal("the caller's index, status or branches changed beyond the result branch")
 	}
-	job.mu.RLock()
-	notice = job.CompletionNotify.Status
-	job.mu.RUnlock()
-	if notice == completionWaiting || branchless.Load() {
-		t.Fatalf("notice=%s, something was published before the branch existed: %v", notice, branchless.Load())
+	if got := notice(); got == completionWaiting || branchless.Load() {
+		t.Fatalf("notice=%v, something was published before the branch existed: %v", got, branchless.Load())
 	}
 }
 
@@ -287,10 +307,7 @@ func TestSyncedJobBringsPartialWorkBackHoweverItEnds(t *testing.T) {
 		{name: "omp exits with a code", prompt: "[exit7]", status: "error", exit: 7},
 		{name: "connection closes without a finished turn", prompt: "[vanish]", status: "error", exit: -1, report: "closed before the agent finished"},
 		{name: "deadline", prompt: "[hold]", status: "error", exit: deadlineExpired, report: "deadline exceeded", stop: func(e *syncEnv, job *Job) {
-			job.mu.Lock()
-			job.Deadline = time.Now()
-			job.mu.Unlock()
-			globalStore.expireDeadline(job)
+			e.endsSoon(job)
 		}},
 		{name: "cancel", prompt: "[hold]", status: "canceled", exit: -1, stop: func(e *syncEnv, job *Job) {
 			res, out := callTool(e.t, handleCancel, map[string]any{"job_id": job.ID})
@@ -359,12 +376,11 @@ func TestDeadlinePassingWhileCollectingChangesNothing(t *testing.T) {
 	job := e.run("[write kept.txt] [hold]")
 	e.holding(job, 1)
 	e.cut("sync_collect", "connection reset")
+	deadline := e.endsSoon(job)
 	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
 	e.until("an attempt to collect", func() bool { return e.ops("sync_collect") >= 1 })
-	job.mu.Lock()
-	job.Deadline = time.Now()
-	job.mu.Unlock()
-	globalStore.expireDeadline(job)
+	// The hub's timer has gone off well before the collection may end.
+	time.Sleep(time.Until(deadline) + 500*time.Millisecond)
 	e.uncut("sync_collect")
 
 	result := e.final(job)

@@ -122,15 +122,15 @@ func TestCleanerRemovesOnlyOldAndLandedFinishedCheckouts(t *testing.T) {
 	e := newCleanupEnv(t)
 	old := e.finished("[write old.txt]")
 	fresh := e.finished("[write fresh.txt]")
-	landed := e.finished("[write landed.txt]")
+	e.configure(map[string]any{"check": nil})
+	landed := e.run("[write landed.txt]")
+	e.lands(landed)
+	e.configure(map[string]any{"land": "branch", "check": nil})
 	running := e.run("[hold]")
 	e.holding(running, 4)
 	ageJob(old, 8)
 	ageJob(fresh, 6)
 	ageJob(running, 30)
-	landed.mu.Lock()
-	landed.Sync.Landed = true
-	landed.mu.Unlock()
 
 	globalStore.cleanCheckouts()
 
@@ -540,14 +540,39 @@ func (e *syncEnv) view(job *Job) map[string]any {
 	return syncOf(e.t, result)
 }
 
+// uncollectedAndCutOff runs a job whose connection goes for good while omp runs on the host, so that
+// the hub can neither stop it nor collect.
+func (e *syncEnv) uncollectedAndCutOff(prompt string) *Job {
+	e.t.Helper()
+	r := relayed(e.t, e)
+	syncReconnectLimit, syncCollectLimit = 300*time.Millisecond, 500*time.Millisecond
+	job := e.run(prompt)
+	r.ready(job, 1)
+	cut := []string{"job_state", "job_stop", "launch", "sync_collect"}
+	for _, op := range cut {
+		e.cut(op, "connection reset")
+	}
+	r.lose("hold")
+	if view := syncOf(e.t, e.final(job)); view["error"] == nil || view["branch"] != nil {
+		e.t.Fatalf("the work was collected: %v", view)
+	}
+	for _, op := range cut {
+		e.uncut(op)
+	}
+	syncCollectLimit = time.Minute
+	return job
+}
+
 func TestCleanerCollectsAFinishedJobWhoseCollectionFailed(t *testing.T) {
 	for name, live := range map[string]bool{"omp ended": false, "omp may still run": true} {
 		t.Run(name, func(t *testing.T) {
 			e := newCleanupEnv(t)
-			job := e.uncollected("[write kept.txt]")
-			job.mu.Lock()
-			job.Sync.HostLive = live
-			job.mu.Unlock()
+			var job *Job
+			if live {
+				job = e.uncollectedAndCutOff("[write kept.txt] [hold]")
+			} else {
+				job = e.uncollected("[write kept.txt]")
+			}
 			stops := e.ops("job_stop")
 
 			globalStore.cleanCheckouts()
@@ -649,16 +674,21 @@ func TestCheckoutsOfAHostTheHubHasNoJobForAreListed(t *testing.T) {
 }
 
 func TestCheckoutRowOfAContinuedJobNamesItsFolderAndUnmeasuredSize(t *testing.T) {
-	var entry hostListed
-	if err := json.Unmarshal([]byte(`{"job_id":"sub_first","bytes":null}`), &entry); err != nil {
-		t.Fatal(err)
+	e := newCleanupEnv(t)
+	first := e.finished("[write first.txt]")
+	_, out := callTool(t, handleSteer, map[string]any{"job_id": first.ID, "text": "[write second.txt]"})
+	next := e.job(out)
+	e.final(next)
+	// A host that does not measure sizes answers null.
+	e.say("sync_list", `{"type":"sync_list","checkouts":[{"job_id":"`+first.ID+`","bytes":null}]}`)
+
+	rows := e.checkouts(map[string]any{})
+
+	if len(rows) != 1 || rows[0]["job_id"] != next.ID || rows[0]["checkout_id"] != first.ID {
+		t.Fatalf("rows: %v", rows)
 	}
-	later := &Job{ID: "sub_later", Status: "done", EndTime: time.Now(), Sync: &jobSync{syncPlan: syncPlan{CheckoutID: "sub_first"}}}
-
-	data, err := json.Marshal(checkoutRow("host", entry, []*Job{later}))
-
-	if err != nil || !strings.Contains(string(data), `"checkout_id":"sub_first"`) || !strings.Contains(string(data), `"bytes":null`) {
-		t.Errorf("row: %s %v", data, err)
+	if size, listed := rows[0]["bytes"]; !listed || size != nil {
+		t.Errorf("bytes: %v", rows[0])
 	}
 }
 

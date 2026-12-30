@@ -374,18 +374,10 @@ func TestDirtyOverlapNamesWhatALandingWouldLose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := dirtyOverlap(ctx, at, changed)
-	if err != nil {
-		t.Fatal(err)
-	}
 	want := []string{
 		"build/out", "deleted", "dir-to-file", "file-to-dir/new", "ignored-dir", "ignored-file.log/new", "ignored.log",
 		"staged", "uncached", "unstaged", "untracked", "untracked-dir",
 	}
-	if !slices.Equal(got, want) {
-		t.Errorf("overlap = %q\nwant %q", got, want)
-	}
-
 	before := repoState(t, repo)
 	var blocked *landOverwriteError
 	if err := moveBranch(ctx, at, commit); !errors.As(err, &blocked) || !slices.Equal(blocked.Paths, want) {

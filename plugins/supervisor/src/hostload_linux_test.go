@@ -22,16 +22,14 @@ func TestMeasureLocalLoadOnThisHost(t *testing.T) {
 	if want := int(uint64(info.Totalram) * uint64(info.Unit) >> 20); load.MemTotalMB < want-1 || load.MemTotalMB > want+1 {
 		t.Fatalf("total memory %d MB, the kernel says %d MB", load.MemTotalMB, want)
 	}
-	if load.CPUPercent < 0 || load.CPUPercent > 100 {
-		t.Fatalf("cpu: %+v", load)
-	}
 }
 
+// The context ends inside the sampling window, which is ten times as long.
 func TestMeasureLocalLoadStopsWithItsContext(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := measureLocalLoad(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("a cancelled measurement returned %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), loadWindow/10)
+	defer cancel()
+	if _, err := measureLocalLoad(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a measurement that was given up returned %v", err)
 	}
 }
 

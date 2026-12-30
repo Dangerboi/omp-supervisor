@@ -10,7 +10,7 @@ import (
 )
 
 func candidate(machine string) hostCandidate {
-	return hostCandidate{Machine: machine, Platform: "linux", Limits: defaultHostLimits}
+	return hostCandidate{Machine: machine, Platform: "linux", Limits: testLimits}
 }
 
 func withMemory(c hostCandidate, mb int) hostCandidate {
@@ -228,50 +228,68 @@ func TestParsePlacementConfig(t *testing.T) {
 	}
 }
 
-func TestParsePlacementConfigRefusesBadValues(t *testing.T) {
-	t.Setenv("SUPERVISOR_REPOS_FILE", "/cfg/repos.json")
-	limits := func(raw string) error {
-		_, err := parseLimits(json.RawMessage(raw), `machines.json: "win"`)
-		return err
+func TestPlacementConfigRefusesBadValues(t *testing.T) {
+	t.Setenv("SUPERVISOR_REMOTE_MACHINES_FILE", "/cfg/machines.json")
+	// load reads repos.json with these entries, and one machine of machines.json.
+	load := func(t *testing.T, entries map[string]any, target remoteMachine) (string, error) {
+		file := writePrivateRepos(t, entries)
+		_, err := loadPlacementConfig(map[string]remoteMachine{"win": target}, func(string) bool { return true })
+		return file, err
 	}
-	groups := func(raw string) error { _, err := parseGroups(json.RawMessage(raw), "repos.json"); return err }
-	group := func(raw string) error {
-		_, err := parseGroup(json.RawMessage(raw), `machines.json: "win"`, map[string]int{"rack": 1})
-		return err
+	rack := map[string]any{"groups": json.RawMessage(`{"rack":{"agents":1}}`)}
+	machine := func(set func(*remoteMachine, json.RawMessage)) func(*testing.T, string) (string, error) {
+		return func(t *testing.T, raw string) (string, error) {
+			var target remoteMachine
+			set(&target, json.RawMessage(raw))
+			_, err := load(t, rack, target)
+			return `/cfg/machines.json: "win": `, err
+		}
 	}
-	tags := func(raw string) error { _, err := parseTags(json.RawMessage(raw), `machines.json: "win"`); return err }
-	local := func(raw string) error { _, err := parseLocal(json.RawMessage(raw), "repos.json", nil); return err }
-	offload := func(raw string) error { _, err := parseOffload(json.RawMessage(raw), `repos.json: "/r"`); return err }
+	limits := machine(func(m *remoteMachine, raw json.RawMessage) { m.Limits = raw })
+	group := machine(func(m *remoteMachine, raw json.RawMessage) { m.Group = raw })
+	tags := machine(func(m *remoteMachine, raw json.RawMessage) { m.Tags = raw })
+	entry := func(key string) func(*testing.T, string) (string, error) {
+		return func(t *testing.T, raw string) (string, error) {
+			file, err := load(t, map[string]any{key: json.RawMessage(raw)}, remoteMachine{})
+			return file + ": ", err
+		}
+	}
+	groups, local := entry("groups"), entry("local")
+	offload := func(t *testing.T, raw string) (string, error) {
+		file := writePrivateRepos(t, map[string]any{"/r": map[string]any{"offload": json.RawMessage(raw)}})
+		_, err := privateEntry(file, "/r")
+		return file + `: "/r": `, err
+	}
 	for _, tc := range []struct {
-		parse     func(string) error
+		load      func(*testing.T, string) (string, error)
 		raw, want string
 	}{
-		{limits, `7`, `machines.json: "win": "limits" must be a JSON object`},
-		{limits, `null`, `machines.json: "win": "limits" must be a JSON object`},
-		{limits, `{"agent":1}`, `machines.json: "win": "limits": unknown key "agent"`},
+		{limits, `7`, `"limits" must be a JSON object`},
+		{limits, `null`, `"limits" must be a JSON object`},
+		{limits, `{"agent":1}`, `"limits": unknown key "agent"`},
 		{limits, `{"agents":0}`, `"limits": "agents" must be a whole number of at least 1`},
 		{limits, `{"agents":1.5}`, `"limits": "agents" must be a whole number of at least 1`},
 		{limits, `{"min_free_mb":-1}`, `"limits": "min_free_mb" must be a whole number of at least 0`},
 		{limits, `{"max_cpu_percent":0}`, `"limits": "max_cpu_percent" must be a number above 0 and at most 100`},
 		{limits, `{"max_cpu_percent":101}`, `"limits": "max_cpu_percent" must be a number above 0 and at most 100`},
 		{limits, `{"max_cpu_percent":"80"}`, `"limits": "max_cpu_percent" must be a number above 0 and at most 100`},
-		{groups, `[]`, `repos.json: "groups" must be a JSON object`},
-		{groups, `{"":{"agents":1}}`, `repos.json: "groups": "": a group needs a name`},
-		{groups, `{"rack":{}}`, `repos.json: "groups": "rack": "agents" must be a whole number of at least 1`},
-		{groups, `{"rack":{"agents":1,"tags":[]}}`, `repos.json: "groups": "rack": unknown key "tags"`},
-		{group, `1`, `machines.json: "win": "group" must be the name of a group`},
-		{group, `"rak"`, `machines.json: "win": "group" names "rak", which "groups" in /cfg/repos.json does not define`},
-		{tags, `"gpu"`, `machines.json: "win": "tags" must be a list of non-empty strings`},
-		{tags, `["gpu",""]`, `machines.json: "win": "tags" must be a list of non-empty strings`},
-		{local, `{"agents":1}`, `repos.json: "local": unknown key "agents"`},
-		{local, `{"limits":{"agents":0}}`, `repos.json: "local": "limits": "agents" must be`},
-		{local, `{"group":"rack"}`, `repos.json: "local": "group" names "rack"`},
-		{local, `{"tags":1}`, `repos.json: "local": "tags" must be`},
-		{offload, `"always"`, `repos.json: "/r": "offload" must be "when_full", "remote_first" or "on_request"`},
-		{offload, `true`, `repos.json: "/r": "offload" must be`},
+		{groups, `[]`, `"groups" must be a JSON object`},
+		{groups, `{"":{"agents":1}}`, `"groups": "": a group needs a name`},
+		{groups, `{"rack":{}}`, `"groups": "rack": "agents" must be a whole number of at least 1`},
+		{groups, `{"rack":{"agents":1,"tags":[]}}`, `"groups": "rack": unknown key "tags"`},
+		{group, `1`, `"group" must be the name of a group`},
+		{group, `"rak"`, `"group" names "rak", which "groups" in `},
+		{tags, `"gpu"`, `"tags" must be a list of non-empty strings`},
+		{tags, `["gpu",""]`, `"tags" must be a list of non-empty strings`},
+		{local, `{"agents":1}`, `"local": unknown key "agents"`},
+		{local, `{"limits":{"agents":0}}`, `"local": "limits": "agents" must be`},
+		{local, `{"group":"rack"}`, `"local": "group" names "rack"`},
+		{local, `{"tags":1}`, `"local": "tags" must be`},
+		{offload, `"always"`, `"offload" must be "when_full", "remote_first" or "on_request"`},
+		{offload, `true`, `"offload" must be`},
 	} {
-		if err := tc.parse(tc.raw); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: %v, want %q", tc.raw, err, tc.want)
+		if where, err := tc.load(t, tc.raw); err == nil || !strings.Contains(err.Error(), where+tc.want) {
+			t.Errorf("%s: %v, want %q", tc.raw, err, where+tc.want)
 		}
 	}
 }
