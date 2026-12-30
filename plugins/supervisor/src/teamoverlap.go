@@ -18,6 +18,9 @@ import (
 
 var teamOverlapEvery = time.Minute
 
+// teamFolderLimit bounds the reading of a folder, which holds the landing's place in line.
+var teamFolderLimit = teamOverlapCall
+
 const (
 	teamOverlapCall  = 30 * time.Second
 	teamOverlapNamed = 20
@@ -181,7 +184,9 @@ func (h *teamHub) checkOverlaps(ctx context.Context) {
 			// While one lands, the folder holds what the hub itself is moving: the folder is read
 			// in the landing's place in line, so none starts meanwhile.
 			if release, free := tryCommandSlot(landLine + commonDir); free {
-				user = userOverlaps(ctx, h.unwarned(sides))
+				reading, cancel := context.WithTimeout(ctx, teamFolderLimit)
+				user = userOverlaps(reading, h.unwarned(sides))
+				cancel()
 				release()
 			}
 		}
@@ -284,12 +289,20 @@ func differing(ctx context.Context, root, snapshot string, files []string) []str
 	}
 	if len(regular) > 0 {
 		ids, err := gitOutput(ctx, root, nil, append([]string{"hash-object", "--"}, regular...)...)
-		if err != nil {
-			log.Printf("the files in %s could not be read: %v", root, err)
-			return nil
-		}
-		for i, id := range strings.Split(ids, "\n") {
-			now[regular[i]] = id
+		if err == nil {
+			for i, id := range strings.Split(ids, "\n") {
+				now[regular[i]] = id
+			}
+		} else {
+			// One file that cannot be read fails them all, so each is read alone.
+			for _, file := range regular {
+				id, err := gitOutput(ctx, root, nil, "hash-object", "--", file)
+				if err != nil {
+					log.Printf("%s in %s could not be read: %v", file, root, err)
+					id = before[file]
+				}
+				now[file] = id
+			}
 		}
 	}
 	return slices.DeleteFunc(files, func(file string) bool { return before[file] == now[file] })

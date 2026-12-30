@@ -161,11 +161,22 @@ func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) team
 	defer limitReached.Stop()
 	select {
 	case answer := <-answered:
-		return h.hand(q.ID, teamReply{text: answer})
+		return h.hand(q.ID, teamAnswered(answer))
 	case <-ctx.Done():
 		h.leave(q.ID)
 		return teamRefuse("canceled")
 	case <-limitReached.C:
+		// An end the last look missed is still returned.
+		h.mu.Lock()
+		if open := h.questionLocked(q.ID); open != nil {
+			h.settleLocked(open)
+		}
+		h.mu.Unlock()
+		select {
+		case answer := <-answered:
+			return h.hand(q.ID, teamAnswered(answer))
+		default:
+		}
 		h.leave(q.ID)
 		return teamRefuse("No answer within %s. A later answer arrives as a message.", seconds(wait))
 	}
@@ -218,18 +229,31 @@ func (h *teamHub) leave(id string) {
 	}
 }
 
-// follow looks at an open question until it has ended.
+// follow looks at an open question until it has ended, less often once no call waits for it.
 func (h *teamHub) follow(id string) {
-	for delay := teamPoll; ; delay = min(delay*2, 20*teamPoll) {
+	for delay := teamPoll; ; {
 		time.Sleep(delay)
 		h.mu.Lock()
 		q := h.questionLocked(id)
 		ended := q == nil || h.settleLocked(q)
+		waited := h.waiters[id] != nil
 		h.mu.Unlock()
 		if ended {
 			return
 		}
+		delay = min(delay*2, 20*teamPoll)
+		if waited {
+			delay = teamPoll
+		}
 	}
+}
+
+// teamParentSilent starts the end of a question the parent session did not answer.
+const teamParentSilent = "The parent session did not answer: "
+
+// teamAnswered is what a waiting ask returns for the end of its question.
+func teamAnswered(end string) teamReply {
+	return teamReply{text: end, failed: strings.HasPrefix(end, teamParentSilent)}
 }
 
 // settleLocked is the one place a question ends, whatever ends it. It drops it when its asker has
@@ -263,7 +287,7 @@ func (h *teamHub) settleLocked(q *teamQuestion) bool {
 	h.dropQuestionLocked(q.ID)
 	id := teamID("tm_")
 	h.st.Messages = append(h.st.Messages, &teamMessage{ID: id, To: q.From,
-		Text: teamHeader + id + " from the Supervisor hub. Not written by the user. You had stopped waiting for question " + q.ID + ".]\n" + q.Answer})
+		Text: teamHeader + id + teamLateAnswer + q.ID + ".]\n" + q.Answer})
 	h.saveLocked()
 	to := q.From
 	goSync(func() { h.pump(to) })
@@ -282,9 +306,9 @@ func (h *teamHub) endLocked(q *teamQuestion, asker *Job) string {
 		}
 		switch {
 		case d == nil:
-			return "The parent session did not answer: it is gone."
+			return teamParentSilent + "it is gone."
 		case d.Status == "failed":
-			return "The parent session did not answer: " + sanitizeSecretString(firstNonEmpty(d.Error, "it could not be injected")) + "."
+			return teamParentSilent + sanitizeSecretString(firstNonEmpty(d.Error, "it could not be injected")) + "."
 		case d.Status == "acked":
 			return teamAnswerText("the parent session", d.Result)
 		}

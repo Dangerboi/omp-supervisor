@@ -42,6 +42,7 @@ const lines = name => { try { return fs.readFileSync(path.join(home, name), "utf
 const send = frame => process.stdout.write(JSON.stringify(frame) + "\n");
 const say = text => send({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] } });
 let name = "", streaming = false, calls = 0;
+const batch = [];
 const userEntry = text => {
   // omp stores a queued message when it takes it up, and says so.
   log("session-" + session + ".jsonl", { entryId: "e" + calls++, text });
@@ -76,6 +77,8 @@ function act(text) {
   fs.mkdirSync(sessions, { recursive: true });
   fs.writeFileSync(path.join(sessions, "2000_" + session + ".jsonl"), "");
   log("started.jsonl", { name, session, pid: process.pid, args: argv });
+  send({ type: "message_start", message: { role: "user", content: [{ type: "text", text }] } });
+  send({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
   watch();
 }
 process.on("SIGTERM", () => process.exit(143));
@@ -89,6 +92,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", line =>
   const response = { type: "response", id: command.id, command: command.type, success: true };
   if (command.type === "set_host_tools") {
     log("frames.jsonl", { name, command });
+    if (flag("slow-tools")) return;
     if (flag("no-host-tools")) { send({ ...response, success: false, error: "Unknown command: set_host_tools" }); return; }
   }
   if (command.type === "get_state") response.data = { sessionId: session, isStreaming: streaming, queuedMessageCount: 0 };
@@ -109,6 +113,25 @@ require("readline").createInterface({ input: process.stdin }).on("line", line =>
         return;
       }
       send(response);
+      // Both are taken up together, as omp's "all" mode does, and answered by one reply.
+      if (flag("batch-" + name)) {
+        batch.push(command.message);
+        send(response);
+        if (batch.length === 2) {
+          batch.forEach(userEntry);
+          say("answer to both");
+          streaming = false;
+          send({ type: "agent_end", messages: [] });
+        }
+        return;
+      }
+      // The connection is lost after the message is taken up and before it is answered.
+      if (flag("mute-" + name)) {
+        send(response);
+        say("task report of " + name);
+        userEntry(command.message);
+        return;
+      }
       // The turn that did the task reports, and only then takes the message up and answers it.
       const reply = flag("reply-" + name);
       if (reply) say("task report of " + name);

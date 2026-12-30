@@ -162,28 +162,30 @@ type Job struct {
 
 	ThinkingRequested string `json:"thinking_requested,omitempty"`
 
-	PolicyViolations         []string      `json:"policy_violations,omitempty"`
-	Prompt                   string        `json:"prompt"`
-	Source                   *PromptSource `json:"source,omitempty"`
-	Title                    string        `json:"title"`
-	SessionTitle             string        `json:"session_title,omitempty"`
-	CWD                      string        `json:"cwd"`
-	Yolo                     bool          `json:"yolo"`
-	MaxTime                  string        `json:"max_time"`
-	Deadline                 time.Time     `json:"deadline,omitempty"`
-	LogPath                  string        `json:"log_path"`
-	Status                   string        `json:"status"`
-	ExitCode                 int           `json:"exit_code"`
-	StartTime                time.Time     `json:"start_time"`
-	EndTime                  time.Time     `json:"end_time"`
-	LastTool                 string        `json:"last_tool"`
-	TodosDone                int           `json:"todos_done"`
-	TodosOpen                int           `json:"todos_open"`
-	FilesChanged             []string      `json:"files_changed"`
-	Report                   string        `json:"report"`
-	Steerable                bool          `json:"steerable"`
-	SessionMetadataFinalized bool          `json:"session_metadata_finalized,omitempty"`
-	CaptureError             string        `json:"capture_error,omitempty"`
+	PolicyViolations []string      `json:"policy_violations,omitempty"`
+	Prompt           string        `json:"prompt"`
+	Source           *PromptSource `json:"source,omitempty"`
+	Title            string        `json:"title"`
+	SessionTitle     string        `json:"session_title,omitempty"`
+	CWD              string        `json:"cwd"`
+	Yolo             bool          `json:"yolo"`
+	MaxTime          string        `json:"max_time"`
+	Deadline         time.Time     `json:"deadline,omitempty"`
+	LogPath          string        `json:"log_path"`
+	Status           string        `json:"status"`
+	ExitCode         int           `json:"exit_code"`
+	StartTime        time.Time     `json:"start_time"`
+	EndTime          time.Time     `json:"end_time"`
+	LastTool         string        `json:"last_tool"`
+	TodosDone        int           `json:"todos_done"`
+	TodosOpen        int           `json:"todos_open"`
+	FilesChanged     []string      `json:"files_changed"`
+	Report           string        `json:"report"`
+	// AsideBase is set while the agent answers a team message, to the report from before it.
+	AsideBase                *string `json:"aside_base,omitempty"`
+	Steerable                bool    `json:"steerable"`
+	SessionMetadataFinalized bool    `json:"session_metadata_finalized,omitempty"`
+	CaptureError             string  `json:"capture_error,omitempty"`
 
 	CaptureAcknowledged bool        `json:"capture_acknowledged,omitempty"`
 	CaptureAck          *CaptureAck `json:"capture_ack,omitempty"`

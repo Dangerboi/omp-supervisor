@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -280,6 +281,31 @@ func TestTeamSavesNothingWhenThereIsNoNews(t *testing.T) {
 	}
 }
 
+func TestTeamOneUnreadableFileHidesNoOther(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	repo := newTestRepo(t)
+	for _, name := range []string{"a.txt", "b.txt"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncRepoGit(t, repo, "add", "-A")
+	syncRepoGit(t, repo, "commit", "-qm", "snapshot")
+	snapshot := syncRepoGit(t, repo, "rev-parse", "HEAD")
+	for _, name := range []string{"a.txt", "b.txt"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte("edited"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(filepath.Join(repo, "b.txt"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := differing(context.Background(), repo, snapshot, []string{"a.txt", "b.txt"}); !slices.Contains(got, "a.txt") {
+		t.Fatalf("differing = %q", got)
+	}
+}
 func TestTeamEditsFromBeforeTheSnapshotAreNotNew(t *testing.T) {
 	repo := newTestRepo(t)
 	write := func(name, text string) {
@@ -327,4 +353,156 @@ func TestTeamAnswerStaysBelowAReportReadFromTheHostsRecord(t *testing.T) {
 	if !strings.HasPrefix(report, "task report of two\n\n"+teamAsideLine) || e.started("two") != 1 {
 		t.Fatalf("report = %q after %d starts", report, e.started("two"))
 	}
+}
+
+func TestTeamAResumedAnswerStaysBelowTheReport(t *testing.T) {
+	for _, how := range []string{"reconnect", "hub restart", "read from the record"} {
+		t.Run(how, func(t *testing.T) {
+			e := newTeamEnv(t)
+			e.start("one", nil)
+			two := e.start("two", nil)
+			e.flag("mute-two")
+			if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "fyi"}); failed {
+				t.Fatal(text)
+			}
+			e.until("the message to be taken up", func() bool {
+				two.mu.RLock()
+				defer two.mu.RUnlock()
+				return two.Report == "task report of two" && two.AsideBase != nil
+			})
+			if how == "hub restart" {
+				e.until("it to be saved", func() bool {
+					data, _ := os.ReadFile(filepath.Join(globalStore.dataDir, two.ID+".json"))
+					return strings.Contains(string(data), `"aside_base"`)
+				})
+				e.restart()
+				two = globalStore.get(two.ID)
+			} else {
+				e.drop(two)
+			}
+			e.until("the resume", func() bool { return e.started("two") == 2 && two.teamReachable() })
+			if how == "read from the record" {
+				// The turn ends where the hub cannot hear it.
+				if err := os.WriteFile(filepath.Join(e.host.Dir, "freeze"), []byte("hold"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				e.drop(two)
+			}
+			e.flag("end-two")
+			report, _ := e.final(two)["report"].(string)
+			if report != "task report of two\n\n"+teamAsideLine+"\nfinished two" {
+				t.Fatalf("report = %q", report)
+			}
+		})
+	}
+}
+
+func TestTeamAReplyToAParentAndASiblingTogetherIsTheReport(t *testing.T) {
+	e := newTeamEnv(t)
+	e.start("one", nil)
+	two := e.start("two", nil)
+	e.flag("batch-two")
+	e.steer(two, "one more thing")
+	if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "fyi"}); failed {
+		t.Fatal(text)
+	}
+	if report, _ := e.final(two)["report"].(string); report != "answer to both" {
+		t.Fatalf("report = %q", report)
+	}
+}
+
+func TestTeamASlowToolRegistrationKeepsTheTool(t *testing.T) {
+	old := teamAckTimeout
+	teamAckTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { teamAckTimeout = old })
+	e := newTeamEnv(t)
+	e.flag("slow-tools")
+	one := e.start("one", nil)
+	if text, failed := e.call("one", map[string]any{"op": "list"}); failed {
+		t.Fatal(text)
+	}
+	one.mu.RLock()
+	defer one.mu.RUnlock()
+	if slices.Contains(noteTexts(one.Sync.Warnings), teamNoToolWarning) || !one.teamToolLocked() {
+		t.Fatalf("warnings = %v", noteTexts(one.Sync.Warnings))
+	}
+}
+
+func TestTeamAParentsAnswerInTheLastMomentIsReturned(t *testing.T) {
+	e := newTeamEnv(t)
+	parent := e.parent("peer_reply_v1")
+	e.start("one", nil)
+	old := teamSecond
+	teamSecond = 5 * time.Millisecond
+	t.Cleanup(func() { teamSecond = old })
+	// 2.5 seconds, answered after 1.7: a look that has slowed to every 2 seconds misses it.
+	asked := e.begin("one", map[string]any{"op": "ask", "to": "parent", "message": "?", "wait_seconds": 500})
+	var queued []*Delivery
+	e.until("the delivery", func() bool { queued = globalAgents.claimQueue(parent); return len(queued) == 1 })
+	time.Sleep(1700 * time.Millisecond)
+	if err := globalAgents.ack(parent, queued[0].ID, "ok", "just in time", ""); err != nil {
+		t.Fatal(err)
+	}
+	if text, failed := e.answer(asked); failed || !strings.Contains(text, "> just in time") {
+		t.Fatalf("%q %v", text, failed)
+	}
+}
+
+func TestTeamAnAskTheParentCannotAnswerFails(t *testing.T) {
+	e := newTeamEnv(t)
+	parent := e.parent("peer_reply_v1")
+	e.start("one", nil)
+	asked := e.begin("one", map[string]any{"op": "ask", "to": "parent", "message": "?", "wait_seconds": 60})
+	e.until("the delivery", func() bool { return len(globalAgents.claimQueue(parent)) == 1 })
+	globalAgents.remove(parent.ID)
+	if text, failed := e.answer(asked); !failed || !strings.Contains(text, "did not answer") {
+		t.Fatalf("%q %v", text, failed)
+	}
+}
+
+func TestTeamWorkAfterALateAnswerIsTheReport(t *testing.T) {
+	e := newTeamEnv(t)
+	one := e.start("one", nil)
+	e.start("two", nil)
+	old := teamSecond
+	teamSecond = time.Millisecond
+	t.Cleanup(func() { teamSecond = old })
+	if text, failed := e.call("one", map[string]any{"op": "ask", "to": "two", "message": "?", "wait_seconds": 200}); !failed {
+		t.Fatal(text)
+	}
+	question := e.questionSentTo("two")
+	e.flag("reply-one")
+	if text, failed := e.call("two", map[string]any{"op": "answer", "question": question, "message": "late"}); failed {
+		t.Fatal(text)
+	}
+	if report, _ := e.final(one)["report"].(string); report != "Noted." {
+		t.Fatalf("report = %q", report)
+	}
+}
+
+func TestTeamAHungFolderDoesNotHoldTheLandingsPlace(t *testing.T) {
+	oldEvery, oldLimit := teamOverlapEvery, teamFolderLimit
+	teamOverlapEvery, teamFolderLimit = time.Hour, 300*time.Millisecond
+	t.Cleanup(func() { teamOverlapEvery, teamFolderLimit = oldEvery, oldLimit })
+	e := newTeamEnv(t)
+	one := e.startWith("one", "[write shared.txt]", nil)
+	e.startWith("two", "[write shared.txt]", nil)
+	// git hangs in the folder, as on a network drive that is gone.
+	syncRepoGit(t, e.repo, "config", "filter.hang.clean", "sleep 30")
+	for name, text := range map[string]string{".gitattributes": "shared.txt filter=hang\n", "shared.txt": "edited\n"} {
+		if err := os.WriteFile(filepath.Join(e.repo, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer syncRepoGit(t, e.repo, "config", "--unset", "filter.hang.clean")
+	start := time.Now()
+	globalStore.teamHub().checkOverlaps(context.Background())
+	if took := time.Since(start); took > 15*time.Second {
+		t.Fatalf("the comparison took %v", took)
+	}
+	release, free := tryCommandSlot(landLine + one.Sync.CommonDir)
+	if !free {
+		t.Fatal("the landing line is still taken")
+	}
+	release()
 }

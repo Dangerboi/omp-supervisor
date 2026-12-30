@@ -56,10 +56,8 @@ type rpcChild struct {
 	// teamOpened says team messages may be sent; calls are the open host tool calls.
 	teamOpened bool
 	calls      map[string]context.CancelFunc
-	// aside says the turn answers a message that was not from the parent; asideBase is the report
-	// from before it.
-	aside     bool
-	asideBase string
+	// taskAsked says a prompt that was not a team message of others has had no reply yet.
+	taskAsked bool
 }
 
 func (c *rpcChild) signalTerminal() {
@@ -875,6 +873,9 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 			c.noteOutcome(message)
 			if frame.Type == "message_end" && message.Role == "user" {
 				c.noteAsked(message)
+			}
+			if frame.Type == "message_end" && message.Role == "assistant" {
+				c.noteReplied()
 			}
 		}
 		c.noteReport(assistantTextFromMessage(frame.Message))

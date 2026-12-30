@@ -357,36 +357,61 @@ func (s *JobStore) parentAgent(j *Job) *Agent {
 	return ag
 }
 
-const teamFromParent = " from the session that started you"
+const (
+	teamFromParent = " from the session that started you"
+	// teamLateAnswer starts the line over the answer to a question whose asker had stopped waiting.
+	teamLateAnswer = " from the Supervisor hub. Not written by the user. You had stopped waiting for question "
+)
 
 // teamAside reports a message the hub sent that asks nothing of the job's task: from a sibling, or of
-// the hub's own.
+// the hub's own, other than the answer to the job's own question.
 func teamAside(text string) bool {
 	rest, ok := strings.CutPrefix(text, teamHeader)
 	id, from, _ := strings.Cut(rest, " ")
-	return ok && id != "" && !strings.HasPrefix(" "+from, teamFromParent)
+	from = " " + from
+	return ok && id != "" && !strings.HasPrefix(from, teamFromParent) && !strings.HasPrefix(from, teamLateAnswer)
 }
 
-// noteAsked records what the turn now answers: what it says after such a message goes below the
-// report, never over it.
+// resumes reports the hub's prompt that only takes a cut off turn up again.
+func resumes(text string) bool {
+	return !strings.HasPrefix(text, teamHeader) && (strings.HasSuffix(text, syncResumePrompt) || strings.HasSuffix(text, quotaResumePrompt))
+}
+
+// noteAsked records on the job what the turn now answers: what it says after a message that asked
+// nothing of the task goes below the report, never over it. One reply to such a message and to a
+// prompt together is the report.
 func (c *rpcChild) noteAsked(message rpcMessage) {
-	aside := teamAside(userText(message.Content))
-	c.job.mu.RLock()
-	report := c.job.Report
-	c.job.mu.RUnlock()
+	text := userText(message.Content)
+	// A resumed turn answers what the cut off one did.
+	if resumes(text) {
+		return
+	}
 	c.mu.Lock()
-	c.aside, c.asideBase = aside, report
+	aside := teamAside(text) && !c.taskAsked
+	c.taskAsked = !aside
+	c.mu.Unlock()
+	c.job.mu.Lock()
+	changed := aside || c.job.AsideBase != nil
+	c.job.AsideBase = nil
+	if aside {
+		report := c.job.Report
+		c.job.AsideBase = &report
+	}
+	c.job.mu.Unlock()
+	if changed && c.store != nil {
+		c.store.save(c.job)
+	}
+}
+
+// noteReplied marks that what was asked so far has had a reply.
+func (c *rpcChild) noteReplied() {
+	c.mu.Lock()
+	c.taskAsked = false
 	c.mu.Unlock()
 }
 
-// reportWith is the report once the turn said text.
-func (c *rpcChild) reportWith(text string) string {
-	c.mu.Lock()
-	aside, base := c.aside, c.asideBase
-	c.mu.Unlock()
-	if !aside {
-		return text
-	}
+// asideReport is a report with what the agent said in answer to a message below it.
+func asideReport(base, text string) string {
 	short, cut := headCut(text, teamAsideChars)
 	if cut {
 		short += " [cut]"
@@ -397,10 +422,20 @@ func (c *rpcChild) reportWith(text string) string {
 	return base + teamAsideLine + "\n" + short
 }
 
+// reportWith is the report once the turn said text.
+func (c *rpcChild) reportWith(text string) string {
+	c.job.mu.RLock()
+	defer c.job.mu.RUnlock()
+	if c.job.AsideBase == nil {
+		return text
+	}
+	return asideReport(*c.job.AsideBase, text)
+}
+
 func (c *rpcChild) answeringAside() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.aside
+	c.job.mu.RLock()
+	defer c.job.mu.RUnlock()
+	return c.job.AsideBase != nil
 }
 
 func userText(content json.RawMessage) string {
@@ -431,8 +466,9 @@ func (c *rpcChild) teamRegister() {
 	if !member {
 		return
 	}
-	_, err := c.command(map[string]any{"type": "set_host_tools", "tools": []any{teamToolDefinition}}, rpcAckTimeout, false)
-	if err == nil || c.isClosed() {
+	_, err := c.command(map[string]any{"type": "set_host_tools", "tools": []any{teamToolDefinition}}, teamAckTimeout, false)
+	// Only a refusal says the omp has no host tools; a slow one still takes the command.
+	if err == nil || c.isClosed() || errors.Is(err, errAckTimeout) {
 		return
 	}
 	log.Printf("job %s: set_host_tools: %v", c.job.ID, err)

@@ -191,7 +191,9 @@ test("a failed prompt ends the record only when no turn is open", async () => {
 	const host = newHost();
 	const run = host.launch();
 	await host.started();
-	const failed = (error: unknown) => ({ type: "prompt_result", status: "error", error });
+	run.send({ type: "prompt", id: "sup-1", message: "the task" });
+	run.send({ type: "prompt", id: "sup-9", message: "a later message", streamingBehavior: "followUp" });
+	const failed = (error: unknown) => ({ type: "prompt_result", id: "sup-9", status: "error", error });
 	run.send({ type: "emit", frames: [{ type: "agent_start" }, message("half way"), failed("a later message was refused"), { type: "odd" }] });
 	await until("the output", () => run.output().includes('"odd"'));
 	expect(host.record().finished).toBe(false);
@@ -199,7 +201,12 @@ test("a failed prompt ends the record only when no turn is open", async () => {
 	await until("the finished turn", () => host.record()?.finished);
 	expect(host.record()).toMatchObject({ report: "all done", stop_reason: "stop", error: "" });
 
-	run.send({ type: "emit", frames: [failed("the first prompt was refused")] });
+	// Nor does a later one refused after the turn has ended: only the launch's own prompt ends it.
+	run.send({ type: "emit", frames: [failed("a late message was refused"), { type: "odd2" }] });
+	await until("the output", () => run.output().includes('"odd2"'));
+	expect(host.record()).toMatchObject({ report: "all done", error: "" });
+
+	run.send({ type: "emit", frames: [{ ...failed("the first prompt was refused"), id: "sup-1" }] });
 	await until("the failed prompt", () => host.record()?.error === "the first prompt was refused");
 });
 
@@ -363,4 +370,18 @@ test("the record keeps the task's report while a team message is answered, and t
 	expect(host.record().report).toBe("done");
 	turn(user("[Team message tm_2 from the session that started you, sent while you could not take it.]\nalso this"), message("done too"));
 	await until("the next turn", () => host.record()?.report === "done too");
+});
+
+test("a reply to a parent and a sibling together, and to a late answer, is the report", async () => {
+	const host = newHost();
+	const run = host.launch();
+	await host.started();
+	const user = (text: string) => ({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
+	const sibling = user("[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi");
+	const parent = user("[Team message tm_2 from the session that started you, sent while you could not take it.]\nalso this");
+	const turn = (...frames: unknown[]) => run.send({ type: "emit", frames: [{ type: "agent_start" }, ...frames, { type: "agent_end", messages: [] }] });
+	turn(message("done"), parent, sibling, message("both done"));
+	await until("the turn", () => host.record()?.report === "both done");
+	turn(user("[Team message tm_3 from the Supervisor hub. Not written by the user. You had stopped waiting for question q_1.]\nanswer"), message("finished with it"));
+	await until("the next turn", () => host.record()?.report === "finished with it");
 });

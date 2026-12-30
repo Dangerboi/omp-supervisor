@@ -1538,6 +1538,7 @@ export async function runHost() {
             stop();
             return;
         }
+        run?.sent(line);
         // Nothing that could make omp send a request passes until the extension has routed the providers.
         if (gate && !HELD_BACK_EXCEPT.test(line.slice(0, 200)))
             gate.held.push(line);
@@ -2237,19 +2238,23 @@ export function runState(jobId, home = os.homedir()) {
     };
     return { state: record.finished ? "finished" : alive() ? "running" : "stopped", launch_id, session_id, report, stop_reason, error, code, forked, exit_code };
 }
-const TEAM_ASIDE = /^\[Team message \S+ from (?!the session that started you)/;
+const TEAM_ASIDE = /^\[Team message \S+ from (?!the session that started you|the Supervisor hub\. Not written by the user\. You had stopped waiting for question )/;
 function assistantText(message) {
     return messageText(message.content).slice(0, WATCH_TEXT_LIMIT);
 }
 // Follows omp's frames as they pass and keeps the session id and the last finished turn in the record.
 function frameWatcher(record, save, stopping, finished) {
-    let parts = [], size = 0, skipping = false, endChunk = "", report = "", stopReason = "", failure = "", aside = false, open = false;
+    let parts = [], size = 0, skipping = false, endChunk = "", report = "", stopReason = "", failure = "", aside = false, asked = false;
     const note = message => {
-        // What is said after a message of another job or of the hub is not the task's report.
-        if (message?.role === "user")
-            aside = TEAM_ASIDE.test(messageText(message.content));
+        // What is said after a message of another job or of the hub is not the task's report, unless one
+        // reply answers it and a prompt together.
+        if (message?.role === "user") {
+            aside = !asked && TEAM_ASIDE.test(messageText(message.content));
+            asked = !aside;
+        }
         if (message?.role !== "assistant")
             return;
+        asked = false;
         if (!aside)
             report = assistantText(message) || report;
         stopReason = message.stopReason || "";
@@ -2260,7 +2265,6 @@ function frameWatcher(record, save, stopping, finished) {
         // A turn cut off because the launcher is ending omp did not finish.
         if (stopReason === "aborted" && stopping())
             return;
-        open = false;
         Object.assign(record, { finished: true, report, stop_reason: stopReason, error: failure });
         save();
         finished();
@@ -2296,7 +2300,6 @@ function frameWatcher(record, save, stopping, finished) {
         }
         else if (type === "agent_start") {
             stopReason = failure = "";
-            open = true;
             record.finished = false;
             delete record.code;
             save();
@@ -2315,8 +2318,8 @@ function frameWatcher(record, save, stopping, finished) {
             note(Array.isArray(frame.messages) ? frame.messages.findLast(message => message?.role === "assistant") : undefined);
             finish();
         }
-        // A prompt refused while a turn goes on leaves that turn to end by itself; the cost cap ends it.
-        else if (frame.status === "error" && (!open || frame.error?.code === "cost_cap")) {
+        // Only the launch's own prompt ends the record when it is refused, and the cost cap.
+        else if (frame.status === "error" && (frame.id !== undefined && frame.id === record.prompt_id || frame.error?.code === "cost_cap")) {
             if (frame.error?.code === "cost_cap")
                 record.code = "cost_cap";
             stopReason = "error";
@@ -2559,7 +2562,18 @@ function newRun(file, held, sessionId, stopping, end) {
         if (lost)
             process.exit(255);
     };
-    return { token, attach, ended, pass: bytes => emit(bytes), picked: id => { record.session_id = id; save(); } };
+    // The first prompt sent to omp is the launch's own.
+    const sent = line => {
+        if (record.prompt_id !== undefined || !line.includes('"prompt"'))
+            return;
+        try {
+            const command = JSON.parse(line);
+            if (command.type === "prompt")
+                record.prompt_id = command.id;
+        }
+        catch { }
+    };
+    return { token, attach, ended, sent, pass: bytes => emit(bytes), picked: id => { record.session_id = id; save(); } };
 }
 async function runExec(request, { home, header, paths }) {
     const jobId = ownedJob(paths, request);
