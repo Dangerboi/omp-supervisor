@@ -1563,6 +1563,12 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 	case syncSetup:
 		return nil, fmt.Errorf("job %s is still running setup on the host; send the message again once status shows sync.phase working", jobID)
 	case syncReconnecting:
+		job.mu.RLock()
+		repairing := job.Sync.repairingLocked()
+		job.mu.RUnlock()
+		if repairing {
+			return nil, fmt.Errorf("job %s's agent is being resumed to repair its work; send the message again in a moment", jobID)
+		}
 		return nil, fmt.Errorf("job %s lost the connection to its host and is reconnecting; send the message again once status shows sync.phase working", jobID)
 	case syncLanding:
 		return nil, fmt.Errorf("job %s's agent has finished and its work is being landed; send the message again once the job is final, which continues it in the same checkout", jobID)

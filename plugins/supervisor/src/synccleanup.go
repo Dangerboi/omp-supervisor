@@ -223,7 +223,11 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) error {
 		return fmt.Errorf("the source repository %s is gone: %w", st.Root, err)
 	}
 	var branch string
+	aside := st.setsAsideLocked()
 	collected, err := hostSyncCollect(ctx, target, st.RepoKey, st.CheckoutID, st.Base, func(found hostCollected, bundle io.Reader) error {
+		if aside {
+			found, _ = setAside(found, st.Result)
+		}
 		want := found.Extras
 		if found.Changed {
 			want = append(slices.Clone(want), found.Commit)
@@ -248,6 +252,9 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) error {
 	})
 	if err != nil {
 		return err
+	}
+	if aside {
+		collected, aside = setAside(collected, st.Result)
 	}
 	want := collected.Extras
 	// A setup commit alone is not the job's work.
@@ -274,7 +281,7 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) error {
 	if missing != "" {
 		return fmt.Errorf("commit %s of the checkout is under no ref in %s", clipText(missing, 80), root)
 	}
-	changed := collected.Changed
+	changed := collected.Changed || aside
 	j.mu.Lock()
 	j.Sync.Changed, j.Sync.Extras, j.Sync.Error = &changed, len(collected.Extras), ""
 	j.Sync.SetupBase, j.Sync.Unfinished = collected.SetupBase, collected.Unfinished

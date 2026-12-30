@@ -244,6 +244,7 @@ While the job is `running`, `sync.phase` in `status` shows what it is doing. `/s
 | `reconnecting` | The connection to the host was lost. |
 | `collecting` | The agent has ended and its work is being fetched. |
 | `landing` | The work is being merged, checked and committed. |
+| `repairing` | The job's agent is fixing a [conflict or a failed check](#repair). |
 
 The work is in your repo only once the status is final.
 
@@ -282,6 +283,7 @@ Settings come from two files. Both are read again at every launch.
 | `host_copies` | Yes | No | None | The host's own copy of the repo, per machine. See [Faster checkouts with ovnfs](#faster-checkouts-with-ovnfs). |
 | `check` | Yes | Yes | None | Command in the same form as `setup`, run before the work [lands](#landing). |
 | `land` | Yes | `branch` only | `auto` | `branch` keeps the work from landing. A private `auto` overrides a committed `branch`; `sync.land: "branch"` in the call always applies. |
+| `repair_tries` | Yes | No | `2` | How often the job's agent may [repair](#repair) a failed landing, from `0` to `10`. |
 | `needs` | Yes | Yes | None | List of strings. Not used in this version. |
 
 Example for `repos.json`:
@@ -340,12 +342,23 @@ A job that ends `done` is merged onto the current tip of the branch it started f
 The work waits on `supervisor/<job id>`, with the reason in `sync.landing.reason`, when:
 
 - The job failed, was cancelled or passed its deadline.
-- The merge has a conflict, or a check, a hook or the signing fails.
+- The merge has a conflict or a check fails, and [repair](#repair) does not solve it.
+- A hook or the signing fails.
 - The start was a detached `HEAD`, the branch is gone, or a merge or rebase is in progress in its worktree.
 - The agent left something unfinished, or conflict markers in a file.
 - The job changed nothing, or the branch already holds the change.
 
 `sync.landed` says whether the work is on the branch; `status` `done` does not. `cancel` during a landing stops it and the work waits on its branch. Once the branch is moving, the cancel is too late.
+
+##### Repair
+
+After a merge conflict or a failed check, the job's agent is resumed in its session to fix its own change, and the result is landed again.
+
+- **What it gets:** its checkout moves to the tip of the start branch merged with its change, with conflict markers after a conflict. It is told the conflicting files or the last output of the check. Your uncommitted edits are not there; ignored files stay.
+- **Its branch:** after a finished repair, `supervisor/<job id>` moves on to the new result, with the earlier commits and the branch tip in its history. A repair that is cancelled or does not finish leaves the branch as it was; what the checkout held then comes back as an extra commit.
+- **Tries:** 2 by default (`repair_tries`). They count toward the job's `maxTime` and `maxCost`. A repair that ends in an error, at the deadline or at the cost limit leaves the job `done` with its work waiting. `cancel` ends it as `canceled`.
+- **No repair:** when the check also fails on the branch without the job's change, or a conflict is in files you had uncommitted when the job started.
+- **After that:** `sync.landing.handed` is `true` and the result asks the calling session to fix and merge the branch, and to ask you if it cannot. The same happens when the agent cannot be resumed: no session, no time left, or no checkout.
 
 #### Cancel, deadline and errors
 

@@ -122,3 +122,13 @@ test("aborting a synced spawn gives it up at once and says the job may still sta
   expect(res.isError).toBe(true);
   expect(res.content[0].text).toContain("may still start: find it with op jobs");
 }, 2000);
+
+test("work the job's agent did not repair is handed to this session with what to run", async () => {
+  const landing = { state: "waiting", branch: "main", verified: false, tries: 2, handed: true, since: "feed123", reason: "after 2 repair tries: the check failed with exit code 4" };
+  const h = await harness(() => ({ job_id: "sub_s", status: "done", report: "ok", sync: { base: "abc", branch: "supervisor/sub_s", landed: false, landing } }));
+  const line = (await h.run({ op: "result", to: "sub_s" })).content[0].text.split("\n\n").at(-1);
+  expect(line).toStartWith("Its work waits on supervisor/sub_s because after 2 repair tries: the check failed with exit code 4");
+  expect(line).toContain("`git diff feed123..supervisor/sub_s`");
+  expect(line).toContain("`git merge-tree --write-tree --merge-base=feed123 main supervisor/sub_s`");
+  expect(line).toContain("ask the user");
+});

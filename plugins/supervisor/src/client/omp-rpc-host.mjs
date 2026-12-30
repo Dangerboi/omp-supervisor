@@ -900,13 +900,7 @@ function collectCheckout(paths, home, request, bundleFile) {
     if (!where.present?.isDirectory() || !ownGitDir(marker, where))
         throw broken();
     const repo = checkoutRepo(checkout, gitDir);
-    // This request holds the checkout and whatever held it before is stopped, so a lock left has no owner.
-    const locks = ["index.lock", "HEAD.lock"];
-    const current = tryGit([...repo, "symbolic-ref", "-q", "HEAD"]).stdout.trim();
-    if (current.startsWith("refs/heads/"))
-        locks.push(`${current}.lock`);
-    for (const lock of locks)
-        fs.rmSync(path.join(gitDir, lock), { force: true });
+    removeLocks(repo, gitDir);
     if (tryGit([...repo, "rev-parse", "-q", "--verify", "HEAD^{commit}"]).status !== 0)
         throw broken();
     const setup = marker.setup ?? "";
@@ -1005,6 +999,56 @@ function collectCheckout(paths, home, request, bundleFile) {
         bytes = fs.statSync(bundleFile).size;
     }
     return { type: "sync_collect", commit, setup_base: setup, committed_leftovers: committed, changed, extras, bytes, warnings, only_here: onlyHere, unfinished: [...unfinished] };
+}
+// Puts the checkout on a commit the hub made of the start branch's tip and the job's change, for the
+// author to repair. What it held stays reachable: its HEAD is in the new commit's history.
+function setCheckout(paths, home, request, bundle, bundleBytes) {
+    const repoKey = checkId(request, "repo_key"), jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
+    const base = checkCommit(request, "base"), commit = checkCommit(request, "commit");
+    const segments = subdirSegments(request.subdir);
+    const marker = readMarker(paths.marker(jobId));
+    if (!marker || marker.hub_id !== hubId || marker.repo_key !== repoKey || marker.base !== base)
+        throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} from this hub for that snapshot.`);
+    notRemoving(marker, jobId);
+    const where = checkoutOf(paths, home, jobId, marker), { dir: checkout, gitDir } = where;
+    const broken = () => new HostError("checkout_broken", `The checkout ${checkout} has no readable git repository or HEAD.`);
+    const managed = paths.repo(repoKey), managedDir = `--git-dir=${managed}`;
+    if (!where.present?.isDirectory() || !ownGitDir(marker, where) || !fs.existsSync(managed))
+        throw broken();
+    if (bundleBytes > 0)
+        unbundle(managed, bundle, path.join(path.dirname(bundle), "objects"));
+    if (tryGit([managedDir, "cat-file", "-e", `${commit}^{commit}`]).status !== 0)
+        throw new HostError("base_missing", `The host does not have the commit ${commit}.`);
+    const repo = checkoutRepo(checkout, gitDir);
+    removeLocks(repo, gitDir);
+    const read = tryGit([...repo, "rev-parse", "-q", "--verify", "HEAD^{commit}"]);
+    if (read.status !== 0)
+        throw broken();
+    const head = read.stdout.trim();
+    if (head !== commit) {
+        // What the last call put there holds nothing of the agent's.
+        const last = `refs/jobs/${jobId}/set`;
+        if (tryGit([...repo, "merge-base", "--is-ancestor", head, commit]).status !== 0
+            && tryGit([managedDir, "rev-parse", "-q", "--verify", last]).stdout.trim() !== head)
+            throw new HostError("checkout_moved", `The checkout ${checkout} has commits that the job's result does not hold, so it was left as it is.`);
+        if (git([...repo, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=dirty"]))
+            throw new HostError("checkout_moved", `The checkout ${checkout} has uncommitted changes, so it was left as it is.`);
+        git([managedDir, "update-ref", last, commit]);
+        const branch = tryGit([...repo, "symbolic-ref", "-q", "HEAD"]).stdout.trim();
+        const onto = branch.startsWith("refs/heads/") ? ["-B", branch.slice("refs/heads/".length)] : ["--detach"];
+        git([...LFS_POINTERS, ...repo, "checkout", "-q", "--no-overwrite-ignore", ...onto, commit], "cannot_set");
+    }
+    ensureSubdir(checkout, segments);
+    return { type: "sync_set", commit };
+}
+// The request holds the checkout and whatever held it before is stopped, so a lock left has no owner.
+function removeLocks(repo, gitDir) {
+    const locks = ["index.lock", "HEAD.lock"];
+    const current = tryGit([...repo, "symbolic-ref", "-q", "HEAD"]).stdout.trim();
+    if (current.startsWith("refs/heads/"))
+        locks.push(`${current}.lock`);
+    for (const lock of locks)
+        fs.rmSync(path.join(gitDir, lock), { force: true });
 }
 // The checkout's id, once its marker says it belongs to the hub that asks.
 function ownedJob(paths, request) {
@@ -1228,6 +1272,23 @@ const SYNC_OPS = {
                 removeTree(temp);
         }
     },
+    async sync_set(request, { home, paths, header }) {
+        const temp = makeTemp(path.join(paths.tmp, `receive-${HOST_ID.test(request.job_id) ? request.job_id : ""}.`));
+        let held, reply;
+        try {
+            // Read everything before refusing anything, as sync_receive does.
+            const bundle = path.join(temp, "in.bundle");
+            const bytes = await spoolStdin(bundle, header);
+            const jobId = ownedJob(paths, request);
+            held = await takeCheckout(paths, jobId, "set", { hub_id: request.hub_id });
+            reply = setCheckout(paths, home, request, bundle, bytes);
+        }
+        finally {
+            held?.release();
+            removeTree(temp);
+        }
+        await sendReply(reply);
+    },
     async agent_prompt(request, { paths, header }) {
         const temp = makeTemp(path.join(paths.tmp, `prompt-${HOST_ID.test(request.job_id) ? request.job_id : ""}.`));
         try {
@@ -1293,9 +1354,9 @@ const SYNC_OPS = {
 async function runSyncOp(request, context) {
     process.stdout.on("error", () => { });
     process.stderr.on("error", () => { });
-    // Only sync_receive and agent_prompt read past the first line.
+    // Only sync_receive, sync_set and agent_prompt read past the first line.
     // exec keeps it open: closing it ends the command.
-    if (request.op !== "sync_receive" && request.op !== "agent_prompt" && request.op !== "exec")
+    if (!["sync_receive", "sync_set", "agent_prompt", "exec"].includes(request.op))
         process.stdin.destroy();
     try {
         await SYNC_OPS[request.op](request, context);

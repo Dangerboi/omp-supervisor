@@ -123,6 +123,8 @@ type jobSync struct {
 	// Unfinished names what the agent left half done, which keeps the work from landing.
 	Unfinished []string   `json:"unfinished,omitempty"`
 	Landing    *landState `json:"landing,omitempty"`
+	// RepairTries is how often the author may repair a failed landing; nil takes the default.
+	RepairTries *int `json:"repair_tries,omitempty"`
 	// LandCheckout says the host may still hold the checkout the check ran in.
 	LandCheckout bool `json:"land_checkout,omitempty"`
 	// Landed marks work the user's branch has taken, so the checkout is not needed any more.
@@ -206,11 +208,31 @@ func (s *jobSync) next() *jobSync {
 		frame = s.Landing.FrameResult
 	}
 	return &jobSync{
-		SetupBase: s.SetupBase, FrameBase: frame, Land: s.Land,
+		SetupBase: s.SetupBase, FrameBase: frame, Land: s.Land, RepairTries: s.RepairTries,
 		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
 		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind, HostCopy: s.HostCopy,
 		Setup: s.Setup, Check: s.Check, EnvFile: s.EnvFile, Agent: s.Agent, Access: s.Access, PickID: s.PickID,
 	}
+}
+
+// copyLocked is a copy that reading does not share with the job's own.
+func (s *jobSync) copyLocked() jobSync {
+	st := *s
+	if st.Pending != nil {
+		pending := *st.Pending
+		st.Pending = &pending
+	}
+	if st.Landing != nil {
+		landing := *st.Landing
+		st.Landing = &landing
+	}
+	return st
+}
+
+// repairingLocked reports the author at work on a repair, or about to be resumed for one.
+func (s *jobSync) repairingLocked() bool {
+	return s.Landing != nil && s.Landing.State == landRepairing &&
+		(s.Phase == syncWorking || s.Phase == syncReconnecting && s.LastError == "")
 }
 
 func (j *Job) phaseLocked() string {
@@ -258,12 +280,20 @@ func (j *Job) syncViewLocked() map[string]any {
 		if l.Reason != "" {
 			landed["reason"] = l.Reason
 		}
+		if l.Tries > 0 {
+			landed["tries"] = l.Tries
+		}
+		if l.Handed {
+			landed["handed"], landed["since"] = true, l.Since
+		}
 		view["landing"] = landed
 	}
 	if !st.Removed.IsZero() {
 		view["removed"] = st.Removed.UTC().Format(time.RFC3339)
 	}
-	if st.Phase == syncReconnecting {
+	if st.repairingLocked() {
+		view["phase"] = landRepairing
+	} else if st.Phase == syncReconnecting {
 		view["attempts"], view["last_error"] = st.Attempts, st.LastError
 	}
 	if len(st.Warnings) > 0 {
@@ -411,7 +441,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		Root: snap.Root, CommonDir: snap.CommonDir, Subdir: snap.Subdir, Branch: snap.Branch, Head: snap.Head, Base: snap.Base,
 		RepoKey: syncRepoKey(hub, snap.CommonDir), CheckoutID: job.ID,
 		Setup: config.Setup, Check: config.Check, EnvFile: config.EnvFile, HostCopy: config.HostCopies[spec.Machine],
-		Land:     land,
+		Land: land, RepairTries: config.RepairTries,
 		Warnings: warnings,
 		Agent:    kept,
 		Access:   access,
@@ -748,6 +778,7 @@ func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string
 }
 
 func (j *Job) settleSyncLocked() {
+	j.endRepairLocked()
 	end := j.Sync.Pending
 	j.Status, j.ExitCode = end.Status, end.ExitCode
 	if end.TerminationReason != "" {
@@ -843,7 +874,7 @@ func stopProcessGroup(pid int) {
 
 type syncResult struct {
 	commit, branch, setup string
-	changed               bool
+	changed, aside        bool
 	extras                int
 	warnings, unfinished  []string
 }
@@ -857,7 +888,7 @@ func (s *JobStore) collectSync(j *Job) {
 		return
 	}
 	j.Sync.cancel = cancel
-	machine, st := j.Machine, *j.Sync
+	machine, st := j.Machine, j.Sync.copyLocked()
 	j.mu.Unlock()
 
 	var result syncResult
@@ -871,9 +902,13 @@ func (s *JobStore) collectSync(j *Job) {
 		j.Sync.Result, j.Sync.ResultBranch = result.commit, result.branch
 	}
 	if err == nil {
-		changed := result.changed
+		changed := result.changed || result.aside
 		j.Sync.Changed, j.Sync.Extras = &changed, result.extras
-		j.Sync.Warnings = append(j.Sync.Warnings, result.warnings...)
+		for _, warning := range result.warnings {
+			if !slices.Contains(j.Sync.Warnings, warning) {
+				j.Sync.Warnings = append(j.Sync.Warnings, warning)
+			}
+		}
 		j.Sync.SetupBase, j.Sync.Unfinished = result.setup, result.unfinished
 	}
 	if j.Status != "running" || j.Sync.Pending == nil {
@@ -896,7 +931,10 @@ func (s *JobStore) collectSync(j *Job) {
 			land()
 			return
 		}
-		j.Sync.Landing = &landState{State: landWaiting, Reason: "the job changed nothing"}
+		// After a repair the landing that asked for it says what happened.
+		if j.Sync.Landing == nil {
+			j.Sync.Landing = &landState{State: landWaiting, Reason: "the job changed nothing"}
+		}
 	}
 	j.settleSyncLocked()
 	j.mu.Unlock()
@@ -905,6 +943,7 @@ func (s *JobStore) collectSync(j *Job) {
 
 func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (syncResult, error) {
 	var result syncResult
+	aside := st.setsAsideLocked()
 	target, err := syncTarget(machine)
 	if err != nil {
 		return result, err
@@ -926,6 +965,9 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 	}
 	var branch string
 	collected, err := hostSyncCollect(ctx, target, st.RepoKey, st.CheckoutID, st.Base, func(found hostCollected, bundle io.Reader) error {
+		if aside {
+			found, _ = setAside(found, st.Result)
+		}
 		commit := ""
 		if found.Changed {
 			have, err := gitCommit(ctx, root, found.Commit)
@@ -952,6 +994,9 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 	if err != nil {
 		return result, err
 	}
+	if aside {
+		collected, aside = setAside(collected, st.Result)
+	}
 	if collected.Changed && isObjectID(collected.SetupBase) {
 		if _, err := gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+j.ID+"/setup", collected.SetupBase); err != nil {
 			return result, err
@@ -968,7 +1013,7 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 			return result, err
 		}
 	}
-	return syncResult{commit: collected.Commit, branch: branch, setup: collected.SetupBase, changed: collected.Changed, extras: len(collected.Extras), warnings: collected.Warnings, unfinished: collected.Unfinished}, nil
+	return syncResult{aside: aside, commit: collected.Commit, branch: branch, setup: collected.SetupBase, changed: collected.Changed, extras: len(collected.Extras), warnings: collected.Warnings, unfinished: collected.Unfinished}, nil
 }
 
 // forgetUnsavedSession drops the id of a first job that did not end well when its omp saved no

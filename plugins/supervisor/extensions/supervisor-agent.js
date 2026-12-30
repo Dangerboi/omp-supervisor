@@ -840,6 +840,7 @@ const phaseName = sync => (sync?.phase && sync.phase !== "working" ? sync.phase 
 
 const phaseText = sync => sync?.phase === "reconnecting"
     ? `reconnecting (attempts: ${sync.attempts ?? 0}${sync.last_error ? `, last error: ${oneLine(sync.last_error, 200)}` : ""})`
+    : sync?.phase === "repairing" && sync.landing?.tries ? `repairing (try ${sync.landing.tries})`
     : phaseName(sync);
 
 const checkoutNote = sync => sync?.removed ? `checkout removed ${sync.removed}` : sync?.kept ? `checkout kept: ${oneLine(sync.kept, 200)}` : "";
@@ -857,8 +858,14 @@ function syncLine(sync, jobId) {
         return sync.changed === false ? "Nothing changed, so there is no branch." : "";
     }
     // Two dots: what differs from the snapshot, also where the agent went below it.
-    const diff = sync.base ? `; see it with \`git diff ${sync.base}..${sync.branch}\`` : "";
-    if (landing?.state === "waiting" && landing.reason) return `Its work waits on ${sync.branch} because ${oneLine(landing.reason, 1500)}${diff}.${beside}`;
+    const since = landing?.since || sync.base;
+    const diff = since ? `; see it with \`git diff ${since}..${sync.branch}\`` : "";
+    if (landing?.state === "waiting" && landing.reason) {
+        const yours = landing.handed && since
+            ? ` This is yours to solve now: \`git merge-tree --write-tree --merge-base=${since} ${landing.branch} ${sync.branch}\` shows how the change merges. Fix it and merge it into ${landing.branch}; if you cannot, ask the user.`
+            : "";
+        return `Its work waits on ${sync.branch} because ${oneLine(landing.reason, 1500)}${diff}.${beside}${yours}`;
+    }
     return `Its work is on branch ${sync.branch}${diff}.${beside}`;
 }
 

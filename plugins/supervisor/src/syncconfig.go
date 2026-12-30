@@ -24,12 +24,14 @@ const (
 type repoConfig struct {
 	Setup, Check, EnvFile string
 	// Land is "branch" for a repository whose work always waits on its branch.
-	Land       string
-	Needs      []string
-	SecretScan bool
-	HostCopies map[string]string
-	MaxNewMB   int
-	Source     string
+	Land  string
+	Needs []string
+	// RepairTries is how often a job's author may repair a failed landing; nil takes the default.
+	RepairTries *int
+	SecretScan  bool
+	HostCopies  map[string]string
+	MaxNewMB    int
+	Source      string
 }
 
 var commandPlatforms = []string{"linux", "darwin", "win32", "default"}
@@ -43,6 +45,7 @@ type configKeys struct {
 	land                *string
 	hostCopies          map[string]string
 	maxNewMB            *int
+	repairTries         *int
 }
 
 func reposFile() string {
@@ -140,6 +143,16 @@ func parseConfigKeys(raw json.RawMessage, where string, committed bool) (*config
 			keys.setup, err = decodeCommand(value)
 		case "check":
 			keys.check, err = decodeCommand(value)
+		case "repair_tries":
+			if committed {
+				return nil, fmt.Errorf("%s: %q cannot be set by a committed file; how often an agent is run again is the user's to say in the private %s", where, name, reposFile())
+			}
+			want := fmt.Sprintf("a whole number from 0 to %d", maxRepairTries)
+			var tries int
+			if err = decodeValue(value, &tries, want); err == nil && (tries < 0 || tries > maxRepairTries) {
+				err = fmt.Errorf("must be %s", want)
+			}
+			keys.repairTries = &tries
 		case "needs":
 			err = decodeValue(value, &keys.needs, "a list of strings")
 		case "env_file":
@@ -303,6 +316,9 @@ func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*
 		}
 		if keys.secretScan != nil {
 			cfg.SecretScan = *keys.secretScan
+		}
+		if keys.repairTries != nil {
+			cfg.RepairTries = keys.repairTries
 		}
 		if keys.maxNewMB != nil {
 			cfg.MaxNewMB = *keys.maxNewMB

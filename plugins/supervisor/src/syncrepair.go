@@ -1,0 +1,273 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	landRepairing      = "repairing"
+	defaultRepairTries = 2
+	maxRepairTries     = 10
+	// repairStem marks the ref of the commit that a repair's checkout is set to.
+	repairStem            = "repair-"
+	maxRepairOutput       = 8000
+	maxRepairEndedMessage = 500
+)
+
+// repairFailure is a conflict or a failed check that the job's author can be asked to fix.
+type repairFailure struct {
+	// reason is for the result, detail for the author. failed is what a failure of the repair itself
+	// goes back to; empty means reason.
+	reason, detail, failed string
+	// tip and tree are the branch tip and the merged tree the author gets.
+	tip, tree string
+	conflicts bool
+}
+
+func repairable(f repairFailure) landOutcome { return landOutcome{repair: &f} }
+
+func (s *jobSync) repairTries() int {
+	if s.RepairTries == nil {
+		return defaultRepairTries
+	}
+	return *s.RepairTries
+}
+
+func conflictFailure(branch, tip, tree string, conflicts []landConflict) repairFailure {
+	paths := make([]string, len(conflicts))
+	var detail strings.Builder
+	fmt.Fprintf(&detail, "merging it onto %s conflicts in these files, with git's message for each:", branch)
+	for i, c := range conflicts {
+		paths[i] = c.Path
+		if i < maxNamedWarnings {
+			fmt.Fprintf(&detail, "\n- %s: %s", c.Path, firstNonEmpty(c.Message, c.Kind))
+		}
+	}
+	if more := len(conflicts) - maxNamedWarnings; more > 0 {
+		fmt.Fprintf(&detail, "\n- and %d more", more)
+	}
+	return repairFailure{
+		reason: fmt.Sprintf("it has a conflict with %s in %s", branch, namedPaths(paths)),
+		detail: detail.String(), tip: tip, tree: tree, conflicts: true,
+	}
+}
+
+func repairPrompt(branch, check string, f *repairFailure, try, of int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Your work could not be landed on %s: %s\n\n", branch, f.detail)
+	if !f.conflicts && check != "" {
+		fmt.Fprintf(&b, "The check is this command:\n%s\n\n", check)
+	}
+	fmt.Fprintf(&b, "The files in this checkout have changed. It is now on a commit that has the tip of %s, with what was committed there since you started, merged with your change", branch)
+	if f.conflicts {
+		b.WriteString(", conflicts included")
+	}
+	b.WriteString(". Your earlier commits are in its history. Uncommitted edits the user had when you started are not there, and ignored files are as you left them.\n\nFix only your own change, so that it ")
+	if f.conflicts {
+		b.WriteString("merges with these files. Resolve every conflict marker; where git's message names a file without markers, check which version is there.")
+	} else {
+		b.WriteString("passes the check with these files.")
+	}
+	fmt.Fprintf(&b, " Do not revert or redo what others changed. Your work is landed again when you finish. This is try %d of %d.", try, of)
+	return b.String()
+}
+
+// startRepair sets the author's checkout to the branch tip merged with its change and resumes its
+// session. When it does not, the returned outcome says why the work waits.
+func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (bool, landOutcome) {
+	j.mu.RLock()
+	st := *j.Sync
+	tries := st.Landing.Tries
+	session, deadline, machine := j.SessionID, j.Deadline, j.Machine
+	passed := j.deadlinePassedLocked(time.Now())
+	j.mu.RUnlock()
+
+	// The head of a reason is what survives its limit, so why no repair comes first.
+	handed := func(why string, args ...any) (bool, landOutcome) {
+		if why != "" {
+			why = fmt.Sprintf(why, args...) + ": "
+		}
+		out := landWait("%s%s", why, f.reason)
+		out.handed = true
+		return false, out
+	}
+	canceled := func() (bool, landOutcome) { return false, landWait("%s", landCanceledBy) }
+	limit := st.repairTries()
+	switch {
+	case ctx.Err() != nil:
+		return canceled()
+	case limit == 0:
+		return handed("")
+	case tries >= limit:
+		return handed("after %d repair tries", tries)
+	case session == "":
+		return handed("the job's agent cannot be resumed, as it has no session")
+	case passed:
+		return handed("no time is left for a repair")
+	case st.Checkout == "" || !st.Removed.IsZero():
+		return handed("the job's checkout is gone")
+	}
+
+	root := st.Root
+	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		root = st.CommonDir
+	}
+	// Nothing moves unless the repository already has what the checkout holds.
+	if missing, err := unheldCommit(ctx, root, []string{st.Result}); err != nil || missing != "" {
+		return handed("the last result is not safe in the repository")
+	}
+	// Both parents: the tip the files come from, and the result, so that the job's branch keeps its history.
+	commit, err := gitOutput(ctx, root, []string{
+		"GIT_AUTHOR_NAME=omp-supervisor", "GIT_AUTHOR_EMAIL=omp-supervisor@localhost",
+		"GIT_COMMITTER_NAME=omp-supervisor", "GIT_COMMITTER_EMAIL=omp-supervisor@localhost",
+	}, "commit-tree", "--no-gpg-sign", "-m", "omp-supervisor repair of "+j.ID, "-p", f.tip, "-p", st.Result, f.tree)
+	if err == nil {
+		_, err = gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+repairStem+j.ID+"/base", commit)
+	}
+	if err != nil {
+		return handed("the files for a repair could not be made (%v)", err)
+	}
+	defer func() {
+		if err := dropSnapshot(context.WithoutCancel(ctx), root, repairStem+j.ID); err != nil {
+			log.Printf("job %s: the ref of the repair commit could not be removed: %v", j.ID, err)
+		}
+	}()
+
+	// From here the checkout may hold what is not the job's result, also after a restart or a cancel.
+	j.mu.Lock()
+	j.Sync.Landing.Aside = true
+	j.mu.Unlock()
+	if err := s.save(j); err != nil {
+		return handed("the repair could not be saved (%v)", err)
+	}
+	sendCtx, sent := context.WithTimeout(ctx, reconnectLimit())
+	defer sent()
+	if !deadline.IsZero() {
+		var stop context.CancelFunc
+		sendCtx, stop = context.WithDeadline(sendCtx, deadline)
+		defer stop()
+	}
+	err = retryHost(sendCtx, j.ID, "setting the checkout for a repair", func() error {
+		target, err := syncTarget(machine)
+		if err != nil {
+			return err
+		}
+		have, err := hostSyncHave(sendCtx, target, st.RepoKey)
+		if err != nil {
+			return err
+		}
+		needed, err := bundleNeeded(sendCtx, root, commit, have)
+		if err != nil {
+			return err
+		}
+		var bundle func(io.Writer) error
+		if needed {
+			bundle = func(w io.Writer) error { return writeBundle(sendCtx, root, repairStem+j.ID, commit, have, w) }
+		}
+		return hostSyncSet(sendCtx, target, syncSet{RepoKey: st.RepoKey, JobID: st.CheckoutID, Base: st.Base, Commit: commit, Subdir: st.Subdir}, bundle)
+	})
+	if ctx.Err() != nil && err != nil {
+		return canceled()
+	}
+	if err != nil {
+		return handed("the job's checkout on %s could not be prepared for a repair (%s)", machine, hostText(err.Error()))
+	}
+
+	j.mu.Lock()
+	if j.Status != "running" {
+		j.mu.Unlock()
+		return canceled()
+	}
+	cur := j.Sync
+	l := cur.Landing
+	// The new frame and the try are saved together, so a restart neither repeats nor skips one.
+	l.FrameBase, l.FrameResult, cur.FrameBase = f.tip, commit, f.tip
+	l.Tries++
+	if ctx.Err() != nil || cur.Pending == nil || cur.Pending.Status != "done" {
+		j.mu.Unlock()
+		return canceled()
+	}
+	l.State, l.Given, l.Report = landRepairing, "", j.Report
+	l.Reason, _ = headCut(sanitizeSecretString(f.reason), maxLandReason)
+	l.Failed, _ = headCut(sanitizeSecretString(firstNonEmpty(f.failed, f.reason)), maxLandReason)
+	if f.conflicts {
+		l.Given = commit
+	}
+	cur.Pending, cur.Unfinished, cur.LaunchID = nil, nil, newLaunchID()
+	cur.Unsent = syncPromptPrefix + "\n\n" + repairPrompt(cur.Branch, cur.Check, f, l.Tries, limit)
+	cur.Resumes, cur.Attempts, cur.LastError, cur.HostLive = 0, 0, "", false
+	j.EndTime, j.reportPinned = time.Time{}, false
+	log.Printf("job %s: repair %d of %d on %s: %s", j.ID, l.Tries, limit, machine, l.Reason)
+	s.armDeadlineLocked(j)
+	s.resumeLocked(j)
+	j.mu.Unlock()
+	s.save(j)
+	return true, landOutcome{}
+}
+
+// endRepairLocked settles the landing of a job that ends while its author repairs it. The work was
+// finished before the repair, so only a cancel changes how the job ended.
+func (j *Job) endRepairLocked() {
+	st := j.Sync
+	l := st.Landing
+	if l == nil || l.State != landRepairing {
+		return
+	}
+	end := st.Pending
+	var why string
+	switch {
+	case end.Status == "canceled":
+		why, l.Aside = "the job was canceled during the repair", true
+	case end.Status == "done" && st.Error != "":
+		why, l.Handed = "the repaired work could not be collected", true
+	case end.Status == "done":
+		why, l.Handed = "the repair left nothing to land", true
+	default:
+		switch {
+		case end.TerminationReason == costCapReason:
+			why = "the cost limit was reached during the repair"
+		case end.ExitCode == deadlineExpired:
+			why = "the deadline passed during the repair"
+		default:
+			said, _ := headCut(strings.TrimSpace(j.Report), maxRepairEndedMessage)
+			why = "the repair did not finish (" + said + ")"
+		}
+		l.Aside, l.Handed = true, true
+		*end = syncEnd{Status: "done"}
+		j.deadlineMessage = ""
+	}
+	if l.Aside && l.Report != "" {
+		j.Report = l.Report
+	}
+	l.State = landWaiting
+	l.Reason, _ = headCut(sanitizeSecretString(why+": "+l.Reason), maxLandReason)
+}
+
+// setsAsideLocked reports a checkout whose HEAD an unfinished repair left, which is not the job's result.
+func (s *jobSync) setsAsideLocked() bool {
+	l := s.Landing
+	return l != nil && (l.Aside && l.State != landRepairing || l.State == landRepairing && s.Pending != nil && s.Pending.Status != "done")
+}
+
+// setAside turns the commit of an unfinished repair into an extra one, so that the job's branch keeps
+// its last complete result.
+func setAside(found hostCollected, result string) (hostCollected, bool) {
+	if !found.Changed || result == "" || found.Commit == result {
+		return found, false
+	}
+	found.Extras = append(slices.Clone(found.Extras), found.Commit)
+	found.Commit, found.Changed = result, false
+	return found, true
+}
+
+// tipChecks remembers whether the check of a branch tip fails by itself.
+var tipChecks sync.Map

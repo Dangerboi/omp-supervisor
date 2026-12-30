@@ -114,11 +114,14 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 
 ### The work did not land
 
-`sync.landing.reason` and the result say why it waits on `supervisor/<job id>`. Fix the cause, then merge or cherry-pick the branch yourself, or `steer` the job: its new result is landed again.
+`sync.landing.reason` and the result say why it waits on `supervisor/<job id>`. Fix the cause, then merge or cherry-pick the branch yourself, or `steer` the job: its new result is landed again. A conflict or a failed check is first given back to the job's agent ([repair](../../../../README.md#repair)).
 
 - **`has uncommitted or ignored content the landing would overwrite`**: commit, stash or move the named files.
 - **`has a conflict with <branch>`** or **`depends on uncommitted edits you had when it started`**: merge the branch yourself, or commit your edits and steer the job.
 - **`the setup of the check ...`** or **`the check ...`** `failed with exit code <n>`: the reason ends with the last output.
+- **`fails without the job's change too`**: fix the check or the branch first, then steer the job. The hub remembers this for the branch tip until it restarts.
+- **`after <n> repair tries`**: the agent did not solve it. Merge the branch by hand, or steer the job with advice.
+- **`the job's checkout on <host> could not be prepared for a repair`**: the reason follows. The work is on its branch.
 - **`the <name> hook`** or signing failed: run the hook or your signing setup by hand in the repo.
 - **`kept moving`**: the branch changed during every check. Steer the job when it is quieter.
 

@@ -67,7 +67,7 @@ func syncTarget(machine string) (*remoteMachine, error) {
 // permanentHostError reports an answer of the host that asking again cannot change.
 func permanentHostError(err error) bool {
 	var refused *hostError
-	return errors.As(err, &refused) && slices.Contains([]string{"unknown_checkout", "checkout_broken", "checkout_removed", "invalid_commit"}, refused.Code)
+	return errors.As(err, &refused) && slices.Contains([]string{"unknown_checkout", "checkout_broken", "checkout_removed", "invalid_commit", "checkout_moved", "cannot_set"}, refused.Code)
 }
 
 func hostBusy(err error) bool {
@@ -415,6 +415,36 @@ func hostSyncReceive(ctx context.Context, target *remoteMachine, req syncReceive
 		return nil, err
 	}
 	return &checkout, nil
+}
+
+type syncSet struct {
+	RepoKey string `json:"repo_key"`
+	JobID   string `json:"job_id"`
+	HubID   string `json:"hub_id"`
+	// Base is the snapshot the host filed the checkout under, and Commit what it is set to.
+	Base   string `json:"base"`
+	Commit string `json:"commit"`
+	Subdir string `json:"subdir"`
+}
+
+// hostSyncSet puts a job's checkout on a commit of the hub's, for its author to work on.
+func hostSyncSet(ctx context.Context, target *remoteMachine, req syncSet, bundle func(io.Writer) error) error {
+	const op = "sync_set"
+	hub, err := hubID()
+	if err != nil {
+		return err
+	}
+	req.HubID = hub
+	request := struct {
+		Op string `json:"op"`
+		syncSet
+	}{op, req}
+	var reply struct {
+		Commit string `json:"commit"`
+	}
+	return hostCall(ctx, target, op, request, bundle, func(line []byte, _ io.Reader) error {
+		return hostReply(op, line, &reply, func() bool { return reply.Commit == req.Commit })
+	})
 }
 
 func hostSyncCollect(ctx context.Context, target *remoteMachine, repoKey, jobID, base string, consume func(hostCollected, io.Reader) error) (hostCollected, error) {

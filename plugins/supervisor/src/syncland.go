@@ -43,7 +43,18 @@ type landState struct {
 	Commit      string `json:"commit,omitempty"`
 	Reason      string `json:"reason,omitempty"`
 	Verified    bool   `json:"verified,omitempty"`
-	Tries       int    `json:"tries,omitempty"`
+	// Tries counts the repairs by the job's author, and Given is the conflicted commit the last one got.
+	Tries int    `json:"tries,omitempty"`
+	Given string `json:"given,omitempty"`
+	// Failed is the conflict or check output the author was last given.
+	Failed string `json:"failed,omitempty"`
+	// Since is the frame of the result on the job's branch.
+	Since string `json:"since,omitempty"`
+	// Handed says the parent session has to take the work from here.
+	Handed bool `json:"handed,omitempty"`
+	// Aside says the checkout may hold the unfinished work of a repair, and Report is the job's from before it.
+	Aside  bool   `json:"aside,omitempty"`
+	Report string `json:"report,omitempty"`
 	// Held says the branch already holds the job's change, so a continuation starts from it.
 	Held bool `json:"held,omitempty"`
 
@@ -54,18 +65,14 @@ type landState struct {
 type landOutcome struct {
 	commit, reason   string
 	verified, landed bool
-	held             bool
+	held, handed     bool
+	// repair is what the job's author is asked to fix before the outcome is settled.
+	repair *repairFailure
 }
 
 func landWait(format string, args ...any) landOutcome {
 	reason, _ := headCut(sanitizeSecretString(fmt.Sprintf(format, args...)), maxLandReason)
 	return landOutcome{reason: reason}
-}
-
-// repairLanding is where a conflict or a failed check will go back to the author. Until then the
-// work waits on its branch.
-func (s *JobStore) repairLanding(_ *Job, reason string) landOutcome {
-	return landWait("%s", reason)
 }
 
 func landDir() string { return filepath.Join(syncDataDir(), "landing") }
@@ -80,7 +87,11 @@ func (s *JobStore) startLandingLocked(j *Job) func() {
 	st := j.Sync
 	st.cancel, st.Phase = cancel, syncLanding
 	frame := firstNonEmpty(st.FrameBase, st.SetupBase, st.Base)
-	st.Landing = &landState{State: landMerging, FrameBase: frame, FrameResult: st.Result}
+	next := &landState{State: landMerging, FrameBase: frame, FrameResult: st.Result, Since: frame}
+	if st.Landing != nil {
+		next.Tries, next.Given, next.Failed = st.Landing.Tries, st.Landing.Given, st.Landing.Failed
+	}
+	st.Landing = next
 	wait := landLineOf(st.CommonDir)
 	return func() {
 		defer cancel()
@@ -96,6 +107,14 @@ func (s *JobStore) runLanding(ctx context.Context, j *Job, wait func(context.Con
 	} else {
 		outcome = s.land(ctx, j)
 		release()
+	}
+	if outcome.repair != nil {
+		// Before the author starts: its next landing uses the same check checkout.
+		s.removeLandCheckout(context.Background(), j)
+		var started bool
+		if started, outcome = s.startRepair(ctx, j, outcome.repair); started {
+			return
+		}
 	}
 	if ctx.Err() != nil && !outcome.landed {
 		outcome.reason = landCanceledBy
@@ -116,7 +135,7 @@ func (s *JobStore) finishLanding(j *Job, outcome landOutcome) bool {
 	st := j.Sync
 	l := st.Landing
 	l.moving = false
-	l.Held, l.Verified = outcome.held || outcome.landed, outcome.verified
+	l.Held, l.Verified, l.Handed = outcome.held || outcome.landed, outcome.verified, outcome.handed
 	if outcome.landed {
 		l.State, l.Commit, l.Reason = landLanded, outcome.commit, ""
 		st.Landed = true
@@ -141,7 +160,10 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	j.mu.RUnlock()
 
 	if len(st.Unfinished) > 0 {
-		return landWait("the agent left an unfinished %s", strings.Join(st.Unfinished, " and "))
+		out := landWait("the agent left an unfinished %s", strings.Join(st.Unfinished, " and "))
+		// After a repair that is the parent's to sort out.
+		out.handed = l.Tries > 0
+		return out
 	}
 	root := st.Root
 	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
@@ -151,7 +173,8 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	if err != nil {
 		return landWait("the result could not be read: %v", err)
 	}
-	if len(marked) > 0 {
+	// Markers an author left after a repair are a failed try; those of its first turn never land.
+	if len(marked) > 0 && l.Tries == 0 {
 		return landWait("the result holds conflict markers in %s", namedPaths(marked))
 	}
 
@@ -160,7 +183,7 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		if moves > maxLandMoves {
 			return landWait("%s kept moving: it changed %d times while it was being landed", st.Branch, moves)
 		}
-		s.setLanding(j, landMerging, moves)
+		s.setLanding(j, landMerging)
 		t, err := landTarget(ctx, root, st.Branch)
 		if err != nil {
 			return landWait("%v", err)
@@ -170,7 +193,14 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 			return landWait("the merge could not be made: %v", err)
 		}
 		if len(conflicts) > 0 {
-			return s.landConflicted(ctx, j, root, &st, conflicts)
+			return s.landConflicted(ctx, root, &st, t.Tip, tree, conflicts)
+		}
+		if l.Tries > 0 && (len(marked) > 0 || l.Given == l.FrameResult) {
+			what := "the repair changed nothing"
+			if l.Given != l.FrameResult {
+				what = "the result still holds conflict markers in " + namedPaths(marked)
+			}
+			return repairable(repairFailure{reason: what + " after this: " + l.Failed, detail: what + ". Before it, " + l.Failed, failed: l.Failed, tip: t.Tip, tree: tree, conflicts: true})
 		}
 		tipTree, err := gitOutput(ctx, root, nil, "rev-parse", t.Tip+"^{tree}")
 		if err != nil {
@@ -197,7 +227,7 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 			if err != nil {
 				return landWait("the combined commit could not be made: %v", err)
 			}
-			outcome := s.checkLanding(ctx, j, &st, root, combined)
+			outcome := s.checkLanding(ctx, j, &st, root, t.Tip, tree, combined)
 			if err := dropSnapshot(context.WithoutCancel(ctx), root, landCheckStem+j.ID); err != nil {
 				log.Printf("job %s: the ref of the checked commit could not be removed: %v", j.ID, err)
 			}
@@ -228,12 +258,13 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 }
 
 // landConflicted tells a conflict the user's own uncommitted edits cause from one the author can solve.
-func (s *JobStore) landConflicted(ctx context.Context, j *Job, root string, st *jobSync, conflicts []landConflict) landOutcome {
+func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync, tip, tree string, conflicts []landConflict) landOutcome {
 	paths := make([]string, len(conflicts))
 	for i, c := range conflicts {
 		paths[i] = c.Path
 	}
-	if st.Head != "" && st.Head != st.Base {
+	// A repair starts from the branch tip, which has none of those edits.
+	if st.Landing.Tries == 0 && st.Head != "" && st.Head != st.Base {
 		uncommitted, err := landChangedPaths(ctx, root, st.Head, st.Base)
 		if err != nil {
 			return landWait("the conflict could not be read: %v", err)
@@ -243,12 +274,12 @@ func (s *JobStore) landConflicted(ctx context.Context, j *Job, root string, st *
 			return landWait("the work depends on uncommitted edits you had when it started, in %s", namedPaths(both))
 		}
 	}
-	return s.repairLanding(j, fmt.Sprintf("it has a conflict with %s in %s", st.Branch, namedPaths(paths)))
+	return repairable(conflictFailure(st.Branch, tip, tree, conflicts))
 }
 
-func (s *JobStore) setLanding(j *Job, state string, tries int) {
+func (s *JobStore) setLanding(j *Job, state string) {
 	j.mu.Lock()
-	j.Sync.Landing.State, j.Sync.Landing.Tries = state, tries
+	j.Sync.Landing.State = state
 	j.mu.Unlock()
 	s.save(j)
 }
@@ -307,33 +338,92 @@ func combinedCommit(ctx context.Context, root, jobID, parent, tree string) (stri
 }
 
 // checkLanding runs setup and check in a checkout of the combined commit on the job's host. nil
-// means both passed.
-func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, combined string) *landOutcome {
+// means both passed. A failure is the author's to fix only when the branch tip passes by itself.
+func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, tip, tree, combined string) *landOutcome {
 	fail := func(format string, args ...any) *landOutcome {
 		out := landWait(format, args...)
 		return &out
 	}
 	j.mu.RLock()
-	machine, logPath := j.Machine, j.LogPath+".stderr"
+	machine := j.Machine
+	j.mu.RUnlock()
+	target, err := s.sendCheckCommit(ctx, j, st, root, combined)
+	if err != nil {
+		return fail("the combined commit could not be sent to %s: %v", machine, err)
+	}
+	// One slot for the check and for the look at the tip that may follow it.
+	release, err := acquireCommandSlot(ctx, machine, target.MaxCommands)
+	if err != nil {
+		return fail("%s", landCanceledBy)
+	}
+	defer release()
+	why, said, err := s.runCheckSteps(ctx, j, st, target, "landing")
+	switch {
+	case ctx.Err() != nil:
+		return fail("%s", landCanceledBy)
+	case err != nil:
+		return fail("%v", err)
+	case why == "":
+		return nil
+	}
+	reason := why
+	if short, _ := tailCut(said, maxLandOutputInNote); short != "" {
+		reason += "; last output: " + short
+	}
+
+	key := strings.Join([]string{machine, st.CommonDir, tip, st.Setup, st.Check, st.EnvFile}, "\x00")
+	broken, known := tipChecks.Load(key)
+	if !known {
+		unknown := func(err error) *landOutcome {
+			return fail("%s; whether %s fails without the job's change too could not be told: %v", why, st.Branch, err)
+		}
+		if _, err := gitOutput(ctx, root, nil, "update-ref", syncRefPrefix+landCheckStem+j.ID+"/base", tip); err != nil {
+			return unknown(err)
+		}
+		tipWhy := ""
+		if _, err = s.sendCheckCommit(ctx, j, st, root, tip); err == nil {
+			tipWhy, _, err = s.runCheckSteps(ctx, j, st, target, "landing: "+st.Branch+" without the job's change")
+		}
+		switch {
+		case ctx.Err() != nil:
+			return fail("%s", landCanceledBy)
+		case err != nil:
+			return unknown(err)
+		}
+		broken = tipWhy != ""
+		tipChecks.Store(key, broken)
+	}
+	if broken.(bool) {
+		return fail("%s, and %s fails without the job's change too, so no repair was tried%s", why, st.Branch, strings.TrimPrefix(reason, why))
+	}
+	full, _ := tailCut(said, maxRepairOutput)
+	out := repairable(repairFailure{reason: reason, detail: why + "; its last output:\n" + full, tip: tip, tree: tree})
+	return &out
+}
+
+// sendCheckCommit puts commit, which the ref of the job's check checkout holds, into a new checkout
+// on the job's host.
+func (s *JobStore) sendCheckCommit(ctx context.Context, j *Job, st *jobSync, root, commit string) (target *remoteMachine, err error) {
+	j.mu.RLock()
+	machine := j.Machine
 	j.mu.RUnlock()
 	id := landCheckStem + j.ID
-	var target *remoteMachine
-	var hub string
 	// The same rule as for collecting: what can change is tried again within the limit.
 	sendCtx, sent := context.WithTimeout(ctx, syncCollectLimit)
 	defer sent()
-	err := retryHost(sendCtx, j.ID, "sending the combined commit", func() (err error) {
+	err = retryHost(sendCtx, j.ID, "sending the commit to check", func() (err error) {
 		if target, err = syncTarget(machine); err != nil {
 			return err
 		}
-		if hub, err = hubID(); err != nil {
+		hub, err := hubID()
+		if err != nil {
 			return err
 		}
 		// A checkout an earlier try or a killed hub left would be refused for its other commit.
 		if err := s.removeLandCheckout(sendCtx, j); err != nil {
 			return fmt.Errorf("the earlier check checkout on %s stays: %w", machine, err)
 		}
-		s.setLanding(j, landChecking, j.landTries())
+		s.setLanding(j, landChecking)
 		j.mu.Lock()
 		j.Sync.LandCheckout = true
 		j.mu.Unlock()
@@ -344,24 +434,32 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 		if err != nil {
 			return err
 		}
-		needed, err := bundleNeeded(sendCtx, root, combined, have)
+		needed, err := bundleNeeded(sendCtx, root, commit, have)
 		if err != nil {
 			return err
 		}
 		var bundle func(io.Writer) error
 		if needed {
-			bundle = func(w io.Writer) error { return writeBundle(sendCtx, root, id, combined, have, w) }
+			bundle = func(w io.Writer) error { return writeBundle(sendCtx, root, id, commit, have, w) }
 		}
-		_, err = hostSyncReceive(sendCtx, target, syncReceive{RepoKey: st.RepoKey, JobID: id, HubID: hub, Base: combined, Branch: st.Branch, HostCopy: st.HostCopy}, bundle)
+		_, err = hostSyncReceive(sendCtx, target, syncReceive{RepoKey: st.RepoKey, JobID: id, HubID: hub, Base: commit, Branch: st.Branch, HostCopy: st.HostCopy}, bundle)
 		return err
 	})
-	if err != nil {
-		return fail("the combined commit could not be sent to %s: %v", machine, err)
-	}
+	return target, err
+}
 
+// runCheckSteps runs setup and then the check in the check checkout. why is what failed, else empty.
+func (s *JobStore) runCheckSteps(ctx context.Context, j *Job, st *jobSync, target *remoteMachine, label string) (why, said string, err error) {
+	j.mu.RLock()
+	machine, logPath := j.Machine, j.LogPath+".stderr"
+	j.mu.RUnlock()
+	hub, err := hubID()
+	if err != nil {
+		return "", "", fmt.Errorf("the check could not run: %w", err)
+	}
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
-		return fail("the check could not run: %v", err)
+		return "", "", fmt.Errorf("the check could not run: %w", err)
 	}
 	defer logFile.Close()
 	tail := &tailBuffer{max: setupTailBytes}
@@ -374,26 +472,18 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 		if step.command == "" {
 			continue
 		}
-		release, err := acquireCommandSlot(ctx, machine, target.MaxCommands)
-		if err != nil {
-			return fail("%s", landCanceledBy)
-		}
-		output("\n[landing: " + step.what + "]\n")
+		output("\n[" + label + ": " + step.what + "]\n")
 		var result hostCommandResult
 		var timedOut bool
 		runCtx, ran := context.WithTimeout(ctx, syncSetupLimit+syncCollectLimit)
 		err = retryHost(runCtx, j.ID, step.what, func() (err error) {
-			result, timedOut, err = runHostCommand(runCtx, j.ID, target, hostCommand{JobID: id, HubID: hub, Command: step.command, EnvFile: st.EnvFile}, step.what, output)
+			result, timedOut, err = runHostCommand(runCtx, j.ID, target, hostCommand{JobID: landCheckStem + j.ID, HubID: hub, Command: step.command, EnvFile: st.EnvFile}, step.what, output)
 			return err
 		})
 		ran()
-		release()
-		var why string
 		switch {
-		case ctx.Err() != nil:
-			return fail("%s", landCanceledBy)
 		case err != nil:
-			return fail("%s could not run on %s: %v", step.what, machine, err)
+			return "", "", fmt.Errorf("%s could not run on %s: %w", step.what, machine, err)
 		case timedOut:
 			why = fmt.Sprintf("did not finish within %s", syncSetupLimit)
 		case result.ExitCode != 0:
@@ -401,20 +491,9 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 		default:
 			continue
 		}
-		reason := fmt.Sprintf("%s %s on %s", step.what, why, machine)
-		if said, _ := tailCut(sanitizeSecretString(strings.TrimSpace(tail.String())), maxLandOutputInNote); said != "" {
-			reason += "; last output: " + said
-		}
-		out := s.repairLanding(j, reason)
-		return &out
+		return fmt.Sprintf("%s %s on %s", step.what, why, machine), sanitizeSecretString(strings.TrimSpace(tail.String())), nil
 	}
-	return nil
-}
-
-func (j *Job) landTries() int {
-	j.mu.RLock()
-	defer j.mu.RUnlock()
-	return j.Sync.Landing.Tries
+	return "", "", nil
 }
 
 // removeLandCheckout removes the checkout the check ran in, if one may be on the host. The mark

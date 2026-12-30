@@ -109,12 +109,19 @@ func (c *rpcChild) quotaWait() (time.Time, string) {
 // loseConnectionLocked puts a synced job whose omp may or may not still run into reconnecting.
 func (s *JobStore) loseConnectionLocked(j *Job, cause string) {
 	st := j.Sync
+	st.HostLive, st.Attempts, st.LastError = true, 0, cause
+	log.Printf("job %s: lost the connection to %s, reconnecting: %s", j.ID, j.Machine, cause)
+	s.resumeLocked(j)
+}
+
+// resumeLocked asks the host about the job's run and starts omp on its session again.
+func (s *JobStore) resumeLocked(j *Job) {
+	st := j.Sync
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	st.Phase, st.HostLive, st.Attempts, st.LastError = syncReconnecting, true, 0, cause
+	st.Phase = syncReconnecting
 	st.cancel, st.launched = cancel, done
 	j.PID, j.Retry, j.turnBusy = 0, nil, false
-	log.Printf("job %s: lost the connection to %s, reconnecting: %s", j.ID, j.Machine, cause)
 	goSync(func() {
 		defer close(done)
 		defer cancel()
@@ -248,7 +255,12 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 		j.mu.Unlock()
 		return nil
 	}
+	repairing := st.Landing != nil && st.Landing.State == landRepairing
+	unsaved := st.PickID && state.Saved != nil && !*state.Saved
 	switch {
+	case repairing && unsaved:
+		// A repair by an agent that remembers nothing of the work is no repair.
+		s.endReconnectLocked(j, fmt.Sprintf("%s has no saved session %s, so the job's agent cannot be resumed.", j.Machine, j.SessionID))
 	case state.Forked != "":
 		s.endForkedLocked(j, sanitizeSecretString(state.Forked))
 	case state.Held:
@@ -262,9 +274,12 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 		st.Resume = j.SessionID
 		spec := j.continuationSpecLocked()
 		spec.Prompt = syncResumePrompt
-		unsaved := st.PickID && state.Saved != nil && !*state.Saved
 		if st.Unsent != "" {
-			spec.Prompt, spec.Source = strings.TrimPrefix(st.Unsent, syncPromptPrefix+"\n\n"), j.Source
+			spec.Prompt = strings.TrimPrefix(st.Unsent, syncPromptPrefix+"\n\n")
+			// A repair's prompt is the hub's own, not the message the job was started with.
+			if !repairing {
+				spec.Source = j.Source
+			}
 		} else if unsaved {
 			spec.Prompt += "\n\n" + syncUnsavedPrompt + "\n\n" + j.Prompt
 		}
