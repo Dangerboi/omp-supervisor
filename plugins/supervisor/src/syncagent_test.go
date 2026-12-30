@@ -179,10 +179,6 @@ func TestAgentReachesTheHostsOmp(t *testing.T) {
 	if info, err := os.Stat(kept); err != nil || info.Mode().Perm() != 0600 {
 		t.Errorf("the hub's copy: %v %v", info, err)
 	}
-	_, capabilities := callTool(t, handleCapabilities, nil)
-	if run, _ := capabilities["operations"].(map[string]any)["run"].(map[string]any); run["sync_agent"] != true {
-		t.Errorf("capabilities do not report sync_agent: %v", capabilities)
-	}
 }
 
 func TestAgentStaysThroughReconnectContinuationAndQuotaResume(t *testing.T) {
@@ -391,13 +387,13 @@ func TestAgentNeedsALauncherThatStoresItsPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The same launcher, saying it has every feature but this one.
-	without := regexp.MustCompile(`(features: \[[^\]]*)"agent",? *`)
-	if !without.Match(launcher) {
-		t.Fatal("the launcher's hello no longer lists the agent feature")
+	// The same launcher, saying it speaks the protocol from before the hub could send a prompt.
+	protocol := []byte(fmt.Sprintf("const HOST_PROTOCOL = %d;", hostProtocol))
+	if !bytes.Contains(launcher, protocol) {
+		t.Fatal("the launcher no longer names its protocol")
 	}
 	old := filepath.Join(t.TempDir(), "omp-rpc-host.mjs")
-	if err := os.WriteFile(old, without.ReplaceAll(launcher, []byte("$1")), 0700); err != nil {
+	if err := os.WriteFile(old, bytes.Replace(launcher, protocol, []byte("const HOST_PROTOCOL = 2;"), 1), 0700); err != nil {
 		t.Fatal(err)
 	}
 	onHost(t, e, `'[^']*/omp-rpc-host\.mjs'`, shellQuote(old))

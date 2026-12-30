@@ -567,10 +567,6 @@ func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMach
 		return nil
 	}
 	c.Platform, c.Tools = hello.Platform, hello.Tools
-	if !slices.Contains(hello.Features, "host_load") || ask.agent && !slices.Contains(hello.Features, "agent") {
-		c.Unusable = fmt.Sprintf("its launcher is too old. Update it on the hub host with `%s`", targetAddCommand(c.Machine, target))
-		return hello
-	}
 	want.Destination = policyForMachine(c.Machine, target)
 	if want.Destination != nil && want.Model != "" && !isModelRoleSelector(want.Raw) {
 		want.Model = want.Destination.route(want.Model)
@@ -654,11 +650,9 @@ func hostAway(err error) bool {
 	return errors.As(err, &unreachable)
 }
 
+// probeLimit adds to the limit of a host what connecting to it takes over connecting directly.
 func probeLimit(target *remoteMachine) time.Duration {
-	if target.ProxyCommand != "" || target.FactoryComputer != "" {
-		return placementProbeLimit + 80*time.Second
-	}
-	return placementProbeLimit
+	return placementProbeLimit + remoteConnectLimit(target) - remoteConnectLimit(&remoteMachine{})
 }
 
 func helloKey(alias string, target *remoteMachine) string {
@@ -679,12 +673,9 @@ func (p *placer) hello(ctx context.Context, alias string, target *remoteMachine,
 	if err != nil {
 		return nil, false, err
 	}
-	// An old launcher may be updated any moment, so its answer is not kept.
-	if slices.Contains(hello.Features, "host_load") {
-		p.mu.Lock()
-		p.hellos[key] = knownHello{hello, tools, time.Now()}
-		p.mu.Unlock()
-	}
+	p.mu.Lock()
+	p.hellos[key] = knownHello{hello, tools, time.Now()}
+	p.mu.Unlock()
 	return hello, true, nil
 }
 

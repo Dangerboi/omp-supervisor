@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os/exec"
 	"slices"
 	"strings"
 	"syscall"
@@ -16,7 +17,7 @@ import (
 )
 
 const (
-	hostProtocol = 2
+	hostProtocol = 3
 
 	hostReplyLimit   = 1 << 20
 	hostMessageLimit = 2000
@@ -25,7 +26,11 @@ const (
 	hostHelloTimeout = 30 * time.Second
 )
 
-type hostError struct{ Op, Code, Message string }
+// hostError is a refusal of the host. Final says that asking again cannot change it.
+type hostError struct {
+	Op, Code, Message string
+	Final             bool
+}
 
 func (e *hostError) Error() string {
 	message := e.Message
@@ -66,7 +71,7 @@ func syncTarget(machine string) (*remoteMachine, error) {
 // permanentHostError reports an answer of the host that asking again cannot change.
 func permanentHostError(err error) bool {
 	var refused *hostError
-	return errors.As(err, &refused) && slices.Contains([]string{"unknown_checkout", "checkout_broken", "checkout_removed", "invalid_commit", "checkout_moved", "cannot_set"}, refused.Code)
+	return errors.As(err, &refused) && refused.Final
 }
 
 func hostBusy(err error) bool {
@@ -111,10 +116,9 @@ func waitWhileBusy(ctx context.Context, limit time.Duration, call func() error) 
 }
 
 type hostHello struct {
-	Protocol int      `json:"protocol"`
-	Features []string `json:"features"`
-	Platform string   `json:"platform"`
-	Omp      string   `json:"omp"`
+	Protocol int    `json:"protocol"`
+	Platform string `json:"platform"`
+	Omp      string `json:"omp"`
 	// Tools are the asked ones found on the host's PATH.
 	Tools []string `json:"tools"`
 }
@@ -204,18 +208,28 @@ func hostText(s string) string {
 	return s
 }
 
-// hostCall runs one op in its own ssh process. answer gets the reply line of a call the host did not
-// refuse, and the bytes that follow it.
-func hostCall(ctx context.Context, target *remoteMachine, op string, request any, bundle func(io.Writer) error, answer func(line []byte, rest io.Reader) error) error {
-	payload, err := json.Marshal(request)
-	if err != nil {
-		return err
-	}
+// hostProcess is the ssh process of one request to the host's launcher.
+type hostProcess struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	out    *bufio.Reader
+	stderr *tailBuffer
+	// kill ends the process group and closes the pipes.
+	kill    context.CancelFunc
+	release func() bool
+}
+
+// startHost starts the launcher for op. The end of ctx kills it.
+func startHost(ctx context.Context, target *remoteMachine, op string) (_ *hostProcess, err error) {
 	callCtx, kill := context.WithCancel(ctx)
-	defer kill()
+	defer func() {
+		if err != nil {
+			kill()
+		}
+	}()
 	cmd, err := remoteCommand(callCtx, target)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	configureChildProcess(cmd)
 	cmd.Cancel = func() error {
@@ -227,44 +241,99 @@ func hostCall(ctx context.Context, target *remoteMachine, op string, request any
 	cmd.Stderr = stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		stdin.Close()
-		return err
+		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
-		return &hostUnreachable{Op: op, Err: err}
+		return nil, &hostUnreachable{Op: op, Err: err}
 	}
 	// A process that left the group can keep the pipes open past the kill.
-	defer context.AfterFunc(callCtx, func() {
+	release := context.AfterFunc(callCtx, func() {
 		stdin.Close()
 		stdout.Close()
-	})()
+	})
+	return &hostProcess{cmd: cmd, stdin: stdin, out: bufio.NewReader(stdout), stderr: stderr, kill: kill, release: release}, nil
+}
+
+func (p *hostProcess) close() {
+	p.release()
+	p.kill()
+}
+
+// wait reads what the host still says and reaps the process.
+func (p *hostProcess) wait() error {
+	_, _ = io.Copy(io.Discard, p.out)
+	return p.cmd.Wait()
+}
+
+// lost is the error of a request whose reply did not arrive.
+func (p *hostProcess) lost(op string, readErr, waitErr error) error {
+	if errors.Is(readErr, io.EOF) {
+		readErr = errors.New("the connection closed without a reply")
+		if waitErr != nil {
+			readErr = waitErr
+		}
+	}
+	if said, _ := tailCut(sanitizeSecretString(strings.TrimSpace(p.stderr.String())), hostMessageLimit); said != "" {
+		readErr = fmt.Errorf("%w: %s", readErr, said)
+	}
+	return &hostUnreachable{Op: op, Err: readErr}
+}
+
+// hostAnswer is what every reply line of the launcher has of these.
+type hostAnswer struct {
+	Type    string `json:"type"`
+	Data    string `json:"data"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Final   bool   `json:"final"`
+}
+
+func (a *hostAnswer) refusal(op string) *hostError {
+	return &hostError{Op: op, Code: a.Code, Message: hostText(a.Message), Final: a.Final}
+}
+
+func (p *hostProcess) read() (line []byte, reply hostAnswer, err error) {
+	line, err = readHostLine(p.out)
+	if err == nil && (!bytes.HasPrefix(line, []byte("{")) || json.Unmarshal(line, &reply) != nil) {
+		err = errors.New("the host sent something that is not a reply")
+	}
+	return line, reply, err
+}
+
+// hostCall runs one op in its own ssh process. answer, when there is one, gets the reply line of a
+// call the host did not refuse, and the bytes that follow it.
+func hostCall(ctx context.Context, target *remoteMachine, op string, request any, bundle func(io.Writer) error, answer func(line []byte, rest io.Reader) error) error {
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	p, err := startHost(ctx, target, op)
+	if err != nil {
+		return err
+	}
+	defer p.close()
 
 	sent := make(chan error, 1)
 	go func() {
-		in := &hostInput{w: stdin}
+		in := &hostInput{w: p.stdin}
 		_, err := in.Write(append(payload, '\n'))
 		if err == nil && bundle != nil {
 			err = bundle(in)
 		}
-		stdin.Close()
+		p.stdin.Close()
 		if in.failed {
 			err = nil
 		}
 		sent <- err
 	}()
 
-	out := bufio.NewReader(stdout)
-	line, readErr := readHostLine(out)
-	var reply struct {
-		Type    string `json:"type"`
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	if readErr == nil && (!bytes.HasPrefix(line, []byte("{")) || json.Unmarshal(line, &reply) != nil) {
+	line, reply, readErr := p.read()
+	if readErr == nil && reply.Type != op && reply.Type != "error" {
 		readErr = errors.New("the host sent something that is not a reply")
 	}
 	refused := readErr == nil && reply.Type == "error"
@@ -272,21 +341,21 @@ func hostCall(ctx context.Context, target *remoteMachine, op string, request any
 	switch {
 	case refused:
 		// The host may never read the rest of the bundle.
-		kill()
+		p.kill()
 	case readErr == nil:
-		answerErr = answer(line, out)
+		if answer != nil {
+			answerErr = answer(line, p.out)
+		}
 	case !errors.Is(readErr, io.EOF):
-		kill()
+		p.kill()
 	}
-	grace := time.AfterFunc(hostExitGrace, kill)
-	defer grace.Stop()
+	defer time.AfterFunc(hostExitGrace, p.kill).Stop()
 	local := <-sent
-	_, _ = io.Copy(io.Discard, out)
-	waitErr := cmd.Wait()
+	waitErr := p.wait()
 
 	switch {
 	case refused && local == nil:
-		return &hostError{Op: op, Code: reply.Code, Message: hostText(reply.Message)}
+		return reply.refusal(op)
 	case readErr != nil && ctx.Err() != nil:
 		return &hostUnreachable{Op: op, Err: ctx.Err()}
 	case local != nil:
@@ -297,24 +366,14 @@ func hostCall(ctx context.Context, target *remoteMachine, op string, request any
 	case readErr == nil:
 		return answerErr
 	}
-	said, _ := tailCut(sanitizeSecretString(strings.TrimSpace(stderr.String())), hostMessageLimit)
-	if errors.Is(readErr, io.EOF) {
-		readErr = errors.New("the connection closed without a reply")
-		if waitErr != nil {
-			readErr = waitErr
-		}
-	}
-	if said != "" {
-		readErr = fmt.Errorf("%w: %s", readErr, said)
-	}
-	return &hostUnreachable{Op: op, Err: readErr}
+	return p.lost(op, readErr, waitErr)
 }
 
 func hostReply(op string, line []byte, into any, complete func() bool) error {
 	if err := json.Unmarshal(line, into); err != nil {
 		return &hostUnreachable{Op: op, Err: fmt.Errorf("unreadable reply: %w", err)}
 	}
-	if !complete() {
+	if complete != nil && !complete() {
 		return &hostUnreachable{Op: op, Err: errors.New("the reply lacks what this call returns")}
 	}
 	return nil
@@ -350,20 +409,16 @@ func oldLauncher(alias string, target *remoteMachine) error {
 }
 
 func probeHost(ctx context.Context, alias string, target *remoteMachine, tools ...string) (*hostHello, error) {
-	connect := 10 * time.Second
-	if target.ProxyCommand != "" || target.FactoryComputer != "" {
-		connect = 90 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(ctx, connect+hostHelloTimeout)
+	ctx, cancel := context.WithTimeout(ctx, remoteConnectLimit(target))
 	defer cancel()
-	// A launcher without protocol 2 takes this for a launch and refuses its cwd instead of starting omp.
+	// A launcher without `hello` takes this for a launch and refuses its cwd instead of starting omp.
 	request := map[string]any{"op": "hello", "cwd": "\x00"}
 	if len(tools) > 0 {
 		request["tools"] = tools
 	}
 	var hello hostHello
 	err := hostCall(ctx, target, "hello", request, nil, func(line []byte, _ io.Reader) error {
-		return hostReply("hello", line, &hello, func() bool { return true })
+		return hostReply("hello", line, &hello, nil)
 	})
 	if err != nil {
 		var unreachable *hostUnreachable
@@ -374,7 +429,7 @@ func probeHost(ctx context.Context, alias string, target *remoteMachine, tools .
 		}
 		return nil, err
 	}
-	if hello.Protocol < hostProtocol || !slices.Contains(hello.Features, "sync") || !slices.Contains(hello.Features, "launch_id") {
+	if hello.Protocol < hostProtocol {
 		return nil, oldLauncher(alias, target)
 	}
 	return &hello, nil
@@ -464,7 +519,7 @@ func hostSyncCollect(ctx context.Context, target *remoteMachine, repoKey, jobID,
 		}
 		for _, id := range append([]string{collected.Commit}, collected.Extras...) {
 			if !isObjectID(id) {
-				return &hostError{Op: op, Code: "invalid_commit", Message: fmt.Sprintf("it reported %q, which is not a commit id", clipText(id, 80))}
+				return &hostError{Op: op, Code: "invalid_commit", Message: fmt.Sprintf("it reported %q, which is not a commit id", clipText(id, 80)), Final: true}
 			}
 		}
 		if collected.Bytes == 0 {
@@ -582,18 +637,12 @@ func hostSyncRemove(ctx context.Context, target *remoteMachine, jobID string, ke
 		HubID    string `json:"hub_id"`
 		KeepRepo bool   `json:"keep_repo,omitempty"`
 	}{op, jobID, hub, keepRepo}
-	var reply struct {
-		Removed json.RawMessage `json:"removed"`
-	}
-	return hostCall(ctx, target, op, request, nil, func(line []byte, _ io.Reader) error {
-		return hostReply(op, line, &reply, func() bool { return reply.Removed != nil })
-	})
+	return hostCall(ctx, target, op, request, nil, nil)
 }
 
 // hostListed is one checkout a host holds for this hub.
 type hostListed struct {
 	JobID   string `json:"job_id"`
-	RepoKey string `json:"repo_key"`
 	Created string `json:"created"`
 	// Bytes is nil where the host did not measure.
 	Bytes   *int64 `json:"bytes"`

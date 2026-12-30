@@ -252,16 +252,11 @@ func sendAgentPrompt(ctx context.Context, target *remoteMachine, agent *jobAgent
 	request := map[string]any{"op": op, "job_id": checkoutID, "hub_id": hub, "bytes": len(text)}
 	ctx, cancel := context.WithTimeout(ctx, remoteConnectLimit(target))
 	defer cancel()
-	var reply struct {
-		Stored bool `json:"stored"`
-	}
 	send := func(w io.Writer) error {
 		_, err := w.Write(text)
 		return err
 	}
-	err = hostCall(ctx, target, op, request, send, func(line []byte, _ io.Reader) error {
-		return hostReply(op, line, &reply, func() bool { return reply.Stored })
-	})
+	err = hostCall(ctx, target, op, request, send, nil)
 	if err != nil {
 		return fmt.Errorf("the agent's prompt did not reach the host: %w", err)
 	}

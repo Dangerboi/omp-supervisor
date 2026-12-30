@@ -24,14 +24,7 @@ const (
 	teamOverlapCall  = 30 * time.Second
 	teamOverlapNamed = 20
 	teamUserSide     = "parent"
-	// teamHelloFor is how long a host's answer about its launcher holds.
-	teamHelloFor = 10 * time.Minute
 )
-
-type launcherKnows struct {
-	lists bool
-	asked time.Time
-}
 
 // teamGroups are the synced jobs of one caller and repository, where there are at least two. Sessions
 // do not separate them: two windows editing one repository are who most needs the warning.
@@ -128,33 +121,12 @@ func hostChangedFiles(ctx context.Context, target *remoteMachine, checkoutID, ba
 	}
 	request := map[string]any{"op": op, "job_id": checkoutID, "hub_id": hub, "base": base}
 	var reply struct {
-		Type  string   `json:"type"`
 		Files []string `json:"files"`
 	}
 	err = hostCall(ctx, target, op, request, nil, func(line []byte, _ io.Reader) error {
-		return hostReply(op, line, &reply, func() bool { return reply.Type == op })
+		return hostReply(op, line, &reply, nil)
 	})
 	return reply.Files, err
-}
-
-// lists reports whether the host's launcher answers changed_files: an older one would take the
-// request for a launch.
-func (h *teamHub) lists(ctx context.Context, machine string, target *remoteMachine) (bool, error) {
-	h.mu.Lock()
-	known, ok := h.launchers[machine]
-	h.mu.Unlock()
-	if ok && time.Since(known.asked) < teamHelloFor {
-		return known.lists, nil
-	}
-	hello, err := probeHost(ctx, machine, target)
-	if err != nil {
-		return false, err
-	}
-	known = launcherKnows{lists: slices.Contains(hello.Features, "changed_files"), asked: time.Now()}
-	h.mu.Lock()
-	h.launchers[machine] = known
-	h.mu.Unlock()
-	return known.lists, nil
 }
 
 func (h *teamHub) checkOverlaps(ctx context.Context) {
@@ -169,9 +141,6 @@ func (h *teamHub) checkOverlaps(ctx context.Context) {
 			files, err := func() ([]string, error) {
 				target, err := syncTarget(machine)
 				if err != nil {
-					return nil, err
-				}
-				if lists, err := h.lists(call, machine, target); err != nil || !lists {
 					return nil, err
 				}
 				return hostChangedFiles(call, target, checkout, base)

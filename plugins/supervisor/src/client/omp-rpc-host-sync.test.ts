@@ -202,12 +202,11 @@ test("a launch line starts omp with the same arguments and forwards what follows
 	expect(fs.readFileSync(path.join(host.home, "stdin"), "utf8")).toBe('{"type":"prompt","message":"é"}\n{"type":"abort"}\n');
 });
 
-test("hello reports protocol 2 without starting omp", async () => {
+test("hello reports protocol 3 without starting omp", async () => {
 	const host = newHost('[ "$*" = "--version" ] && echo "omp/9.9.9" && exit 0\necho started > "$HOME/started"\n');
 	const { code, reply } = await host.op({ op: "hello", cwd: "\u0000" });
 	expect(code).toBe(0);
-	expect(reply).toMatchObject({ protocol: 2, features: ["sync", "agent", "launch_id", "host_load", "changed_files"], home: host.home, omp: "omp/9.9.9" });
-	expect(reply.git).toMatch(/^\d/);
+	expect(reply).toMatchObject({ protocol: 3, omp: "omp/9.9.9" });
 	expect(fs.existsSync(path.join(host.home, "started"))).toBe(false);
 });
 
@@ -354,7 +353,7 @@ for (const each of KINDS)
 
 			const { code, reply, body } = await collect(host, source, "job");
 			expect(code).toBe(0);
-			expect(reply).toMatchObject({ committed_leftovers: true, changed: true, warnings: [] });
+			expect(reply).toMatchObject({ changed: true, warnings: [] });
 			expect(fs.existsSync(path.join(hooks, "ran"))).toBe(false);
 			takeResult(source, reply, body);
 			expect(gitIn(source.dir, "ls-tree", "-r", "--name-only", reply.commit).split("\n")).toEqual([".gitignore", "committed.txt", "kept.txt", "untracked.txt"]);
@@ -375,7 +374,7 @@ for (const each of KINDS)
 			expect(made.type).toBe("sync_receive");
 			gitIn(made.checkout, "reset", "-q", "--hard", parent);
 			const { reply, body } = await collect(host, source, "job");
-			expect(reply).toMatchObject({ commit: parent, changed: true, committed_leftovers: false, bytes: 0 });
+			expect(reply).toMatchObject({ commit: parent, changed: true, bytes: 0 });
 			expect(body.length).toBe(0);
 		});
 
@@ -383,7 +382,7 @@ for (const each of KINDS)
 			const host = newHost(), source = newSource();
 			await checkoutOf(host, source, "job");
 			const { reply, body } = await collect(host, source, "job");
-			expect(reply).toMatchObject({ commit: source.base, changed: false, committed_leftovers: false, bytes: 0, warnings: [] });
+			expect(reply).toMatchObject({ commit: source.base, changed: false, bytes: 0, warnings: [] });
 			expect(body.length).toBe(0);
 		});
 
@@ -419,7 +418,7 @@ for (const each of KINDS)
 			fs.writeFileSync(path.join(checkout, "kept.txt"), "main\n");
 			gitIn(checkout, "add", "kept.txt");
 			const { reply, body } = await collect(host, source, "job");
-			expect(reply).toMatchObject({ committed_leftovers: true, changed: true });
+			expect(reply).toMatchObject({ changed: true });
 			takeResult(source, reply, body);
 			expect(gitIn(source.dir, "log", "-1", "--format=%P", reply.commit).split(" ")).toEqual([main, side]);
 		});
@@ -477,7 +476,7 @@ for (const each of KINDS)
 			gitIn(checkout, "rebase", "-q", "onto");
 			const head = gitIn(checkout, "rev-parse", "HEAD");
 			const { reply } = await collect(host, source, "job");
-			expect(reply).toMatchObject({ commit: head, committed_leftovers: false, warnings: [] });
+			expect(reply).toMatchObject({ commit: head, warnings: [] });
 		});
 
 		// The subjects of every commit the extras bring to the source repo beyond the snapshot.

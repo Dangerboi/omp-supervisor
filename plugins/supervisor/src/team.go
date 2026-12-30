@@ -132,8 +132,6 @@ type teamHub struct {
 	again   map[string]bool
 	waiters map[string]chan string
 	watch   overlapWatch
-	// launchers is what each host's launcher was last seen to offer.
-	launchers map[string]launcherKnows
 }
 
 func (s *JobStore) teamHub() *teamHub {
@@ -141,7 +139,7 @@ func (s *JobStore) teamHub() *teamHub {
 		h := &teamHub{
 			store: s, path: filepath.Join(s.dataDir, "team", "state.json"),
 			sentOn: map[string]*rpcChild{}, pumping: map[string]bool{}, again: map[string]bool{},
-			waiters: map[string]chan string{}, watch: overlapWatch{ended: make(chan struct{}, 1)}, launchers: map[string]launcherKnows{},
+			waiters: map[string]chan string{}, watch: overlapWatch{ended: make(chan struct{}, 1)},
 		}
 		data, err := os.ReadFile(h.path)
 		if err == nil {

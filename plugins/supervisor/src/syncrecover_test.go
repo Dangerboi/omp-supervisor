@@ -35,7 +35,11 @@ func (e *syncEnv) requests(op string) []map[string]any {
 }
 
 func hostRefusal(op, code string) string {
-	return `{"type":"error","op":"` + op + `","code":"` + code + `","message":"said by the test"}`
+	final := ""
+	if slices.Contains([]string{"unknown_checkout", "checkout_broken", "checkout_removed", "cannot_set"}, code) {
+		final = `,"final":true`
+	}
+	return `{"type":"error","op":"` + op + `","code":"` + code + `","message":"said by the test"` + final + `}`
 }
 
 func stillRunning(t *testing.T, job *Job) {

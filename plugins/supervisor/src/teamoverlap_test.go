@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -159,31 +158,6 @@ func TestTeamComparesNothingForOneJobOrJobsThatDoNotShare(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if after := e.ops("changed_files"); after != before {
 		t.Fatalf("one job left and the hosts are still asked: %d then %d", before, after)
-	}
-}
-
-func TestTeamAsksALauncherOnlyForWhatItKnows(t *testing.T) {
-	fastOverlaps(t)
-	e := newTeamEnv(t)
-	launcher, err := os.ReadFile(filepath.Join("client", "omp-rpc-host.mjs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A launcher that does not know the op would take the request for a launch.
-	feature := []byte(`, "changed_files"]`)
-	if !bytes.Contains(launcher, feature) {
-		t.Fatal("the launcher's hello no longer lists the changed_files feature")
-	}
-	old := filepath.Join(t.TempDir(), "omp-rpc-host.mjs")
-	if err := os.WriteFile(old, bytes.Replace(launcher, feature, []byte("]"), 1), 0700); err != nil {
-		t.Fatal(err)
-	}
-	onHost(t, e.syncEnv, `'[^']*/omp-rpc-host\.mjs'`, shellQuote(old))
-	e.startWith("one", "[write shared.txt]", nil)
-	e.startWith("two", "[write shared.txt]", nil)
-	time.Sleep(500 * time.Millisecond)
-	if n := e.ops("changed_files"); n != 0 {
-		t.Fatalf("an old launcher was asked %d times", n)
 	}
 }
 

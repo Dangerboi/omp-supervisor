@@ -202,7 +202,7 @@ export async function sessionConversation(input, home = os.homedir()) {
 export function childEnv(env = process.env) {
     return { ...env, OMP_MODEL_POLICY: "enforce", OMP_SUPERVISOR_CHILD: "1" };
 }
-const HOST_PROTOCOL = 2;
+const HOST_PROTOCOL = 3;
 const HOST_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 // An empty core.hooksPath makes git look for hooks in the filesystem root; nothing can exist below /dev/null.
@@ -303,14 +303,11 @@ function launchDir(paths, jobId) {
 }
 // The agent's prompt is stored beside the job's records: it is too large for the launch line.
 const AGENT_PROMPT_LIMIT = 256 * 1024;
-function promptRecord(paths, jobId) {
-    return path.join(paths.root, "jobs", `${jobId}.prompt`);
-}
 // Puts the stored prompt the launch asks for into the launch folder.
 function writeAgentPrompt(paths, jobId, agent, dir) {
     let text;
     try {
-        text = fs.readFileSync(promptRecord(paths, jobId));
+        text = fs.readFileSync(paths.prompt(jobId));
     }
     catch (error) {
         if (error.code !== "ENOENT")
@@ -335,6 +332,8 @@ export default function (pi) {
 `, { mode: 0o600 });
     return { extension, confirmed };
 }
+// Refusals that asking again cannot change; the hub gives up on them.
+const FINAL_CODES = new Set(["unknown_checkout", "checkout_broken", "checkout_removed", "checkout_moved", "cannot_set", "env_file", "exec_failed"]);
 class HostError extends Error {
     constructor(code, message) {
         super(message);
@@ -385,14 +384,26 @@ function subdirSegments(subdir = "") {
 }
 function hostPaths(home) {
     const root = path.join(home, ".omp", "supervisor-host");
+    const jobs = path.join(root, "jobs"), jobFile = (job, ext) => path.join(jobs, `${job}.${ext}`);
     return {
         root,
         tmp: path.join(root, "tmp"),
         checkouts: path.join(root, "checkouts"),
         repo: key => path.join(root, "repos", `${key}.git`),
         checkout: job => path.join(root, "checkouts", job),
-        marker: job => path.join(root, "jobs", `${job}.json`),
+        jobs,
+        marker: job => jobFile(job, "json"),
+        prompt: job => jobFile(job, "prompt"),
+        run: job => jobFile(job, "run.json"),
+        owner: (job, generation) => jobFile(job, `owner.${generation}.json`),
     };
+}
+function inHome(file, home) {
+    return /^~[\\/]/.test(file) ? path.join(home, file.slice(2)) : file;
+}
+// Text of a repository goes into one line of a warning.
+function printable(text) {
+    return text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ");
 }
 function lstat(file) {
     return fs.lstatSync(file, { throwIfNoEntry: false });
@@ -600,7 +611,7 @@ function within(dir, file) {
 // The host's own copy, once it is a checkout of the same repository as the snapshot. Nothing here writes to it;
 // ovnfs keeps its own remotes for the checkouts of a folder there, unless git_remotes is off.
 function ownCopy(folder, home, managed, base) {
-    const resolved = /^~[\\/]/.test(folder) ? path.join(home, folder.slice(2)) : folder;
+    const resolved = inHome(folder, home);
     if (!path.isAbsolute(resolved) || !fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory())
         throw new HostError("ovnfs", `The host's own copy ${folder} does not exist there.`);
     const copy = fs.realpathSync.native(resolved);
@@ -704,7 +715,7 @@ function openOvnfsCheckout(paths, home, folder, managed, marker, branch, segment
         const ignored = fillOvnfsCheckout(dir, gitDir, copy, managed, marker.base, branch, segments);
         const warnings = [];
         if (ignored.length) {
-            const named = ignored.slice(0, 10).map(file => file.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " "));
+            const named = ignored.slice(0, 10).map(printable);
             if (ignored.length > named.length)
                 named.push(`and ${ignored.length - named.length} more`);
             warnings.push(`The job's checkout has ignored files of the host's own copy ${folder}: ${named.join(", ")}.`);
@@ -763,7 +774,7 @@ function receiveCheckout(paths, home, request, bundle, bundleBytes) {
     const checkout = paths.checkout(jobId), markerFile = paths.marker(jobId);
     const expected = { hub_id: hubId, job_id: jobId, repo_key: repoKey, base };
     let existing = readMarker(markerFile);
-    if (existing && (existing.hub_id !== hubId || existing.repo_key !== repoKey || existing.base !== base))
+    if (existing && !marks(existing, hubId, repoKey, base))
         throw new HostError("job_exists", `This host already has job ${jobId} from another hub, repository or snapshot. Start a new job.`);
     notRemoving(existing, jobId);
     const present = lstat(checkout);
@@ -864,7 +875,7 @@ function extraCommits(repo, gitDir, worktrees, commit, base, setup) {
 }
 function extraWarning(found, checkout) {
     const kept = Math.min(found.length, MAX_EXTRAS), named = Math.min(kept, 10);
-    const list = found.slice(0, named).map(({ id, subject }, i) => `extra/${i + 1} ${id.slice(0, 8)} ${subject.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").slice(0, 100)}`);
+    const list = found.slice(0, named).map(({ id, subject }, i) => `extra/${i + 1} ${id.slice(0, 8)} ${printable(subject).slice(0, 100)}`);
     if (kept > named)
         list.push(`and ${kept - named} more`);
     const dropped = found.length > kept ? ` Only the newest ${kept} were brought back; the others are only in ${checkout}.` : "";
@@ -891,10 +902,7 @@ function commitSetup(paths, home, jobId) {
 function collectCheckout(paths, home, request, bundleFile) {
     const repoKey = checkId(request, "repo_key"), jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
     const base = checkCommit(request, "base");
-    const marker = readMarker(paths.marker(jobId));
-    if (!marker || marker.hub_id !== hubId || marker.repo_key !== repoKey || marker.base !== base)
-        throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} from this hub for that snapshot.`);
-    notRemoving(marker, jobId);
+    const marker = jobMarker(paths, jobId, hubId, repoKey, base);
     const where = checkoutOf(paths, home, jobId, marker), { dir: checkout, gitDir } = where;
     const broken = () => new HostError("checkout_broken", `The checkout ${checkout} has no readable git repository or HEAD. Recover the files from that folder on the host.`);
     if (!where.present?.isDirectory() || !ownGitDir(marker, where))
@@ -962,7 +970,7 @@ function collectCheckout(paths, home, request, bundleFile) {
         const status = tryGit(["-C", dir, "status", "--porcelain", "--untracked-files=normal"], { LC_ALL: "C" });
         if (status.status !== 0 || status.stdout || unread(status)) {
             onlyHere = true;
-            warnings.push(`The worktree ${dir.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ")} that the agent added has uncommitted files: they are not in the result and are only there.`);
+            warnings.push(`The worktree ${printable(dir)} that the agent added has uncommitted files: they are not in the result and are only there.`);
         }
     }
     // A repository inside the checkout, a submodule or one of its own, may hold work only it has.
@@ -998,7 +1006,7 @@ function collectCheckout(paths, home, request, bundleFile) {
         }
         bytes = fs.statSync(bundleFile).size;
     }
-    return { type: "sync_collect", commit, setup_base: setup, committed_leftovers: committed, changed, extras, bytes, warnings, only_here: onlyHere, unfinished: [...unfinished] };
+    return { type: "sync_collect", commit, setup_base: setup, changed, extras, bytes, warnings, only_here: onlyHere, unfinished: [...unfinished] };
 }
 // Puts the checkout on a commit the hub made of the start branch's tip and the job's change, for the
 // author to repair. What it held stays reachable: its HEAD is in the new commit's history.
@@ -1006,10 +1014,7 @@ function setCheckout(paths, home, request, bundle, bundleBytes) {
     const repoKey = checkId(request, "repo_key"), jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
     const base = checkCommit(request, "base"), commit = checkCommit(request, "commit");
     const segments = subdirSegments(request.subdir);
-    const marker = readMarker(paths.marker(jobId));
-    if (!marker || marker.hub_id !== hubId || marker.repo_key !== repoKey || marker.base !== base)
-        throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} from this hub for that snapshot.`);
-    notRemoving(marker, jobId);
+    const marker = jobMarker(paths, jobId, hubId, repoKey, base);
     const where = checkoutOf(paths, home, jobId, marker), { dir: checkout, gitDir } = where;
     const broken = () => new HostError("checkout_broken", `The checkout ${checkout} has no readable git repository or HEAD.`);
     const managed = paths.repo(repoKey), managedDir = `--git-dir=${managed}`;
@@ -1088,7 +1093,7 @@ function treeBytes(dir) {
 function markers(paths) {
     let names;
     try {
-        names = fs.readdirSync(path.join(paths.root, "jobs"));
+        names = fs.readdirSync(paths.jobs);
     }
     catch (error) {
         if (error.code === "ENOENT")
@@ -1104,7 +1109,7 @@ function listCheckouts(paths, request) {
     const processes = () => listed ??= process.platform === "win32" ? processRows() : processTable();
     const checkouts = markers(paths).filter(({ marker }) => marker?.hub_id === hubId).map(({ jobId, marker }) => {
         const row = {
-            job_id: jobId, repo_key: marker.repo_key, created: marker.created, kind: marker.kind ?? "git",
+            job_id: jobId, created: marker.created,
             running: ownerAlive(lastOwner(paths, jobId).owner, processes),
         };
         if (request.sizes !== false) {
@@ -1115,6 +1120,17 @@ function listCheckouts(paths, request) {
         return row;
     });
     return { type: "sync_list", checkouts };
+}
+function marks(marker, hubId, repoKey, base) {
+    return marker.hub_id === hubId && marker.repo_key === repoKey && marker.base === base;
+}
+// The record of the checkout the hub names by job, repository and snapshot.
+function jobMarker(paths, jobId, hubId, repoKey, base) {
+    const marker = readMarker(paths.marker(jobId));
+    if (!marker || !marks(marker, hubId, repoKey, base))
+        throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} from this hub for that snapshot.`);
+    notRemoving(marker, jobId);
+    return marker;
 }
 function notRemoving(marker, jobId) {
     if (marker?.removing)
@@ -1186,7 +1202,7 @@ async function removeCheckout(paths, home, request) {
             git([gitDir, "update-ref", "-d", ref]);
     }
     fs.rmSync(markerFile, { force: true });
-    removeEntries(path.join(paths.root, "jobs"), `${jobId}.`);
+    removeEntries(paths.jobs, `${jobId}.`);
     // A marker is written before the managed copy is used, so another job of this repository shows here.
     // One whose marker cannot be read may be such a job.
     if (marker && !request.keep_repo && HOST_ID.test(marker.repo_key) && markers(paths).every(other => other.marker?.repo_key && other.marker.repo_key !== marker.repo_key))
@@ -1257,6 +1273,8 @@ function cpuTimes() {
     }
     return { busy, total };
 }
+// An op that reads past the first line keeps stdin open.
+const readsStdin = op => Object.assign(op, { readsStdin: true });
 const SYNC_OPS = {
     async host_load() {
         const before = cpuTimes();
@@ -1270,15 +1288,14 @@ const SYNC_OPS = {
             cpu_percent: total > 0 ? Math.min(100, Math.max(0, (after.busy - before.busy) / total * 100)) : 0,
         });
     },
-    async hello(request, { home, binary }) {
+    async hello(request, { binary }) {
         const tools = request.tools === undefined ? [] : toolsOnPath(request.tools);
-        const version = (command, args, env) => {
-            const run = spawnSync(command, args, { env, encoding: "utf8", timeout: 10000, windowsHide: true });
+        const version = (command, args) => {
+            const run = spawnSync(command, args, { encoding: "utf8", timeout: 10000, windowsHide: true });
             return run.status === 0 ? run.stdout.trim().split("\n")[0].trim() : "";
         };
         await sendReply({
-            type: "hello", protocol: HOST_PROTOCOL, features: ["sync", "agent", "launch_id", "host_load", "changed_files"], platform: process.platform, arch: process.arch, home, tools,
-            omp: version(binary, ["--version"]), git: version("git", ["--version"], gitEnv()).replace(/^git version /, ""), node: process.versions.node,
+            type: "hello", protocol: HOST_PROTOCOL, platform: process.platform, tools, omp: version(binary, ["--version"]),
         });
     },
     async sync_have(request, { paths }) {
@@ -1286,7 +1303,7 @@ const SYNC_OPS = {
         const commits = fs.existsSync(repo) ? git([`--git-dir=${repo}`, "for-each-ref", "--format=%(objectname)"]).split("\n").filter(Boolean) : [];
         await sendReply({ type: "sync_have", commits: [...new Set(commits)] });
     },
-    async sync_receive(request, { home, paths, header }) {
+    sync_receive: readsStdin(async (request, { home, paths, header }) => {
         let jobId = "", held, refusal;
         try {
             jobId = checkId(request, "job_id");
@@ -1311,7 +1328,7 @@ const SYNC_OPS = {
                 removeTree(temp);
         }
         await sendReply(reply);
-    },
+    }),
     // Read without taking the checkout: the agent is working in it.
     async changed_files(request, { home, paths }) {
         const jobId = ownedJob(paths, request), base = checkCommit(request, "base");
@@ -1354,7 +1371,7 @@ const SYNC_OPS = {
                 removeTree(temp);
         }
     },
-    async sync_set(request, { home, paths, header }) {
+    sync_set: readsStdin(async (request, { home, paths, header }) => {
         const temp = makeTemp(path.join(paths.tmp, `receive-${HOST_ID.test(request.job_id) ? request.job_id : ""}.`));
         let held, reply;
         try {
@@ -1370,8 +1387,8 @@ const SYNC_OPS = {
             removeTree(temp);
         }
         await sendReply(reply);
-    },
-    async agent_prompt(request, { paths, header }) {
+    }),
+    agent_prompt: readsStdin(async (request, { paths, header }) => {
         const temp = makeTemp(path.join(paths.tmp, `prompt-${HOST_ID.test(request.job_id) ? request.job_id : ""}.`));
         try {
             const file = path.join(temp, "prompt");
@@ -1383,22 +1400,22 @@ const SYNC_OPS = {
             if (bytes !== request.bytes)
                 throw new HostError("invalid_request", `The agent prompt arrived with ${bytes} of ${request.bytes} bytes.`);
             fs.chmodSync(file, 0o600);
-            renameRetrying(file, promptRecord(paths, jobId), true);
+            renameRetrying(file, paths.prompt(jobId), true);
         }
         finally {
             removeTree(temp);
         }
         await sendReply({ type: "agent_prompt", stored: true });
-    },
+    }),
     async sync_list(request, { paths }) {
         await sendReply(listCheckouts(paths, request));
     },
     async sync_remove(request, { home, paths }) {
         await sendReply(await removeCheckout(paths, home, request));
     },
-    async exec(request, context) {
+    exec: readsStdin(async (request, context) => {
         await runExec(request, context);
-    },
+    }),
     async job_state(request, { home, binary, paths }) {
         const jobId = ownedJob(paths, request), id = request.session_id;
         if (id !== undefined && (typeof id !== "string" || !SESSION_ID.test(id)))
@@ -1422,28 +1439,25 @@ const SYNC_OPS = {
         if (launch !== undefined && (typeof launch !== "string" || !HOST_ID.test(launch)))
             throw new HostError("invalid_request", "Invalid launch_id");
         const { generation, owner } = lastOwner(paths, jobId);
-        let stopped = true, holder = owner && !owner.released ? owner : undefined;
+        const holder = owner && !owner.released ? owner : undefined;
+        let stopped = true;
         // The other operations are the hub's own transfers, which whatever comes next stops.
         if (holder?.op === "run" || holder?.op === "exec") {
             // Setup runs before the first launch only, so a command is older than a named run when there is none.
             const named = launch === undefined
-                || (holder.op === "run" ? holder.launch_id === launch : !readMarker(runRecord(paths, jobId)));
+                || (holder.op === "run" ? holder.launch_id === launch : !readMarker(paths.run(jobId)));
             if (!named)
                 stopped = !ownerAlive(holder);
-            else if ((stopped = await stopOwner(holder))) {
-                writeMarker(ownerFile(paths, jobId, generation), { ...holder, released: true });
-                holder = undefined;
-            }
+            else if ((stopped = await stopOwner(holder)))
+                writeMarker(paths.owner(jobId, generation), { ...holder, released: true });
         }
-        await sendReply({ type: "job_stop", stopped, owner: holder ? { op: holder.op, launch_id: holder.launch_id } : null });
+        await sendReply({ type: "job_stop", stopped });
     },
 };
 async function runSyncOp(request, context) {
     process.stdout.on("error", () => { });
     process.stderr.on("error", () => { });
-    // Only sync_receive, sync_set and agent_prompt read past the first line.
-    // exec keeps it open: closing it ends the command.
-    if (!["sync_receive", "sync_set", "agent_prompt", "exec"].includes(request.op))
+    if (!SYNC_OPS[request.op].readsStdin)
         process.stdin.destroy();
     try {
         await SYNC_OPS[request.op](request, context);
@@ -1452,7 +1466,9 @@ async function runSyncOp(request, context) {
         process.exitCode = 1;
         process.stdin.destroy();
         const code = error instanceof HostError ? error.code : "host_error";
-        await sendReply({ type: "error", op: request.op, code, message: String(error?.message || error) }).catch(() => { });
+        // A command's arguments are the same on every try; a transfer's are built anew.
+        const final = FINAL_CODES.has(code) || request.op === "exec" && code === "invalid_request";
+        await sendReply({ type: "error", op: request.op, code, message: String(error?.message || error), ...final && { final } }).catch(() => { });
     }
 }
 // Reads the first line as bytes and leaves the input paused, so that what follows it is not decoded or lost.
@@ -1641,7 +1657,7 @@ export async function runHost() {
                 // A connection lost unnoticed leaves the earlier omp on this session.
                 held = await takeCheckout(paths, jobId, "run", { hub_id: input.hub_id, launch_id: launch }, { stops: ["run", "exec", "collect"] });
                 // The record is there before anything slow, so that a later launch or a question finds this one.
-                run = newRun(runRecord(paths, jobId), held, input.session_id || "", input.added_turn === true, () => closing, stop);
+                run = newRun(paths.run(jobId), held, input.session_id || "", input.added_turn === true, () => closing, stop);
                 process.on("SIGHUP", stop);
             }
             if (options.args.includes("--parent-session-id") && !supportsParentSessionId(binary)) {
@@ -1756,7 +1772,7 @@ function envFileValues(file, home) {
         return {};
     if (typeof file !== "string" || file.includes("\0"))
         throw new HostError("invalid_request", "Invalid env_file");
-    const resolved = /^~[\\/]/.test(file) ? path.join(home, file.slice(2)) : path.resolve(home, file);
+    const resolved = path.resolve(home, inHome(file, home));
     let text;
     try {
         text = fs.readFileSync(resolved, "utf8");
@@ -1966,13 +1982,10 @@ const BEAT = 5000;
 // How long after its last beat, in file time, a launcher that is gone may still have started a process.
 const BEAT_SLACK = 150_000_000n;
 let holding;
-function ownerFile(paths, jobId, generation) {
-    return path.join(paths.root, "jobs", `${jobId}.owner.${generation}.json`);
-}
 function ownerGenerations(paths, jobId) {
     let names;
     try {
-        names = fs.readdirSync(path.join(paths.root, "jobs"));
+        names = fs.readdirSync(paths.jobs);
     }
     catch (error) {
         if (error.code === "ENOENT")
@@ -1985,7 +1998,7 @@ function ownerGenerations(paths, jobId) {
 function lastOwner(paths, jobId) {
     for (;;) {
         const generation = Math.max(0, ...ownerGenerations(paths, jobId));
-        const owner = generation ? readMarker(ownerFile(paths, jobId, generation)) : undefined;
+        const owner = generation ? readMarker(paths.owner(jobId, generation)) : undefined;
         if (!generation || owner)
             return { generation, owner };
     }
@@ -2052,7 +2065,7 @@ async function takeCheckout(paths, jobId, op, details, { stops = [], keep = [] }
                 throw busy(owner);
         }
         const record = { ...details, op, token, entry, pid: process.pid, start, seen: fileTime() };
-        const file = ownerFile(paths, jobId, generation + 1), temp = `${file}.${process.pid}.tmp`;
+        const file = paths.owner(jobId, generation + 1), temp = `${file}.${process.pid}.tmp`;
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(temp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
         try {
@@ -2068,7 +2081,7 @@ async function takeCheckout(paths, jobId, op, details, { stops = [], keep = [] }
         }
         for (const earlier of ownerGenerations(paths, jobId))
             if (earlier <= generation)
-                fs.rmSync(ownerFile(paths, jobId, earlier), { force: true });
+                fs.rmSync(paths.owner(jobId, earlier), { force: true });
         // git's processes inherit it, so that they are found when this launcher is killed.
         if (op !== "run" && op !== "exec")
             process.env[OWN_MARKER] = token;
@@ -2199,9 +2212,6 @@ const WATCH_LINE_LIMIT = 4 * 1024 * 1024;
 const WATCH_TEXT_LIMIT = 64 * 1024;
 const STALL_LIMIT = 120000;
 const WATCHED_FRAMES = new Set(["agent_start", "agent_end", "message_end", "prompt_result", "response", "rpc_chunk", "notice"]);
-function runRecord(paths, jobId) {
-    return path.join(paths.root, "jobs", `${jobId}.run.json`);
-}
 // The start time tells a process from a later one that got its id; a zombie has none.
 function processStart(pid) {
     if (process.platform === "linux") {
@@ -2228,15 +2238,15 @@ function sameProcess(pid, start) {
 // What the host knows about the omp it last started for a checkout.
 export function runState(jobId, home = os.homedir()) {
     const paths = hostPaths(home);
-    const record = HOST_ID.test(jobId) ? readMarker(runRecord(paths, jobId)) : undefined;
+    const record = HOST_ID.test(jobId) ? readMarker(paths.run(jobId)) : undefined;
     if (!record?.token)
         return { state: "unknown" };
-    const { token, launch_id, session_id, prompt_accepted, prompt_taken, report, added, added_turn, stop_reason, error, code, forked, exit_code } = record;
+    const { token, launch_id, session_id, prompt_accepted, prompt_taken, report, added, added_turn, stop_reason, error, code, forked } = record;
     const alive = () => {
         const { owner } = lastOwner(paths, jobId);
         return owner?.token === token && ownerAlive(owner);
     };
-    return { state: record.finished ? "finished" : alive() ? "running" : "stopped", launch_id, session_id, prompt_accepted, prompt_taken, report, added, added_turn, stop_reason, error, code, forked, exit_code };
+    return { state: record.finished ? "finished" : alive() ? "running" : "stopped", launch_id, session_id, prompt_accepted, prompt_taken, report, added, added_turn, stop_reason, error, code, forked };
 }
 const TEAM_ASIDE = /^\[Team message \S+ from (?!the session that started you)/;
 function assistantText(message) {
@@ -2581,7 +2591,6 @@ function newRun(file, held, sessionId, addedTurn, stopping, end) {
         }
     };
     const ended = async (code) => {
-        record.exit_code = code;
         save();
         if (process.platform === "win32")
             held.update({ ended: fileTime() });

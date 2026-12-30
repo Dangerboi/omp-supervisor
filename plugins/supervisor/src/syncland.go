@@ -563,12 +563,6 @@ func (s *JobStore) addWarning(j *Job, warning string) {
 	j.mu.Unlock()
 }
 
-// commandRefused reports an answer to a command that asking again cannot change.
-func commandRefused(err error) bool {
-	var refused *hostError
-	return errors.As(err, &refused) && slices.Contains([]string{"env_file", "exec_failed", "invalid_request"}, refused.Code)
-}
-
 // checkSendSafe runs the checks of a launch over what a commit brings to the job's host that it
 // does not have yet: the repository's scan and size limit, without the launch's way past the
 // limit. Whatever is sent to a host goes through here.
@@ -726,8 +720,7 @@ func (s *JobStore) runCheckSteps(ctx context.Context, j *Job, st *jobSync, targe
 		var result hostCommandResult
 		var timedOut bool
 		runCtx, ran := context.WithTimeout(ctx, syncSetupLimit+syncCollectLimit)
-		again := func(err error) bool { return !permanentHostError(err) && !commandRefused(err) }
-		err = retryWhile(runCtx, j.ID+": "+step.what, again, func() (err error) {
+		err = retryHost(runCtx, j.ID, step.what, func() (err error) {
 			result, timedOut, err = runHostCommand(runCtx, j.ID, target, hostCommand{JobID: landCheckStem + j.ID, HubID: hub, Command: step.command, EnvFile: st.EnvFile}, step.what, output)
 			return err
 		})

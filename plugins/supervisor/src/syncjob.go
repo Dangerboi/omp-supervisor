@@ -573,9 +573,6 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		return nil, fmt.Errorf("cannot read this hub's id: %w", err)
 	}
 	agent := spec.Sync.agent
-	if held == nil && agent != nil && !slices.Contains(hello.Features, "agent") {
-		return nil, oldLauncher(spec.Machine, remote)
-	}
 	// Before anything of the repository is read: a host that cannot run the model gets no snapshot.
 	// A held job's host is asked when it answers.
 	var access *modelAccess
