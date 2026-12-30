@@ -47,13 +47,18 @@ func (e *syncEnv) collectLate(job *Job) *Job {
 	return e.job(out)
 }
 
+// cutOnce is collectCut for the first repair to ask: the follow-up's repairs are collected.
+func (e *syncEnv) cutOnce(rule string) string {
+	return `[ -e "$HOME/cut" ] || { : > "$HOME/cut"; ` + e.collectCut(rule) + `; }`
+}
+
 func (e *syncEnv) collectCut(rule string) string {
 	return "printf '" + rule + "' > " + shellQuote(e.host.Dir+"/cut-sync_collect")
 }
 
 func TestASilentRepairCollectedLateConfirmsNothing(t *testing.T) {
 	e, job := confirmThenConflictAgain(t, func(e *syncEnv) string {
-		return e.collectCut("connection reset") + "; exit 6"
+		return e.cutOnce("connection reset") + "; exit 6"
 	})
 	if view := syncOf(t, e.final(job)); view["error"] == nil {
 		t.Fatalf("the work was collected: %v", view)

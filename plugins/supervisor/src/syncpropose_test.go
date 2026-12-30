@@ -573,7 +573,7 @@ func TestProposalsKeysAreThePrivateFilesAlone(t *testing.T) {
 
 // The lock is the one the plugin's repo command takes too.
 func TestRepoConfigIsRewrittenUnderTheLockThePluginTakes(t *testing.T) {
-	e := newProposeEnv(t)
+	e := newLandEnv(t)
 	other := filepath.Join(t.TempDir(), "other")
 	folder := filepath.Dir(reposFile())
 	real := filepath.Join(folder, "real.json")
@@ -589,48 +589,61 @@ func TestRepoConfigIsRewrittenUnderTheLockThePluginTakes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("SUPERVISOR_REPOS_FILE", link)
-	e.proposes("", "test ! -e broken")
-	// dropped runs a landing whose proposal gives up on the lock and leaves the file as it is.
-	dropped := func(prompt string, count int) {
-		e.unverified(prompt)
-		e.decided(e.proposed(count), proposalDropped, "is held")
-		if got, _ := os.ReadFile(real); string(got) != string(data) {
-			t.Fatalf("written while the lock was held: %s", got)
-		}
-		if _, err := os.Stat(link + ".lock"); err != nil {
-			t.Fatalf("the lock was taken: %v", err)
+	write := func(path string) {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
 		}
 	}
-	age := func(by time.Duration) {
-		at := time.Now().Add(by)
-		if err := os.Chtimes(link+".lock", at, at); err != nil {
+	age := func() {
+		old := time.Now().Add(-time.Minute)
+		if err := os.Chtimes(link+".lock", old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edit := func() <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := editRepoEntry(filepath.Join(e.repo, ".git"), func(_ *configKeys, entry map[string]json.RawMessage) (bool, error) {
+				return true, setEntryKey(entry, "check", "make")
+			})
+			done <- err
+		}()
+		return done
+	}
+	// waits sees an edit leave the lock alone, then lets it pass by removing what holds it.
+	waits := func(held string) {
+		t.Helper()
+		done := edit()
+		select {
+		case err := <-done:
+			t.Fatalf("written while %s was there: %v", held, err)
+		case <-time.After(200 * time.Millisecond):
+		}
+		if err := os.Remove(held); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// A live writer's lock, dated ahead so that it cannot go stale while the hub waits.
-	if err := os.WriteFile(link+".lock", nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	age(time.Hour)
-	dropped("[write one.txt]", 1)
-
+	write(link + ".lock")
+	waits(link + ".lock")
 	// A stale lock is left alone while another writer is breaking it.
-	age(-time.Minute)
-	if err := os.WriteFile(link+".lock.break", nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	dropped("[write two.txt]", 2)
-
+	write(link + ".lock")
+	age()
+	write(link + ".lock.break")
+	waits(link + ".lock.break")
 	// A killed writer's lock is taken over.
-	if err := os.Remove(link + ".lock.break"); err != nil {
+	write(link + ".lock")
+	age()
+	if err := <-edit(); err != nil {
 		t.Fatal(err)
 	}
-	e.unverified("[write three.txt]")
-	e.decided(e.proposed(3), proposalSaved)
 	if _, err := os.Stat(link + ".lock"); !os.IsNotExist(err) {
 		t.Fatalf("the lock stays: %v", err)
 	}
+
 	if target, err := os.Readlink(link); err != nil || target != real {
 		t.Fatalf("the link: %q %v", target, err)
 	}
@@ -642,7 +655,7 @@ func TestRepoConfigIsRewrittenUnderTheLockThePluginTakes(t *testing.T) {
 	if err := json.Unmarshal(written, &entries); err != nil {
 		t.Fatal(err)
 	}
-	if command(entries[e.repo], "check") != "test ! -e broken" || entries[e.repo]["enabled"] != true || entries[other]["setup"] != "a && b" {
+	if entries[e.repo]["check"] != "make" || entries[e.repo]["enabled"] != true || entries[other]["setup"] != "a && b" {
 		t.Fatalf("written: %s", written)
 	}
 }

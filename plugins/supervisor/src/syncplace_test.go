@@ -346,23 +346,27 @@ case "$line" in *'"op":"` + op + `"'*) ` + action + ` ;; esac
 	e.write(script, strings.Replace(strings.TrimPrefix(string(data), "#!/bin/sh\n"), "exec env", wait, 1))
 }
 
-// holds makes a host wait with one op for as long as the file gate is there.
-func (e *placeEnv) holds(script, op, gate string) {
-	e.intercept(script, op, "while [ -e "+shellQuote(gate)+" ]; do sleep 0.02; done")
-}
-
 func TestBurstOfAutoLaunchesCannotOverbook(t *testing.T) {
 	e := newPlaceEnv(t)
 	e.limit(4)
 	e.addHost("zweite", map[string]any{"limits": map[string]any{"agents": 2}})
-	// The chosen host is asked about the model again before the job exists: in that time only the
-	// reservations say that the places are taken.
-	gate := filepath.Join(e.bin, "gate")
-	if err := os.WriteFile(gate, nil, 0600); err != nil {
-		t.Fatal(err)
+	// A launch asks each host about the model before it chooses, and the chosen one again before the
+	// job exists. Both are held: the first until all ten launches are asking, so that they choose
+	// together, the second while only the reservations say that the places are taken.
+	probes, chosen, asked := filepath.Join(e.bin, "probes"), filepath.Join(e.bin, "chosen"), filepath.Join(e.bin, "asked")
+	for _, gate := range []string{probes, chosen} {
+		if err := os.WriteFile(gate, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	e.holds(filepath.Join(e.host.Dir, "ssh.real"), "model_access", gate)
-	e.holds(filepath.Join(e.bin, "zweite"), "model_access", gate)
+	for _, script := range []string{filepath.Join(e.host.Dir, "ssh.real"), filepath.Join(e.bin, "zweite")} {
+		e.intercept(script, "model_access", fmt.Sprintf("gate=%s; [ -e %s ] || gate=%s; echo >> %s; while [ -e \"$gate\" ]; do sleep 0.02; done",
+			shellQuote(probes), shellQuote(probes), shellQuote(chosen), shellQuote(asked)))
+	}
+	asking := func() int {
+		data, _ := os.ReadFile(asked)
+		return strings.Count(string(data), "\n")
+	}
 
 	var burst sync.WaitGroup
 	results := make([]map[string]any, 10)
@@ -377,12 +381,13 @@ func TestBurstOfAutoLaunchesCannotOverbook(t *testing.T) {
 			answered.Add(1)
 		}()
 	}
-	// The four refusals answer while the six that hold the places wait at their hosts. Without the
-	// reservations nothing answers, and the hosts are let go after a while.
-	for deadline := time.Now().Add(20 * time.Second); answered.Load() < 4 && time.Now().Before(deadline); {
-		time.Sleep(10 * time.Millisecond)
+	e.until("every launch to ask both hosts", func() bool { return asking() == 20 })
+	if err := os.Remove(probes); err != nil {
+		t.Fatal(err)
 	}
-	if err := os.Remove(gate); err != nil {
+	// Six wait at their hosts and four are refused; a seventh asking its host is one too many.
+	e.until("the refusals", func() bool { return answered.Load() >= 4 || asking() > 26 })
+	if err := os.Remove(chosen); err != nil {
 		t.Fatal(err)
 	}
 	burst.Wait()
