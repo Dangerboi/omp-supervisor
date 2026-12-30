@@ -206,7 +206,7 @@ test("hello reports protocol 2 without starting omp", async () => {
 	const host = newHost('[ "$*" = "--version" ] && echo "omp/9.9.9" && exit 0\necho started > "$HOME/started"\n');
 	const { code, reply } = await host.op({ op: "hello", cwd: "\u0000" });
 	expect(code).toBe(0);
-	expect(reply).toMatchObject({ protocol: 2, features: ["sync", "agent"], home: host.home, omp: "omp/9.9.9" });
+	expect(reply).toMatchObject({ protocol: 2, features: ["sync", "agent", "launch_id"], home: host.home, omp: "omp/9.9.9" });
 	expect(reply.git).toMatch(/^\d/);
 	expect(fs.existsSync(path.join(host.home, "started"))).toBe(false);
 });

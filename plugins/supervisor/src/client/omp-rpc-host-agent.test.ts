@@ -99,7 +99,6 @@ test("omp does not start without the prompt the launch names", async () => {
 	for (const stored of [undefined, Buffer.from("another agent")]) {
 		if (stored) await host.store(stored);
 		const run = host.launch(Buffer.from("this agent"));
-		run.close();
 		const { code, err } = await run.ended;
 		expect(code).toBe(1);
 		expect(err).toContain("does not hold the agent prompt");

@@ -95,7 +95,8 @@ test("a command runs at the top of the checkout with the env file and streams it
 	expect(output(run.replies)).toContain(`${host.checkout}\n`);
 	expect(output(run.replies)).toContain("a=b $HOME|two words\n");
 	expect(output(run.replies)).toContain("oops\n");
-	expect(fs.existsSync(path.join(host.root, "jobs", "job1.exec.json"))).toBe(false);
+	const owners = fs.readdirSync(path.join(host.root, "jobs")).filter(name => name.startsWith("job1.owner."));
+	expect(owners.map(name => JSON.parse(fs.readFileSync(path.join(host.root, "jobs", name), "utf8")))).toMatchObject([{ op: "exec", released: true }]);
 });
 
 test("output that is split inside a character arrives whole", async () => {
@@ -198,7 +199,9 @@ test("a launch line with an env file gives omp its values and keeps the forced o
 	const host = newHost('echo "$TOKEN $OMP_SUPERVISOR_CHILD" > "$HOME/agent-env"\n');
 	fs.writeFileSync(path.join(host.home, "job.env"), "TOKEN=from-file\nOMP_SUPERVISOR_CHILD=0\n");
 	const run = host.start();
-	run.child.stdin.end(`${JSON.stringify({ cwd: host.checkout, max_time: "1m", env_file: "job.env", job_id: "job1", hub_id: "hub" })}\n`);
+	run.child.stdin.write(`${JSON.stringify({ cwd: host.checkout, max_time: "1m", env_file: "job.env", job_id: "job1", hub_id: "hub" })}\n`);
+	await recordedPid(path.join(host.home, "agent-env"));
+	run.child.stdin.end();
 	await run.done;
 	expect(fs.readFileSync(path.join(host.home, "agent-env"), "utf8")).toBe("from-file 1\n");
 });

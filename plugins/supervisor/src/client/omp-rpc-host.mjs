@@ -65,7 +65,7 @@ function ompAtLeast(binary, wanted) {
     const run = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 10000, windowsHide: true });
     const have = /^omp\/(\d+)\.(\d+)\.(\d+)/.exec(run.stdout ?? "");
     if (!have)
-        return false;
+        throw new HostError("omp_version", `The version of omp on this host cannot be read: \`${binary} --version\` ${run.error?.message || `answered ${JSON.stringify((run.stdout ?? "").slice(0, 100))} with exit ${run.status ?? run.signal}`}.`);
     for (let i = 0; i < 3; i++)
         if (Number(have[i + 1]) !== wanted[i])
             return Number(have[i + 1]) > wanted[i];
@@ -213,7 +213,8 @@ const EXTRA_REFS = "refs/supervisor-extra/";
 const SETUP_REF = `${EXTRA_REFS}setup`;
 const MAX_EXTRAS = 50;
 const GATEWAY_TOKEN_ENV = "OMP_SUPERVISOR_GATEWAY_TOKEN";
-const GATEWAY_WAIT = 120000;
+// Under the hub's wait for omp's ready frame, which is held back until the gateway is confirmed.
+const GATEWAY_WAIT = 60000;
 const HELD_BACK_EXCEPT = /"type"\s*:\s*"(extension_ui_response|set_ask_dialog)"/;
 // The extension of a job that reaches models through the hub's gateway. It is written into a file from
 // its own source, so it may use nothing but what it is passed.
@@ -345,6 +346,7 @@ function gitEnv(env = process.env) {
     return { ...clean, GIT_LFS_SKIP_SMUDGE: "1", GIT_TERMINAL_PROMPT: "0" };
 }
 function tryGit(args, extraEnv, input) {
+    holding?.beat();
     const run = spawnSync("git", [...GIT_SETTINGS, ...args], { env: { ...gitEnv(), ...extraEnv }, input, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, windowsHide: true });
     if (run.error)
         throw new HostError("git_failed", `git cannot run on this host: ${run.error.message}. Install git there and put it on PATH.`);
@@ -402,23 +404,26 @@ function makeTemp(prefix) {
     fs.mkdirSync(path.dirname(prefix), { recursive: true });
     return fs.mkdtempSync(prefix);
 }
-function renameRetrying(from, to) {
+// Windows scanners, and readers of a shared file, hold it open for a moment.
+function retrying(act, giveUp = () => false) {
     for (let attempt = 0;; attempt++) {
         try {
-            fs.renameSync(from, to);
-            return;
+            return act();
         }
         catch (error) {
-            // Windows scanners hold freshly written files open for a moment.
-            if (process.platform !== "win32" || attempt >= 20 || fs.existsSync(to) || !["EPERM", "EACCES", "EBUSY"].includes(error.code))
+            if (process.platform !== "win32" || attempt >= 20 || !["EPERM", "EACCES", "EBUSY"].includes(error.code) || giveUp())
                 throw error;
             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
         }
     }
 }
+// Without overwrite a target that exists ends the wait: another process got there first.
+function renameRetrying(from, to, overwrite = false) {
+    retrying(() => fs.renameSync(from, to), () => !overwrite && fs.existsSync(to));
+}
 function readMarker(file) {
     try {
-        return JSON.parse(fs.readFileSync(file, "utf8")) || {};
+        return JSON.parse(retrying(() => fs.readFileSync(file, "utf8"))) || {};
     }
     catch (error) {
         return error.code === "ENOENT" ? undefined : {};
@@ -428,7 +433,7 @@ function writeMarker(file, marker) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const temp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(temp, `${JSON.stringify(marker)}\n`, { mode: 0o600 });
-    fs.renameSync(temp, file);
+    renameRetrying(temp, file, true);
 }
 function symlinksWork(dir) {
     if (process.platform !== "win32")
@@ -456,11 +461,11 @@ function configureRepo(repo, symlinks) {
 function objectFormat(commit) {
     return commit.length === 64 ? ["--object-format=sha256"] : [];
 }
-function managedRepo(paths, key, base) {
+function managedRepo(paths, key, base, jobId) {
     const repo = paths.repo(key);
     if (fs.existsSync(repo))
         return repo;
-    const temp = makeTemp(path.join(path.dirname(repo), ".new."));
+    const temp = makeTemp(path.join(path.dirname(repo), `.new-${jobId}.`));
     try {
         git(["init", "-q", "--bare", ...objectFormat(base), temp]);
         configureRepo([`--git-dir=${temp}`], symlinksWork(temp));
@@ -550,8 +555,11 @@ function runOvnfs(binary, args, timeout = 60000) {
 }
 function ovnfs(binary, args, timeout) {
     const run = runOvnfs(binary, args, timeout);
-    if (run.status !== 0)
-        throw new HostError("ovnfs", `ovnfs ${args.find(arg => !arg.startsWith("-"))} failed on the host: ${run.error?.message || run.stderr.trim().slice(-500) || `exit ${run.status ?? run.signal}`}`);
+    if (run.status !== 0) {
+        const failure = new HostError("ovnfs", `ovnfs ${args.find(arg => !arg.startsWith("-"))} failed on the host: ${run.error?.message || run.stderr.trim().slice(-500) || `exit ${run.status ?? run.signal}`}`);
+        failure.unanswered = run.error?.code === "ETIMEDOUT";
+        throw failure;
+    }
     return run.stdout;
 }
 // A non-interactive ssh login often lacks the folders ovnfs is installed in.
@@ -681,8 +689,7 @@ function openOvnfsCheckout(paths, home, folder, managed, marker, branch, segment
     const copy = ownCopy(folder, home, managed, marker.base);
     const name = ovnfsName(marker.hub_id, marker.job_id);
     const record = { name, copy };
-    const building = { ...marker, kind: "ovnfs", ovnfs: record, builder: [process.pid, processStart(process.pid)] };
-    writeMarker(paths.marker(marker.job_id), building);
+    writeMarker(paths.marker(marker.job_id), { ...marker, kind: "ovnfs", ovnfs: record, building: true });
     try {
         // --rev writes the committed bytes: without it the files stay as the copy's settings converted them.
         const { id, path: dir } = JSON.parse(ovnfs(binary, ["--json", "new", "--name", name, "--rev", "HEAD", copy], 600000)).checkout;
@@ -707,12 +714,19 @@ function openOvnfsCheckout(paths, home, folder, managed, marker, branch, segment
         return done;
     }
     catch (error) {
+        let left = error.unanswered;
         try {
             removeOvnfsCheckout(home, record);
         }
-        catch (left) {
-            process.stderr.write(`The ovnfs checkout ${name} was not removed: ${left.message}\n`);
+        catch (failure) {
+            left = true;
+            process.stderr.write(`The ovnfs checkout ${name} was not removed: ${failure.message}\n`);
         }
+        // The daemon may still finish a request it did not answer, so the removal of the job looks again.
+        if (!record.id || left)
+            marker.leftover = record;
+        if (left)
+            error.message += ` The ovnfs checkout ${name} may still be on the host; it is removed with the job.`;
         writeMarker(paths.marker(marker.job_id), marker);
         throw error;
     }
@@ -751,6 +765,7 @@ function receiveCheckout(paths, home, request, bundle, bundleBytes) {
     let existing = readMarker(markerFile);
     if (existing && (existing.hub_id !== hubId || existing.repo_key !== repoKey || existing.base !== base))
         throw new HostError("job_exists", `This host already has job ${jobId} from another hub, repository or snapshot. Start a new job.`);
+    notRemoving(existing, jobId);
     const present = lstat(checkout);
     if (present && (!existing || existing.kind === "ovnfs" || !present.isDirectory()))
         throw new HostError("not_owned", `${checkout} exists and is not this job's checkout. Move it away, then start the job again.`);
@@ -764,10 +779,7 @@ function receiveCheckout(paths, home, request, bundle, bundleBytes) {
         return reply("git", checkout, existing.warnings);
     }
     if (existing?.kind === "ovnfs") {
-        const [builder, started] = existing.builder ?? [];
-        if (builder !== process.pid && sameProcess(builder, started))
-            throw new HostError("busy", `Another request is still preparing the checkout of job ${jobId} on this host.`);
-        if (!existing.builder) {
+        if (!existing.building) {
             const made = checkoutOf(paths, home, jobId, existing);
             if (made.present) {
                 ensureSubdir(made.dir, segments);
@@ -775,7 +787,7 @@ function receiveCheckout(paths, home, request, bundle, bundleBytes) {
             }
         }
         removeOvnfsCheckout(home, existing.ovnfs);
-        const { kind, ovnfs, builder: _, warnings, ...plain } = existing;
+        const { kind, ovnfs, building, warnings, ...plain } = existing;
         existing = plain;
     }
     const marker = existing || { ...expected, created: new Date().toISOString() };
@@ -783,7 +795,7 @@ function receiveCheckout(paths, home, request, bundle, bundleBytes) {
     const jobRef = `refs/jobs/${jobId}/base`;
     let made;
     try {
-        const managed = managedRepo(paths, repoKey, base);
+        const managed = managedRepo(paths, repoKey, base, jobId);
         const gitDir = `--git-dir=${managed}`;
         if (bundleBytes > 0)
             unbundle(managed, bundle, path.join(path.dirname(bundle), "objects"));
@@ -807,7 +819,7 @@ function receiveCheckout(paths, home, request, bundle, bundleBytes) {
         }
     }
     catch (error) {
-        if (!existing && !lstat(checkout)) {
+        if (!existing && !lstat(checkout) && !marker.leftover) {
             if (fs.existsSync(paths.repo(repoKey)))
                 tryGit([`--git-dir=${paths.repo(repoKey)}`, "update-ref", "-d", jobRef]);
             fs.rmSync(markerFile, { force: true });
@@ -882,12 +894,13 @@ function collectCheckout(paths, home, request, bundleFile) {
     const marker = readMarker(paths.marker(jobId));
     if (!marker || marker.hub_id !== hubId || marker.repo_key !== repoKey || marker.base !== base)
         throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} from this hub for that snapshot.`);
+    notRemoving(marker, jobId);
     const where = checkoutOf(paths, home, jobId, marker), { dir: checkout, gitDir } = where;
     const broken = () => new HostError("checkout_broken", `The checkout ${checkout} has no readable git repository or HEAD. Recover the files from that folder on the host.`);
     if (!where.present?.isDirectory() || !ownGitDir(marker, where))
         throw broken();
     const repo = checkoutRepo(checkout, gitDir);
-    // The agent is stopped by now, so a lock left in the checkout has no owner.
+    // This request holds the checkout and whatever held it before is stopped, so a lock left has no owner.
     const locks = ["index.lock", "HEAD.lock"];
     const current = tryGit([...repo, "symbolic-ref", "-q", "HEAD"]).stdout.trim();
     if (current.startsWith("refs/heads/"))
@@ -907,8 +920,10 @@ function collectCheckout(paths, home, request, bundleFile) {
     // Work that stays in the checkout however often it is collected, so the checkout has to stay.
     let onlyHere = false;
     const addArgs = [...repo, "add", "-A", "--ignore-errors"];
-    const add = tryGit(addArgs);
-    if (add.status === 1) {
+    // git only warns about a folder it cannot read, in the host's language unless told otherwise.
+    const unread = run => /could not open directory/.test(run.stderr);
+    const add = tryGit(addArgs, { LC_ALL: "C" });
+    if (add.status === 1 || add.status === 0 && unread(add)) {
         onlyHere = true;
         warnings.push(`Some files could not be committed and are only in ${checkout}: ${add.stderr.trim().slice(-1000)}`);
     }
@@ -950,8 +965,8 @@ function collectCheckout(paths, home, request, bundleFile) {
     for (const { dir } of worktrees) {
         if (!lstat(dir))
             continue;
-        const status = tryGit(["-C", dir, "status", "--porcelain"]);
-        if (status.status !== 0 || status.stdout) {
+        const status = tryGit(["-C", dir, "status", "--porcelain", "--untracked-files=normal"], { LC_ALL: "C" });
+        if (status.status !== 0 || status.stdout || unread(status)) {
             onlyHere = true;
             warnings.push(`The worktree ${dir.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ")} that the agent added has uncommitted files: they are not in the result and are only there.`);
         }
@@ -961,6 +976,9 @@ function collectCheckout(paths, home, request, bundleFile) {
         if (entry.startsWith("160000 ") && lstat(path.join(checkout, entry.slice(entry.indexOf("\t") + 1), ".git")))
             onlyHere = true;
     const found = extraCommits(repo, gitDir, worktrees, commit, base, setup);
+    // Commits that add up to nothing are no result, and nothing else would bring them back.
+    if (!changed && git([...repo, "rev-list", "--count", commit, `^${base}`, ...setup ? [`^${setup}`] : []]) !== "0")
+        found.unshift({ id: commit, subject: git([...repo, "log", "-1", "--no-show-signature", "--format=%s", commit]) });
     const extras = found.slice(0, MAX_EXTRAS).map(({ id }) => id);
     if (found.length)
         warnings.push(extraWarning(found, checkout));
@@ -995,18 +1013,6 @@ function ownedJob(paths, request) {
         throw new HostError("unknown_checkout", `This host has no checkout of job ${jobId} from this hub.`);
     return jobId;
 }
-// Whether an omp, setup or check command of the checkout is still running.
-function aliveIn(paths, jobId) {
-    if (runAlive(readMarker(runRecord(paths, jobId))))
-        return true;
-    const exec = readMarker(execRecord(paths, jobId));
-    const command = `${EXEC_MARKER}=${exec?.token}`;
-    if (!MARKER_ENTRY.test(command))
-        return false;
-    if (sameProcess(exec.launcher, exec.launcher_start))
-        return true;
-    return process.platform === "win32" ? windowsTree([[exec.child, exec.child_start]]).length > 0 : markedProcesses(command).length > 0;
-}
 // The bytes of the files below dir; links are counted, not followed.
 function treeBytes(dir) {
     let total = 0;
@@ -1030,7 +1036,7 @@ function treeBytes(dir) {
     }
     return total;
 }
-// The markers of this host's checkouts; the run and exec records beside them have a dot in their name.
+// The markers of this host's checkouts; the other records beside them have a dot in their name.
 function markers(paths) {
     let names;
     try {
@@ -1046,51 +1052,98 @@ function markers(paths) {
 }
 function listCheckouts(paths, request) {
     const hubId = checkId(request, "hub_id");
+    let listed;
+    const processes = () => listed ??= process.platform === "win32" ? processRows() : processTable();
     const checkouts = markers(paths).filter(({ marker }) => marker?.hub_id === hubId).map(({ jobId, marker }) => {
-        const checkout = paths.checkout(jobId);
-        // An ovnfs checkout is elsewhere and shares its files with the host's copy, so it counts as nothing.
-        const bytes = lstat(checkout)?.isDirectory() ? treeBytes(checkout) : 0;
-        return {
+        const row = {
             job_id: jobId, repo_key: marker.repo_key, created: marker.created, kind: marker.kind ?? "git",
-            bytes, running: aliveIn(paths, jobId),
+            running: ownerAlive(lastOwner(paths, jobId).owner, processes),
         };
+        if (request.sizes !== false) {
+            const checkout = marker.removing ? path.join(paths.checkouts, marker.removing) : paths.checkout(jobId);
+            // An ovnfs checkout is elsewhere and shares its files with the host's copy, so it is not measured.
+            row.bytes = marker.kind === "ovnfs" ? null : lstat(checkout)?.isDirectory() ? treeBytes(checkout) : 0;
+        }
+        return row;
     });
     return { type: "sync_list", checkouts };
 }
-function removeCheckout(paths, home, request) {
+function notRemoving(marker, jobId) {
+    if (marker?.removing)
+        throw new HostError("checkout_removed", `The removal of the checkout of job ${jobId} has begun on this host.`);
+}
+// Removes the entries of dir that start with one of the prefixes.
+function removeEntries(dir, ...prefixes) {
+    let names;
+    try {
+        names = fs.readdirSync(dir);
+    }
+    catch (error) {
+        if (error.code === "ENOENT")
+            return;
+        throw error;
+    }
+    for (const name of names)
+        if (prefixes.some(prefix => name.startsWith(prefix)))
+            removeTree(path.join(dir, name));
+}
+async function removeCheckout(paths, home, request) {
     const jobId = checkId(request, "job_id"), hubId = checkId(request, "hub_id");
     const markerFile = paths.marker(jobId), checkout = paths.checkout(jobId);
-    const marker = readMarker(markerFile), present = lstat(checkout);
-    if (!marker && !present)
+    const known = () => ({ marker: readMarker(markerFile), present: lstat(checkout) });
+    // A transfer that has not written its marker yet holds the checkout already.
+    const { owner } = lastOwner(paths, jobId);
+    let { marker, present } = known();
+    if (!marker && !present && (!owner || owner.released))
         return { type: "sync_remove", removed: false };
-    if (!marker || marker.hub_id !== hubId)
+    if (marker ? marker.hub_id !== hubId : owner?.hub_id !== hubId)
         throw new HostError("not_owned", `Job ${jobId} on this host does not belong to this hub, so nothing was removed.`);
+    await takeCheckout(paths, jobId, "remove", { hub_id: hubId }, { stops: ["receive"], keep: ["run", "exec"] });
+    ({ marker, present } = known());
     if (present && !present.isDirectory())
         throw new HostError("not_owned", `${checkout} is not a folder, so nothing was removed. Check it and delete it by hand.`);
-    if (aliveIn(paths, jobId))
-        throw new HostError("busy", `Something is still running in the checkout of job ${jobId}, so nothing was removed.`);
-    if (marker.kind === "ovnfs")
+    if (present && !marker)
+        throw new HostError("not_owned", `${checkout} has no record of this hub, so nothing was removed.`);
+    // The folder moves aside first, so that no half-removed checkout is ever taken for the job's work.
+    const begun = marker && !marker.removing;
+    if (begun) {
+        marker.removing = `.gone-${jobId}.${randomBytes(4).toString("hex")}`;
+        writeMarker(markerFile, marker);
+    }
+    if (present) {
+        const gone = path.join(paths.checkouts, marker.removing);
+        try {
+            renameRetrying(checkout, lstat(gone) ? `${gone}.again` : gone);
+        }
+        catch (error) {
+            // Windows renames no folder that a process works in.
+            if (begun) {
+                delete marker.removing;
+                writeMarker(markerFile, marker);
+            }
+            throw new HostError("busy", `The checkout of job ${jobId} cannot be moved aside, so nothing was removed: ${error.message}`);
+        }
+    }
+    if (marker?.kind === "ovnfs")
         removeOvnfsCheckout(home, marker.ovnfs);
-    removeTree(checkout);
+    if (marker?.leftover)
+        removeOvnfsCheckout(home, marker.leftover);
+    removeEntries(paths.checkouts, `.new-${jobId}.`, `.gone-${jobId}.`);
+    removeEntries(paths.tmp, `receive-${jobId}.`, `collect-${jobId}.`, `prompt-${jobId}.`);
+    removeEntries(path.join(paths.root, "repos"), `.new-${jobId}.`);
     removeTree(launchDir(paths, jobId));
-    if (fs.existsSync(paths.checkouts))
-        for (const name of fs.readdirSync(paths.checkouts))
-            if (name.startsWith(`.new-${jobId}.`))
-                removeTree(path.join(paths.checkouts, name));
-    if (HOST_ID.test(marker.repo_key) && fs.existsSync(paths.repo(marker.repo_key))) {
+    if (marker && HOST_ID.test(marker.repo_key) && fs.existsSync(paths.repo(marker.repo_key))) {
         const gitDir = `--git-dir=${paths.repo(marker.repo_key)}`;
         for (const ref of git([gitDir, "for-each-ref", "--format=%(refname)", `refs/jobs/${jobId}/`]).split("\n").filter(Boolean))
             git([gitDir, "update-ref", "-d", ref]);
     }
     fs.rmSync(markerFile, { force: true });
-    fs.rmSync(execRecord(paths, jobId), { force: true });
-    fs.rmSync(runRecord(paths, jobId), { force: true });
-    fs.rmSync(promptRecord(paths, jobId), { force: true });
+    removeEntries(path.join(paths.root, "jobs"), `${jobId}.`);
     // A marker is written before the managed copy is used, so another job of this repository shows here.
     // One whose marker cannot be read may be such a job.
-    if (!request.keep_repo && HOST_ID.test(marker.repo_key) && markers(paths).every(other => other.marker?.repo_key && other.marker.repo_key !== marker.repo_key))
+    if (marker && !request.keep_repo && HOST_ID.test(marker.repo_key) && markers(paths).every(other => other.marker?.repo_key && other.marker.repo_key !== marker.repo_key))
         removeTree(paths.repo(marker.repo_key));
-    return { type: "sync_remove", removed: true };
+    return { type: "sync_remove", removed: Boolean(marker) };
 }
 function send(data) {
     return new Promise((resolve, reject) => process.stdout.write(data, error => error ? reject(error) : resolve()));
@@ -1119,7 +1172,7 @@ const SYNC_OPS = {
             return run.status === 0 ? run.stdout.trim().split("\n")[0].trim() : "";
         };
         await sendReply({
-            type: "hello", protocol: HOST_PROTOCOL, features: ["sync", "agent"], platform: process.platform, arch: process.arch, home,
+            type: "hello", protocol: HOST_PROTOCOL, features: ["sync", "agent", "launch_id"], platform: process.platform, arch: process.arch, home,
             omp: version(binary, ["--version"]), git: version("git", ["--version"], gitEnv()).replace(/^git version /, ""), node: process.versions.node,
         });
     },
@@ -1129,34 +1182,54 @@ const SYNC_OPS = {
         await sendReply({ type: "sync_have", commits: [...new Set(commits)] });
     },
     async sync_receive(request, { home, paths, header }) {
-        const temp = makeTemp(path.join(paths.tmp, "receive-"));
-        let reply;
+        let jobId = "", held, refusal;
         try {
+            jobId = checkId(request, "job_id");
+            held = await takeCheckout(paths, jobId, "receive", { hub_id: checkId(request, "hub_id") });
+        }
+        catch (error) {
+            refusal = error;
+        }
+        let temp, reply;
+        try {
+            temp = makeTemp(path.join(paths.tmp, `receive-${jobId}.`));
             // Read everything before refusing anything, so the hub gets the reply instead of a broken pipe.
             const bundle = path.join(temp, "in.bundle");
-            reply = receiveCheckout(paths, home, request, bundle, await spoolStdin(bundle, header));
+            const bytes = await spoolStdin(bundle, header);
+            if (refusal)
+                throw refusal;
+            reply = receiveCheckout(paths, home, request, bundle, bytes);
         }
         finally {
-            removeTree(temp);
+            held?.release();
+            if (temp)
+                removeTree(temp);
         }
         await sendReply(reply);
     },
     async sync_collect(request, { home, paths }) {
-        const temp = makeTemp(path.join(paths.tmp, "collect-"));
+        const jobId = ownedJob(paths, request);
+        const held = await takeCheckout(paths, jobId, "collect", { hub_id: request.hub_id });
+        let temp;
         try {
+            temp = makeTemp(path.join(paths.tmp, `collect-${jobId}.`));
             const bundle = path.join(temp, "out.bundle");
             const reply = collectCheckout(paths, home, request, bundle);
+            // The bundle is all that is left to send, so the checkout is free while a slow hub reads it.
+            held.release();
             await sendReply(reply);
             if (reply.bytes > 0)
                 for await (const chunk of fs.createReadStream(bundle))
                     await send(chunk);
         }
         finally {
-            removeTree(temp);
+            held.release();
+            if (temp)
+                removeTree(temp);
         }
     },
     async agent_prompt(request, { paths, header }) {
-        const temp = makeTemp(path.join(paths.tmp, "prompt-"));
+        const temp = makeTemp(path.join(paths.tmp, `prompt-${HOST_ID.test(request.job_id) ? request.job_id : ""}.`));
         try {
             const file = path.join(temp, "prompt");
             // Read everything before refusing anything, as sync_receive does.
@@ -1167,7 +1240,7 @@ const SYNC_OPS = {
             if (bytes !== request.bytes)
                 throw new HostError("invalid_request", `The agent prompt arrived with ${bytes} of ${request.bytes} bytes.`);
             fs.chmodSync(file, 0o600);
-            renameRetrying(file, promptRecord(paths, jobId));
+            renameRetrying(file, promptRecord(paths, jobId), true);
         }
         finally {
             removeTree(temp);
@@ -1178,7 +1251,7 @@ const SYNC_OPS = {
         await sendReply(listCheckouts(paths, request));
     },
     async sync_remove(request, { home, paths }) {
-        await sendReply(removeCheckout(paths, home, request));
+        await sendReply(await removeCheckout(paths, home, request));
     },
     async exec(request, context) {
         await runExec(request, context);
@@ -1187,7 +1260,8 @@ const SYNC_OPS = {
         const jobId = ownedJob(paths, request), id = request.session_id;
         if (id !== undefined && (typeof id !== "string" || !SESSION_ID.test(id)))
             throw new HostError("invalid_request", "Invalid session_id");
-        const facts = id ? sessionFacts(binary, home, id, runAlive(readMarker(runRecord(paths, jobId)))) : {};
+        const { owner } = lastOwner(paths, jobId);
+        const facts = id ? sessionFacts(binary, home, id, owner?.op === "run" && ownerAlive(owner)) : {};
         await sendReply({ type: "job_state", ...runState(jobId, home), ...facts });
     },
     async model_access(request, { binary }) {
@@ -1201,11 +1275,18 @@ const SYNC_OPS = {
         await sendReply({ type: "model_access", available: asked.filter(model => listed.has(model)) });
     },
     async job_stop(request, { paths }) {
-        const jobId = ownedJob(paths, request);
-        const record = readMarker(runRecord(paths, jobId));
-        const stopped = !record || await stopRun(record);
-        // A setup or check command whose launcher died is left over too.
-        await stopEarlierExec(execRecord(paths, jobId));
+        const jobId = ownedJob(paths, request), launch = request.launch_id;
+        if (launch !== undefined && (typeof launch !== "string" || !HOST_ID.test(launch)))
+            throw new HostError("invalid_request", "Invalid launch_id");
+        const { generation, owner } = lastOwner(paths, jobId);
+        let stopped = true;
+        // Setup runs before the first launch only, so a command is older than a named run when there is none.
+        if (owner && !owner.released && (owner.op === "run" && (launch === undefined || owner.launch_id === launch)
+            || owner.op === "exec" && (launch === undefined || !readMarker(runRecord(paths, jobId))))) {
+            stopped = await stopOwner(owner);
+            if (stopped)
+                writeMarker(ownerFile(paths, jobId, generation), { ...owner, released: true });
+        }
         await sendReply({ type: "job_stop", stopped });
     },
 };
@@ -1257,8 +1338,9 @@ export async function runHost() {
     const home = os.homedir();
     const binary = process.env.OMP_BIN || (process.platform === "win32"
         ? path.join(home, "AppData", "Local", "omp", "omp.exe") : path.join(home, ".local", "bin", "omp"));
-    let lines, child, run, deadline, killTimer, closing = false, timedOut = false;
+    let lines, child, run, held, deadline, killTimer, closing = false, timedOut = false;
     let gate, gateFailed = false;
+    const early = [];
     const stop = () => {
         if (closing)
             return;
@@ -1297,8 +1379,12 @@ export async function runHost() {
         }
     };
     const forward = line => {
-        if (closing || !child)
+        if (closing)
             return;
+        if (!child) {
+            early.push(line);
+            return;
+        }
         if (Buffer.byteLength(line) > 16 * 1024 * 1024) {
             process.stderr.write("RPC frame exceeds limit\n");
             stop();
@@ -1315,18 +1401,31 @@ export async function runHost() {
             clearInterval(gate.poll);
         gate = undefined;
     };
+    // omp's ready frame waits too: the hub's first requests have short limits.
+    const screen = bytes => {
+        if (!gate)
+            return bytes;
+        const passed = [];
+        for (let from = 0, at; from < bytes.length; from = at) {
+            at = bytes.indexOf(10, from) + 1 || bytes.length;
+            const line = bytes.subarray(from, at);
+            (line.toString("latin1", 0, 15) === '{"type":"ready"' ? gate.ready : passed).push(line);
+        }
+        return passed.length === 1 ? passed[0] : Buffer.concat(passed);
+    };
     const openGate = (confirmed, secret) => {
         const giveUp = Date.now() + (Number(process.env.OMP_SUPERVISOR_GATEWAY_WAIT_MS) || GATEWAY_WAIT);
-        gate = { held: [] };
+        gate = { held: [], ready: [] };
         gate.poll = setInterval(() => {
             const outcome = readOptional(confirmed);
             if (!outcome && Date.now() < giveUp)
                 return;
-            const { held } = gate;
+            const { held: waiting, ready } = gate;
             closeGate();
             if (outcome === "routed") {
+                ready.forEach(run.pass);
                 if (!closing)
-                    held.forEach(deliver);
+                    waiting.forEach(deliver);
                 return;
             }
             gateFailed = true;
@@ -1371,6 +1470,31 @@ export async function runHost() {
         }
         else {
             const options = launchOptions(input);
+            // A connection can drop while this launcher is still getting ready, so the input is read from here on.
+            const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+            if (input.job_id !== undefined) {
+                if (header.ended) {
+                    stop();
+                    return;
+                }
+                const paths = hostPaths(home), jobId = ownedJob(paths, input), launch = input.launch_id;
+                if (launch !== undefined && (typeof launch !== "string" || !HOST_ID.test(launch)))
+                    throw new HostError("invalid_request", "Invalid launch_id");
+                if (header.rest.length)
+                    process.stdin.unshift(header.rest);
+                lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+                lines.on("line", forward);
+                process.stdin.on("end", stop);
+                await settle();
+                if (closing)
+                    return;
+                notRemoving(readMarker(paths.marker(jobId)), jobId);
+                // A connection lost unnoticed leaves the earlier omp on this session.
+                held = await takeCheckout(paths, jobId, "run", { hub_id: input.hub_id, launch_id: launch }, { stops: ["run", "exec", "collect"] });
+                // The record is there before anything slow, so that a later launch or a question finds this one.
+                run = newRun(runRecord(paths, jobId), held, input.session_id || "", () => closing, stop);
+                process.on("SIGHUP", stop);
+            }
             if (options.args.includes("--parent-session-id") && !supportsParentSessionId(binary)) {
                 process.stderr.write("OMP does not accept --parent-session-id; launching without session lineage\n");
                 options.args = withoutParentSessionId(options.args);
@@ -1378,6 +1502,8 @@ export async function runHost() {
             const at = options.args.indexOf("--session-id");
             if (at >= 0 && !ompAtLeast(binary, [19, 4, 2]))
                 options.args.splice(at, 2);
+            else if (at >= 0)
+                run?.picked(input.session_id_new);
             // An ovnfs checkout is only there while ovnfs serves it, which a restart of the host ends.
             if (input.job_id !== undefined) {
                 const paths = hostPaths(home), jobId = checkId(input, "job_id");
@@ -1394,17 +1520,7 @@ export async function runHost() {
                 throw new Error("An agent needs a job_id");
             let jobDir = "", routing, promptFile;
             if (input.job_id !== undefined) {
-                const paths = hostPaths(home);
-                const record = runRecord(paths, ownedJob(paths, input));
-                const earlier = readMarker(record);
-                // A connection lost unnoticed leaves the earlier omp on this session.
-                if (earlier && !await stopRun(earlier))
-                    throw new HostError("busy", "An earlier omp of this job is still running on the host and did not stop.");
-                if (closing)
-                    return;
-                run = newRun(record, input.session_id || (options.args.includes("--session-id") ? input.session_id_new : ""), () => closing);
-                process.on("SIGHUP", stop);
-                jobDir = launchDir(paths, input.job_id);
+                jobDir = launchDir(hostPaths(home), input.job_id);
                 removeTree(jobDir);
             }
             let overlayDir = "";
@@ -1433,8 +1549,16 @@ export async function runHost() {
                 options.args = [`--config=${overlay}`, ...options.args];
             }
             const env = childEnv({ ...process.env, ...envFileValues(input.env_file, home) });
-            if (run)
+            if (run) {
                 env[RUN_MARKER] = run.token;
+                await settle();
+                if (closing) {
+                    held.release();
+                    return;
+                }
+                if (!held.owns())
+                    throw new HostError("busy", "A later request took the checkout over, so omp was not started.");
+            }
             if (gateway)
                 env[GATEWAY_TOKEN_ENV] = gateway.token;
             child = spawn(binary, options.args, { cwd: options.cwd, env, stdio: ["pipe", "pipe", run ? "pipe" : "inherit"], detached: process.platform !== "win32", windowsHide: true });
@@ -1442,16 +1566,18 @@ export async function runHost() {
             child.stdout?.on("error", () => { });
             child.stderr?.on("error", () => { });
             if (run)
-                run.attach(child, gateway?.token);
+                run.attach(child, gateway?.token, screen);
             else
                 child.stdout.pipe(process.stdout);
             if (routing)
                 openGate(routing.confirmed, gateway.token);
-            child.on("error", error => { process.stderr.write(`OMP launch failed: ${error.message}${process.platform === "win32" && options.cwd.length >= 248 ? `. Windows cannot start a process in a folder with a path of ${options.cwd.length} characters; start the job from a folder higher up.` : ""}\n`); process.exitCode = 1; lines?.close(); process.stdin.destroy(); clearTimeout(deadline); closeGate(); });
+            child.on("error", error => { process.stderr.write(`OMP launch failed: ${error.message}${process.platform === "win32" && options.cwd.length >= 248 ? `. Windows cannot start a process in a folder with a path of ${options.cwd.length} characters; start the job from a folder higher up.` : ""}\n`); process.exitCode = 1; lines?.close(); process.stdin.destroy(); clearTimeout(deadline); closeGate(); held?.release(); });
             child.on("exit", code => { clearTimeout(deadline); clearTimeout(killTimer); closeGate(); lines?.close(); process.stdin.destroy(); process.exitCode = timedOut ? 124 : gateFailed ? 1 : code ?? 1; run?.ended(process.exitCode); });
             child.stdin.on("error", stop);
             deadline = setTimeout(() => { timedOut = true; process.stderr.write("Remote agent deadline exceeded\n"); stop(); }, options.timeout);
-            if (!header.ended) {
+            if (lines)
+                early.splice(0).forEach(forward);
+            else if (!header.ended) {
                 if (header.rest.length)
                     process.stdin.unshift(header.rest);
                 lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -1461,8 +1587,13 @@ export async function runHost() {
         }
     }
     catch (error) {
-        process.stderr.write(`Remote launch rejected: ${error.message}\n`);
-        process.exitCode = 1;
+        held?.release();
+        const busy = error.code === "busy";
+        if (busy)
+            process.stdout.write(`${JSON.stringify({ type: "error", op: "launch", code: "busy", message: error.message })}\n`);
+        process.stderr.write(`Remote launch rejected: ${busy ? "busy: " : ""}${error.message}\n`);
+        // A launch that only has to be tried again is told apart from omp's own exit codes.
+        process.exitCode = busy ? 75 : 1;
         lines?.close();
         process.stdin.destroy();
     }
@@ -1554,11 +1685,13 @@ async function killTree(root) {
 }
 const EXEC_MARKER = "OMP_SUPERVISOR_EXEC";
 const MARKER_ENTRY = /^[A-Za-z_][A-Za-z0-9_]*=[0-9a-f]{32}$/;
-// The processes of this user whose environment holds exactly this NAME=token entry, this one excluded.
-function markedProcesses(entry) {
-    const pids = [];
+// The processes of this user with a way to ask whether one's environment holds a NAME=token entry.
+// Windows shows no environment.
+function processTable() {
+    if (process.platform === "win32")
+        return [];
     if (process.platform === "linux") {
-        const wanted = Buffer.from(`\0${entry}\0`);
+        const table = [];
         for (const name of fs.readdirSync("/proc")) {
             if (!/^\d+$/.test(name))
                 continue;
@@ -1569,21 +1702,25 @@ function markedProcesses(entry) {
             catch {
                 continue;
             }
-            if (environ.includes(wanted) || environ.subarray(0, wanted.length - 1).equals(wanted.subarray(1)))
-                pids.push(Number(name));
+            table.push({ pid: Number(name), has: entry => {
+                    const wanted = Buffer.from(`\0${entry}\0`);
+                    return environ.includes(wanted) || environ.subarray(0, wanted.length - 1).equals(wanted.subarray(1));
+                } });
         }
+        return table;
     }
-    else {
-        const run = spawnSync("ps", ["-Eww", "-A", "-o", "pid=,command="], { encoding: "utf8", timeout: 10000, maxBuffer: 64 * 1024 * 1024 });
-        if (run.status !== 0)
-            return pids;
-        for (const line of run.stdout.split("\n")) {
-            const words = line.trim().split(/\s+/);
-            if (words.indexOf(entry, 1) > 0)
-                pids.push(Number(words[0]));
-        }
-    }
-    return pids.filter(pid => pid > 1 && pid !== process.pid);
+    const run = spawnSync("ps", ["-Eww", "-A", "-o", "pid=,command="], { encoding: "utf8", timeout: 10000, maxBuffer: 64 * 1024 * 1024 });
+    // An empty list would read as "nothing is running".
+    if (run.status !== 0)
+        throw new HostError("host_error", "The processes of this host cannot be listed.");
+    return run.stdout.split("\n").map(line => {
+        const words = line.trim().split(/\s+/);
+        return { pid: Number(words[0]), has: entry => words.indexOf(entry, 1) > 0 };
+    });
+}
+// The processes that carry the entry, this one excluded.
+function markedProcesses(entry, table = processTable()) {
+    return table.filter(({ pid, has }) => pid > 1 && pid !== process.pid && has(entry)).map(({ pid }) => pid);
 }
 // Ends every process that carries the entry, wherever it moved in the process tree: SIGTERM, then
 // SIGKILL after 2 seconds. It reports whether none is left. Windows shows no environment to scan.
@@ -1610,45 +1747,30 @@ export async function stopMarked(entry) {
     }
     return !markedProcesses(entry).length;
 }
-function execRecord(paths, jobId) {
-    return path.join(paths.root, "jobs", `${jobId}.exec.json`);
-}
-// After a dropped connection the earlier command can still be running in this checkout, with or
-// without the launcher that started it.
-async function stopEarlierExec(record) {
-    const { token, child, child_start: childStart } = readMarker(record) ?? {};
-    if (typeof token !== "string")
-        return;
-    const entry = `${EXEC_MARKER}=${token}`;
-    if (!MARKER_ENTRY.test(entry))
-        return;
-    if (process.platform === "win32" ? !await killWindowsTree([[child, childStart]]) : !await stopMarked(entry))
-        throw new HostError("busy", "An earlier setup or check command of this job is still running on the host and did not stop.");
-}
 // Windows shows no environment, but keeps a process's parent id after the parent is gone: the tree
 // below a root is found by those ids. A child is never older than its parent, which tells it from the
-// child of an earlier process with that id. A process whose parent is gone and was not a root itself
-// cannot be found. roots are [pid, start time] pairs.
-function windowsTree(roots) {
-    const run = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-        "Get-CimInstance Win32_Process | ForEach-Object { if ($_.CreationDate) { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToFileTimeUtc())\" } }"], { encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
-    if (run.status !== 0)
-        throw new HostError("host_error", "The processes of this host cannot be listed, so none was stopped.");
-    const rows = run.stdout.split("\n").filter(Boolean).map(line => {
-        const [pid, parent, start] = line.trim().split(" ");
-        return { pid: Number(pid), parent: Number(parent), start: BigInt(start) };
-    });
+// child of an earlier process with that id. Ids are reused, so below a root that is gone only what
+// started before the root was last known to run is its own. A process whose parent is gone and was not
+// a root itself cannot be found. roots are [pid, start time, last known running] triples.
+export function treeBelow(rows, roots) {
     const found = new Map(), queue = [];
-    for (const [pid, start] of roots) {
+    for (const [pid, start, end] of roots) {
         if (!Number.isSafeInteger(pid) || pid <= 4 || !/^\d+$/.test(start ?? ""))
             continue;
         const live = rows.find(row => row.pid === pid);
         // The listing's times are cut to microseconds.
         const same = live && live.start / 10n === BigInt(start) / 10n;
+        let before;
         if (same)
             found.set(pid, live);
-        // A later process with this id ends the root's own children.
-        queue.push({ pid, after: BigInt(start) / 10n * 10n, before: live && !same ? live.start : undefined });
+        else {
+            if (!/^\d+$/.test(end ?? ""))
+                continue;
+            before = BigInt(end) + 1n;
+            if (live && live.start < before)
+                before = live.start;
+        }
+        queue.push({ pid, after: BigInt(start) / 10n * 10n, before });
     }
     for (const { pid, after, before } of queue)
         for (const row of rows)
@@ -1658,9 +1780,19 @@ function windowsTree(roots) {
             }
     return [...found.keys()];
 }
+function processRows() {
+    const run = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        "Get-CimInstance Win32_Process | ForEach-Object { if ($_.CreationDate) { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToFileTimeUtc())\" } }"], { encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+    if (run.status !== 0)
+        throw new HostError("host_error", "The processes of this host cannot be listed, so none was stopped.");
+    return run.stdout.split("\n").filter(line => line.trim()).map(line => {
+        const [pid, parent, start] = line.trim().split(" ");
+        return { pid: Number(pid), parent: Number(parent), start: BigInt(start) };
+    });
+}
 async function killWindowsTree(roots) {
     for (let attempt = 0; attempt < 5; attempt++) {
-        const pids = windowsTree(roots);
+        const pids = treeBelow(processRows(), roots);
         if (!pids.length)
             return true;
         for (const pid of pids)
@@ -1670,7 +1802,172 @@ async function killWindowsTree(roots) {
             catch { }
         await new Promise(resolve => setTimeout(resolve, 200));
     }
-    return !windowsTree(roots).length;
+    return !treeBelow(processRows(), roots).length;
+}
+// Now, as the Windows file time that process start times are given in.
+function fileTime() {
+    return String((BigInt(Date.now()) + 11644473600000n) * 10000n);
+}
+// One worker holds a checkout at a time: a run, a setup or check command, a transfer, a collection or a
+// removal. Its record is jobs/<job>.owner.<n>.json; the highest n counts, and creating the next one is
+// what takes the checkout, so that of two requests only one gets it. pid and start are the launcher,
+// child and child_start what it runs, entry the NAME=token its processes carry in their environment.
+const OWN_MARKER = "OMP_SUPERVISOR_OWN";
+const BEAT = 5000;
+// How long after its last beat, in file time, a launcher that is gone may still have started a process.
+const BEAT_SLACK = 150_000_000n;
+let holding;
+function ownerFile(paths, jobId, generation) {
+    return path.join(paths.root, "jobs", `${jobId}.owner.${generation}.json`);
+}
+function ownerGenerations(paths, jobId) {
+    let names;
+    try {
+        names = fs.readdirSync(path.join(paths.root, "jobs"));
+    }
+    catch (error) {
+        if (error.code === "ENOENT")
+            return [];
+        throw error;
+    }
+    const prefix = `${jobId}.owner.`;
+    return names.filter(name => name.startsWith(prefix) && name.endsWith(".json")).map(name => Number(name.slice(prefix.length, -5))).filter(Number.isSafeInteger);
+}
+function lastOwner(paths, jobId) {
+    for (;;) {
+        const generation = Math.max(0, ...ownerGenerations(paths, jobId));
+        const owner = generation ? readMarker(ownerFile(paths, jobId, generation)) : undefined;
+        if (!generation || owner)
+            return { generation, owner };
+    }
+}
+function ownerRoots(owner) {
+    const end = owner.ended ?? (/^\d+$/.test(owner.seen ?? "") ? String(BigInt(owner.seen) + BEAT_SLACK) : undefined);
+    return [[owner.pid, owner.start, end], [owner.child, owner.child_start, end]];
+}
+// Whether anything of the owner still runs. processes answers the table of processes, listed once.
+function ownerAlive(owner, processes) {
+    if (!owner || owner.released)
+        return false;
+    if (process.platform === "win32")
+        return treeBelow(processes?.() ?? processRows(), ownerRoots(owner)).length > 0;
+    return sameProcess(owner.pid, owner.start) || sameProcess(owner.child, owner.child_start)
+        || MARKER_ENTRY.test(owner.entry) && markedProcesses(owner.entry, processes?.()).length > 0;
+}
+// Ends an owner's launcher and everything it started, and reports whether nothing of them is left.
+async function stopOwner(owner) {
+    // Windows has no signal the launcher could catch.
+    if (process.platform === "win32")
+        return await killWindowsTree(ownerRoots(owner));
+    const launcher = () => sameProcess(owner.pid, owner.start);
+    const child = () => sameProcess(owner.child, owner.child_start);
+    const left = async (milliseconds) => {
+        for (let waited = 0; waited < milliseconds && launcher(); waited += 100)
+            await new Promise(resolve => setTimeout(resolve, 100));
+        return launcher();
+    };
+    const signal = name => {
+        try {
+            process.kill(owner.pid, name);
+        }
+        catch { }
+    };
+    // A run and a command end what they started when asked to; the other workers have only git below them.
+    if (launcher()) {
+        signal(owner.op === "run" || owner.op === "exec" ? "SIGTERM" : "SIGKILL");
+        if (await left(8000))
+            signal("SIGKILL");
+    }
+    if (child())
+        await killTree(owner.child);
+    const unmarked = !MARKER_ENTRY.test(owner.entry) || await stopMarked(owner.entry);
+    return unmarked && !await left(2000) && !child();
+}
+// Takes the checkout for this process. An earlier owner that is gone has what it left stopped; a running
+// one is stopped when its operation is in stops, else the request is refused as busy. Nothing left over of
+// an operation in keep is stopped.
+async function takeCheckout(paths, jobId, op, details, { stops = [], keep = [] } = {}) {
+    const start = processStart(process.pid);
+    if (!start)
+        throw new HostError("host_error", "This host cannot tell when the launcher started, so nothing could stop it later.");
+    const token = randomBytes(16).toString("hex");
+    const entry = `${op === "run" ? RUN_MARKER : op === "exec" ? EXEC_MARKER : OWN_MARKER}=${token}`;
+    const busy = owner => new HostError("busy", `The checkout of job ${jobId} is in use on this host by a request (${owner.op}) that still runs.`);
+    for (let attempt = 0; attempt < 5; attempt++) {
+        const { generation, owner } = lastOwner(paths, jobId);
+        if (owner && !owner.released) {
+            const running = sameProcess(owner.pid, owner.start);
+            if (running ? !stops.includes(owner.op) : keep.includes(owner.op) && ownerAlive(owner))
+                throw busy(owner);
+            if (!await stopOwner(owner))
+                throw busy(owner);
+        }
+        const record = { ...details, op, token, entry, pid: process.pid, start, seen: fileTime() };
+        const file = ownerFile(paths, jobId, generation + 1), temp = `${file}.${process.pid}.tmp`;
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(temp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+        try {
+            fs.linkSync(temp, file);
+        }
+        catch (error) {
+            if (error.code !== "EEXIST")
+                throw error;
+            continue;
+        }
+        finally {
+            fs.rmSync(temp, { force: true });
+        }
+        for (const earlier of ownerGenerations(paths, jobId))
+            if (earlier <= generation)
+                fs.rmSync(ownerFile(paths, jobId, earlier), { force: true });
+        // git's processes inherit it, so that they are found when this launcher is killed.
+        if (op !== "run" && op !== "exec")
+            process.env[OWN_MARKER] = token;
+        let beaten = Date.now(), timer;
+        const update = fields => {
+            Object.assign(record, fields);
+            try {
+                writeMarker(file, record);
+            }
+            catch (error) {
+                process.stderr.write(`Owner record not written: ${error.message}\n`);
+            }
+        };
+        const held = {
+            token,
+            record,
+            update,
+            owns: () => Math.max(0, ...ownerGenerations(paths, jobId)) === generation + 1 && !readMarker(file)?.released,
+            // Only Windows needs to know when a launcher that is gone was last there.
+            beat() {
+                if (process.platform !== "win32" || record.released || Date.now() - beaten < BEAT)
+                    return;
+                beaten = Date.now();
+                update({ seen: fileTime() });
+            },
+            release() {
+                clearInterval(timer);
+                if (holding === held)
+                    holding = undefined;
+                if (record.released || !held.owns())
+                    return;
+                // A request that made nothing leaves no record either.
+                if (!fs.existsSync(paths.marker(jobId))) {
+                    record.released = true;
+                    fs.rmSync(file, { force: true });
+                }
+                else
+                    update({ released: true });
+            },
+        };
+        if (process.platform === "win32") {
+            timer = setInterval(held.beat, BEAT);
+            timer.unref();
+        }
+        holding = held;
+        return held;
+    }
+    throw new HostError("busy", `Other requests keep taking the checkout of job ${jobId} on this host.`);
 }
 // Runs one command, streaming its output, until it ends, its time is up, or the input or connection
 // closes. It returns only when the command's whole process tree is gone.
@@ -1679,12 +1976,18 @@ function runCommand(command, { cwd, env, marker, since, timeout, inputClosed, st
         const child = process.platform === "win32"
             ? spawn("cmd.exe", ["/d", "/s", "/c", `"${command}"`], { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: true })
             : spawn("sh", ["-c", command], { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
-        if (child.pid)
-            started(child.pid);
-        let stopping, timedOut = false, paused = false;
+        const childStart = child.pid ? started(child.pid) : since;
+        let stopping, exitedAt, timedOut = false, paused = false;
         // The group kill misses what left the group; the marker finds it. On Windows taskkill misses the
         // children of a command that already ended; their parent id finds them.
-        const stop = () => stopping ??= killTree(child.pid).then(() => process.platform === "win32" ? killWindowsTree([[child.pid, since]]) : stopMarked(marker));
+        const stop = () => {
+            // Once the command has ended Windows may give its id to another process, which taskkill would end.
+            stopping ??= (process.platform === "win32" && exitedAt ? Promise.resolve() : killTree(child.pid))
+                .then(() => process.platform === "win32" ? killWindowsTree([[child.pid, childStart, exitedAt ?? fileTime()]]) : stopMarked(marker));
+            // The exit handler reports a failure; a stop by timer or closed input has nobody to tell.
+            stopping.catch(() => { });
+            return stopping;
+        };
         const resume = () => {
             paused = false;
             child.stdout.resume();
@@ -1719,8 +2022,15 @@ function runCommand(command, { cwd, env, marker, since, timeout, inputClosed, st
         });
         child.on("exit", async (code, signal) => {
             clearTimeout(timer);
+            exitedAt = fileTime();
             // Whatever the command left in the background ends with it.
-            await stop();
+            try {
+                await stop();
+            }
+            catch (error) {
+                reject(error);
+                return;
+            }
             // A process that escaped the tree may hold the pipes open for good.
             const linger = setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); }, 2000);
             await closed;
@@ -1766,59 +2076,24 @@ function processStart(pid) {
 function sameProcess(pid, start) {
     return Number.isSafeInteger(pid) && pid > 1 && Boolean(start) && processStart(pid) === start;
 }
-function runEntry(record) {
-    const entry = `${RUN_MARKER}=${record?.token}`;
-    return MARKER_ENTRY.test(entry) ? entry : "";
-}
-function runAlive(record) {
-    const entry = runEntry(record);
-    return Boolean(entry) && (sameProcess(record.launcher, record.launcher_start) || sameProcess(record.omp, record.omp_start) || markedProcesses(entry).length > 0);
-}
 // What the host knows about the omp it last started for a checkout.
 export function runState(jobId, home = os.homedir()) {
-    const record = HOST_ID.test(jobId) ? readMarker(runRecord(hostPaths(home), jobId)) : undefined;
-    if (!runEntry(record))
+    const paths = hostPaths(home);
+    const record = HOST_ID.test(jobId) ? readMarker(runRecord(paths, jobId)) : undefined;
+    if (!record?.token)
         return { state: "unknown" };
-    const { session_id, report, stop_reason, error, code, forked, exit_code } = record;
-    return { state: record.finished ? "finished" : runAlive(record) ? "running" : "stopped", session_id, report, stop_reason, error, code, forked, exit_code };
-}
-// Ends the launcher and omp of a record, and reports whether nothing of them is left.
-async function stopRun(record) {
-    const entry = runEntry(record);
-    if (!entry)
-        return true;
-    const launcher = () => sameProcess(record.launcher, record.launcher_start);
-    const omp = () => sameProcess(record.omp, record.omp_start);
-    const left = async (milliseconds) => {
-        for (let waited = 0; waited < milliseconds && launcher(); waited += 100)
-            await new Promise(resolve => setTimeout(resolve, 100));
-        return launcher();
+    const { token, launch_id, session_id, report, stop_reason, error, code, forked, exit_code } = record;
+    const alive = () => {
+        const { owner } = lastOwner(paths, jobId);
+        return owner?.token === token && ownerAlive(owner);
     };
-    const signal = name => {
-        try {
-            process.kill(record.launcher, name);
-        }
-        catch { }
-    };
-    // Windows has no signal the launcher could catch, and its omp may have left children behind.
-    if (process.platform === "win32")
-        return await killWindowsTree([[record.launcher, record.launcher_start], [record.omp, record.omp_start]]);
-    // The launcher first: it ends omp the way it does when the hub closes the connection.
-    if (launcher()) {
-        signal("SIGTERM");
-        if (await left(8000))
-            signal("SIGKILL");
-    }
-    if (omp())
-        await killTree(record.omp);
-    const unmarked = await stopMarked(entry);
-    return unmarked && !await left(2000) && !omp();
+    return { state: record.finished ? "finished" : alive() ? "running" : "stopped", launch_id, session_id, report, stop_reason, error, code, forked, exit_code };
 }
 function assistantText(message) {
     return messageText(message.content).slice(0, WATCH_TEXT_LIMIT);
 }
 // Follows omp's frames as they pass and keeps the session id and the last finished turn in the record.
-function frameWatcher(record, save, stopping) {
+function frameWatcher(record, save, stopping, finished) {
     let parts = [], size = 0, skipping = false, endChunk = "", report = "", stopReason = "", failure = "";
     const note = message => {
         if (message?.role !== "assistant")
@@ -1834,6 +2109,7 @@ function frameWatcher(record, save, stopping) {
             return;
         Object.assign(record, { finished: true, report, stop_reason: stopReason, error: failure });
         save();
+        finished();
     };
     const line = bytes => {
         // The first type is the frame's own; message_update, the bulk of the stream, is skipped unparsed.
@@ -2036,15 +2312,16 @@ export function redaction(secret) {
     };
     return { text, frames };
 }
-// The marker and record of one launch. omp's output goes on to the hub as it is, except that a secret
-// given to omp is masked before it is passed on or recorded; a hub that stops reading, or is gone, does
-// not stop the record.
-function newRun(file, sessionId = "", stopping) {
-    const token = randomBytes(16).toString("hex");
-    const record = { token, launcher: process.pid, launcher_start: processStart(process.pid), session_id: sessionId };
+// The record of one launch, under the checkout it holds. omp's output goes on to the hub as it is, except
+// that a secret given to omp is masked before it is passed on or recorded; a hub that stops reading, or is
+// gone, does not stop the record. end asks the launcher to stop omp.
+function newRun(file, held, sessionId, stopping, end) {
+    const token = held.token;
+    const record = { token, launch_id: held.record.launch_id, session_id: sessionId };
     writeMarker(file, record);
     const save = () => {
         try {
+            held.beat();
             // A later launch of this job takes the record over.
             if (readMarker(file)?.token === token)
                 writeMarker(file, record);
@@ -2053,19 +2330,23 @@ function newRun(file, sessionId = "", stopping) {
             process.stderr.write(`Run record not written: ${error.message}\n`);
         }
     };
-    const watch = frameWatcher(record, save, stopping);
-    let lost = false, stall, closed;
-    const attach = (child, secret) => {
+    let lost = false, stall, closed, emit;
+    // Output that was given up shows the hub a lost connection once this launcher ends. It ends as soon as
+    // the turn is done and recorded, or when the hub reads again, which stops omp as a reconnect would.
+    const watch = frameWatcher(record, save, stopping, () => lost && end());
+    const attach = (child, secret, screen) => {
         const masked = secret ? redaction(secret) : undefined;
         const frames = masked?.frames(), errors = masked?.text();
         const drop = () => {
             lost = true;
             clearTimeout(stall);
             child.stdout.resume();
+            if (record.finished)
+                end();
         };
         process.stdout.on("error", drop);
         process.stderr.on("error", () => { });
-        const emit = bytes => {
+        emit = bytes => {
             if (!bytes.length)
                 return;
             watch(bytes);
@@ -2073,16 +2354,23 @@ function newRun(file, sessionId = "", stopping) {
                 return;
             child.stdout.pause();
             stall = setTimeout(drop, Number(process.env.OMP_SUPERVISOR_STALL_MS) || STALL_LIMIT);
-            process.stdout.once("drain", () => { clearTimeout(stall); child.stdout.resume(); });
+            process.stdout.once("drain", () => {
+                clearTimeout(stall);
+                if (lost)
+                    end();
+                else
+                    child.stdout.resume();
+            });
         };
-        child.stdout.on("data", frames ? chunk => emit(frames.push(chunk)) : emit);
+        const pass = bytes => emit(screen(bytes));
+        child.stdout.on("data", frames ? chunk => pass(frames.push(chunk)) : pass);
         const say = bytes => {
             if (bytes.length && process.stderr.writableLength < 1024 * 1024)
                 process.stderr.write(bytes);
         };
         child.stderr.on("data", errors ? chunk => say(errors.push(chunk)) : say);
         if (masked) {
-            child.stdout.on("end", () => emit(frames.end()));
+            child.stdout.on("end", () => pass(frames.end()));
             child.stderr.on("end", () => say(errors.end()));
         }
         closed = new Promise(resolve => child.on("close", resolve));
@@ -2090,30 +2378,38 @@ function newRun(file, sessionId = "", stopping) {
             record.omp = child.pid;
             // Asking Windows for omp's start time takes seconds, in which this launcher may be killed. Its
             // own start time, no later than omp's, is what finds omp's children until then.
-            if (process.platform === "win32") {
-                record.omp_start = record.launcher_start;
-                save();
-            }
-            record.omp_start = processStart(child.pid) || record.omp_start;
+            if (process.platform === "win32")
+                held.update({ child: child.pid, child_start: processStart(process.pid) });
+            held.update({ child: child.pid, child_start: processStart(child.pid) || undefined });
             save();
         }
     };
     const ended = async (code) => {
         record.exit_code = code;
         save();
-        // What the agent left in the background ends with it. Windows shows no marker, and what still runs
-        // there keeps the checkout from being removed.
-        const left = process.platform === "win32" ? killWindowsTree([[record.omp, record.omp_start]]) : stopMarked(`${RUN_MARKER}=${token}`);
-        await Promise.all([left, closed]);
+        if (process.platform === "win32")
+            held.update({ ended: fileTime() });
+        // What the agent left in the background ends with it. The checkout stays held when that fails.
+        try {
+            const left = process.platform === "win32" ? killWindowsTree(ownerRoots({ child: record.omp, child_start: held.record.child_start, ended: fileTime() })) : stopMarked(`${RUN_MARKER}=${token}`);
+            const [gone] = await Promise.all([left, closed]);
+            if (gone)
+                held.release();
+        }
+        catch (error) {
+            process.stderr.write(`What omp left running was not stopped: ${error.message}\n`);
+        }
         // Output that never reached the hub makes this a lost connection, whatever omp's exit code.
         if (lost)
             process.exit(255);
     };
-    return { token, attach, ended };
+    return { token, attach, ended, pass: bytes => emit(bytes), picked: id => { record.session_id = id; save(); } };
 }
 async function runExec(request, { home, header, paths }) {
     const jobId = ownedJob(paths, request);
-    const { dir: checkout, gitDir, present } = checkoutOf(paths, home, jobId, readMarker(paths.marker(jobId)));
+    const marker = readMarker(paths.marker(jobId));
+    notRemoving(marker, jobId);
+    const { dir: checkout, gitDir, present } = checkoutOf(paths, home, jobId, marker);
     if (!present?.isDirectory())
         throw new HostError("unknown_checkout", `The checkout ${checkout} is gone.`);
     const { command = "", timeout_ms: timeout, commit_setup: commit } = request;
@@ -2122,26 +2418,22 @@ async function runExec(request, { home, header, paths }) {
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 86400000)
         throw new HostError("invalid_request", "Invalid timeout_ms: use 1 millisecond to 24 hours.");
     const env = { ...process.env, ...envFileValues(request.env_file, home) };
-    let result = { exit_code: 0, timed_out: false };
+    let result = { exit_code: 0, timed_out: false }, changed = [];
     if (command) {
-        const record = execRecord(paths, jobId);
-        await stopEarlierExec(record);
-        const token = randomBytes(16).toString("hex");
-        const owner = { token, launcher: process.pid, launcher_start: processStart(process.pid) };
-        writeMarker(record, owner);
+        const held = await takeCheckout(paths, jobId, "exec", { hub_id: request.hub_id }, { stops: ["run", "exec", "collect"] });
+        const since = processStart(process.pid);
         // Windows finds a command's processes by their parent ids, not by the token.
-        const started = child => writeMarker(record, { ...owner, child, child_start: processStart(child) || owner.launcher_start });
-        try {
-            result = await runCommand(command, { cwd: checkout, env: { ...env, [EXEC_MARKER]: token }, marker: `${EXEC_MARKER}=${token}`, since: owner.launcher_start, timeout, inputClosed: header.ended, started });
-        }
-        finally {
-            if (readMarker(record)?.token === token)
-                fs.rmSync(record, { force: true });
-        }
+        const started = child => {
+            const childStart = processStart(child) || since;
+            held.update({ child, child_start: childStart });
+            return childStart;
+        };
+        result = await runCommand(command, { cwd: checkout, env: { ...env, [EXEC_MARKER]: held.token }, marker: `${EXEC_MARKER}=${held.token}`, since, timeout, inputClosed: header.ended, started });
+        changed = changedTracked(checkout, gitDir);
+        if (commit && result.exit_code === 0 && !result.timed_out)
+            commitSetup(paths, home, jobId);
+        held.release();
     }
-    const changed = command ? changedTracked(checkout, gitDir) : [];
-    if (command && commit && result.exit_code === 0 && !result.timed_out)
-        commitSetup(paths, home, jobId);
     await sendReply({ type: "exec", ...result, changed_tracked: changed });
     process.stdin.destroy();
 }

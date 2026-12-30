@@ -120,7 +120,7 @@ for (const each of KINDS)
 				fs.symlinkSync(mine, linked, "dir");
 			}
 			fs.mkdirSync(path.join(host.root, "checkouts", "stranger"), { recursive: true });
-			for (const record of ["mine.run.json", "mine.exec.json"]) fs.writeFileSync(path.join(host.root, "jobs", record), '{"hub_id":"hub"}');
+			for (const record of ["mine.run.json", "mine.owner.1.json"]) fs.writeFileSync(path.join(host.root, "jobs", record), '{"hub_id":"hub"}');
 			fs.writeFileSync(path.join(mine, "big"), Buffer.alloc(100_000));
 
 			const found = await host.list();
@@ -129,7 +129,7 @@ for (const each of KINDS)
 			expect(byId.mine).toMatchObject({ repo_key: "repo", running: false, kind });
 			// An ovnfs checkout shares its files with the host's copy, so it is not measured.
 			if (kind === "git") expect(byId.mine.bytes).toBeGreaterThan(100_000);
-			else expect(byId.mine.bytes).toBe(0);
+			else expect(byId.mine.bytes).toBeNull();
 			if (kind === "git") expect(byId.linked.bytes).toBe(0);
 			expect(Date.parse(byId.mine.created)).toBeGreaterThan(before);
 			expect(await host.list("nobody")).toEqual([]);
@@ -177,7 +177,7 @@ for (const each of KINDS)
 			const name = kind === "run" ? "OMP_SUPERVISOR_RUN" : "OMP_SUPERVISOR_EXEC";
 			const left = spawn("sleep", ["600"], { env: { PATH: process.env.PATH, [name]: token }, stdio: "ignore" });
 			children.push(left);
-			fs.writeFileSync(path.join(host.root, "jobs", `job.${kind}.json`), JSON.stringify({ token }));
+			fs.writeFileSync(path.join(host.root, "jobs", "job.owner.1.json"), JSON.stringify({ op: kind, token, entry: `${name}=${token}` }));
 
 			expect(await host.remove("job")).toMatchObject({ type: "error", code: "busy" });
 			left.kill("SIGKILL");
