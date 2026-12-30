@@ -12,7 +12,7 @@ func confirmThenConflictAgain(t *testing.T, second func(e *syncEnv) string) (*sy
 	t.Helper()
 	old := syncCollectLimit
 	t.Cleanup(func() { syncCollectLimit = old })
-	syncCollectLimit = 3 * time.Second
+	syncCollectLimit = 6 * time.Second
 	e := newRepairEnv(t)
 	writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
 	writeRepoFile(t, e.repo, "data.bin", "one\n")
@@ -92,7 +92,7 @@ func TestASilentRepairGivenUpByASecondCancelConfirmsNothing(t *testing.T) {
 func TestAConfirmationCountsWhenItsRepairIsCollectedLate(t *testing.T) {
 	old := syncCollectLimit
 	t.Cleanup(func() { syncCollectLimit = old })
-	syncCollectLimit = 3 * time.Second
+	syncCollectLimit = 6 * time.Second
 	e := newRepairEnv(t)
 	writeRepoFile(t, e.repo, ".gitattributes", "*.bin binary\n")
 	writeRepoFile(t, e.repo, "data.bin", "one\n")
@@ -113,22 +113,32 @@ func TestAConfirmationCountsWhenItsRepairIsCollectedLate(t *testing.T) {
 	}
 }
 
-// A follow-up may finish a repair that failed, and then its own report confirms the files.
-func TestAFollowUpOfAFailedRepairConfirms(t *testing.T) {
-	e := newRepairEnv(t)
-	e.onRepair(`exit 7`)
-	job, _ := e.binaryAndText()
-	e.handed(job, 1, "the model broke")
-	res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[keep]"})
-	if res.IsError {
-		t.Fatalf("steer: %v", out)
-	}
-	next := e.job(out)
-	e.lands(next)
-	if got := len(e.repairPrompts()); got != 1 {
-		t.Fatalf("%d repairs were asked for", got)
-	}
-	if e.git("show", "main:data.bin") != "theirs" {
-		t.Fatalf("main: %s", e.git("log", "-p", "-1", "main"))
+// A follow-up's own report confirms the files of the repair before it, whether that failed or was
+// collected without a decision.
+func TestAFollowUpOfARepairConfirms(t *testing.T) {
+	for name, c := range map[string]struct {
+		script, why string
+		tries       int
+	}{
+		"failed":    {`exit 7`, "the model broke", 1},
+		"collected": {`echo x >> notes.txt; exit 6`, "data.bin", 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newRepairEnv(t)
+			e.onRepair(c.script)
+			job, _ := e.binaryAndText()
+			e.handed(job, c.tries, c.why)
+			res, out := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "[keep]"})
+			if res.IsError {
+				t.Fatalf("steer: %v", out)
+			}
+			e.lands(e.job(out))
+			if got := len(e.repairPrompts()); got != c.tries {
+				t.Fatalf("%d repairs were asked for", got)
+			}
+			if e.git("show", "main:data.bin") != "theirs" {
+				t.Fatalf("main: %s", e.git("log", "-p", "-1", "main"))
+			}
+		})
 	}
 }

@@ -127,6 +127,19 @@ func (r *repairRecord) keptAsGiven(said string) []string {
 	return kept
 }
 
+// confirm takes the files the author keeps as given off the undecided ones.
+func (r *repairRecord) confirm(kept []string) {
+	if len(kept) == 0 {
+		return
+	}
+	decided := func(path string) bool { return slices.Contains(kept, path) }
+	r.Confirmed = r.Confirmed || slices.ContainsFunc(r.Undecided, decided)
+	r.Undecided = slices.DeleteFunc(slices.Clone(r.Undecided), decided)
+	if r.Before != nil {
+		r.Before = &undecidedFiles{r.Before.Commit, slices.DeleteFunc(slices.Clone(r.Before.Paths), decided)}
+	}
+}
+
 // closeRepairLocked is the one place a repair stops being open: a turn that ended well was
 // collected. built says its work builds on the repair's commit.
 func (j *Job) closeRepairLocked(built bool) bool {
@@ -137,12 +150,7 @@ func (j *Job) closeRepairLocked(built bool) bool {
 	next := *r
 	next.Open = false
 	if built {
-		for _, path := range next.Keep {
-			if i := slices.Index(next.Undecided, path); i >= 0 {
-				next.Undecided = slices.Delete(slices.Clone(next.Undecided), i, i+1)
-				next.Confirmed = true
-			}
-		}
+		next.confirm(next.Keep)
 		next.Based = true
 		next.Before = &undecidedFiles{next.Commit, next.Undecided}
 		j.Sync.FrameBase = next.Frame
