@@ -223,7 +223,7 @@ func TestAutoPlacementSaysWhyEachHostWasLeftOut(t *testing.T) {
 	e.addHost("broke", gpu)
 	e.write(filepath.Join(e.bin, "broke"), "echo 'ssh: connect to host broke port 22: Connection refused' >&2\nexit 255\n")
 	e.addHost("full", map[string]any{"tags": []string{"gpu"}, "limits": map[string]any{"min_free_mb": 1 << 30}})
-	e.addHost("closed", map[string]any{"tags": []string{"gpu"}, "policy": map[string]any{"callers": []string{"someone-else"}}})
+	e.addHost("strict", map[string]any{"tags": []string{"gpu"}, "policy": map[string]any{"models": []string{"anthropic/*"}}})
 	e.addHost("plain", nil)
 	e.addHost("nologin", gpu, "anthropic/claude-haiku-5-5")
 	e.addHost("old", gpu)
@@ -246,7 +246,7 @@ echo '{"type":"hello","protocol":2,"features":["sync","agent","launch_id"],"plat
 	for machine, want := range map[string]string{
 		"broke":   "unreachable: ",
 		"full":    "full: ",
-		"closed":  "refused by policy: caller ",
+		"strict":  "refused by policy: ",
 		"plain":   "lacks the needs: gpu",
 		"nologin": "no model access: no login for " + placeModel + " there, and none on this machine to pass on",
 		"old":     "its launcher is too old. Update it",
@@ -273,6 +273,54 @@ echo '{"type":"hello","protocol":2,"features":["sync","agent","launch_id"],"plat
 	if refs := e.refs("refs/omp-supervisor"); strings.Count(refs, "/base") != 1 {
 		t.Errorf("a refused launch left refs: %s", refs)
 	}
+}
+
+// hidden is a machine entry that the anonymous caller of these tests may not see.
+func hidden() map[string]any { return map[string]any{"callers": []string{"someone-else"}} }
+
+func TestAHostTheCallersPolicyHidesIsNamedNowhere(t *testing.T) {
+	e := newPlaceEnv(t)
+	e.addHost("secret-host", map[string]any{"policy": hidden()})
+	// Its settings are wrong as well, which must not show.
+	e.configure("secret-host", t.TempDir(), map[string]any{"policy": hidden(), "tags": "not-a-list"})
+	e.addHost("later-hidden", nil)
+	e.write(filepath.Join(e.bin, "later-hidden"), "exit 255\n")
+	silent := func(what string, value any, names ...string) {
+		t.Helper()
+		data, _ := json.Marshal(value)
+		for _, name := range append(names, "secret-host") {
+			if strings.Contains(string(data), name) {
+				t.Errorf("%s names %s: %s", what, name, data)
+			}
+		}
+	}
+	key := map[string]any{"idempotency_key": "one"}
+	job, receipt := e.started("[write a.txt]", key)
+	silent("the receipt", receipt)
+	if _, out := leftOutOf(t, receipt); len(out) != 1 {
+		t.Fatalf("left out: %v", out)
+	}
+	e.final(job)
+	silent("a refusal", e.refused(map[string]any{"sync": map[string]any{"needs": []any{"darwin"}}}))
+	_, table := callTool(t, handleMachines, nil)
+	silent("the machines list", table)
+
+	// The policy changes between the launch and what is read of it later.
+	e.configure("later-hidden", t.TempDir(), map[string]any{"policy": hidden()})
+	_, again := e.started("[write a.txt]", key)
+	silent("the repeat", again, "later-hidden")
+	_, status := callTool(t, handleStatus, map[string]any{"job_id": job.ID})
+	silent("status", status, "later-hidden")
+	_, result := callTool(t, handleResult, map[string]any{"job_id": job.ID})
+	silent("result", result, "later-hidden")
+
+	e.configure(e.host.Alias, e.host.Home, map[string]any{"policy": hidden()})
+	refused, repeat := e.auto("[write a.txt]", key)
+	if !refused {
+		t.Fatalf("repeated on a hidden host: %v", repeat)
+	}
+	silent("the refused repeat", repeat["__error_text"], e.host.Alias, "later-hidden")
+	silent("a launch with every host hidden", e.refused(nil, "machines.json has none"), e.host.Alias, "later-hidden")
 }
 
 func TestAutoPlacementLooksUpTheReposNeedsOnEachHost(t *testing.T) {

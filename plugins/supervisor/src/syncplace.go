@@ -98,6 +98,44 @@ func placeableHost(alias string, target remoteMachine) bool {
 	return alias != localMachineName() && alias != autoMachine && (target.Kind == "" || target.Kind == "omp")
 }
 
+// seenBy returns which of the configured machines the caller may use. Placing answers as if the
+// others were not configured.
+func seenBy(caller callerIdentity, targets map[string]remoteMachine) (func(string) bool, error) {
+	policy, err := loadAccessPolicy()
+	if err != nil {
+		return nil, err
+	}
+	caller = policy.resolve(caller)
+	return func(alias string) bool {
+		target, ok := targets[alias]
+		return ok && machineAccessError(policy, caller, alias, target.Policy) == nil
+	}, nil
+}
+
+// addPlacement adds how the job's host was chosen, without the hosts that caller may not see.
+func (j *Job) addPlacement(out map[string]any, caller callerIdentity) {
+	j.mu.RLock()
+	var chosen *placement
+	if j.Sync != nil {
+		chosen = j.Sync.Placement
+	}
+	j.mu.RUnlock()
+	if chosen == nil {
+		return
+	}
+	targets, err := loadRemoteMachines()
+	if err != nil {
+		return
+	}
+	visible, err := seenBy(caller, targets)
+	if err != nil || !visible(chosen.Machine) {
+		return
+	}
+	shown := *chosen
+	shown.LeftOut = slices.DeleteFunc(slices.Clone(chosen.LeftOut), func(host leftOutHost) bool { return !visible(host.Machine) })
+	out["placement"] = shown
+}
+
 type placementConfig struct {
 	groups agentGroups
 	// machines has every SSH omp host and this machine.
@@ -106,7 +144,9 @@ type placementConfig struct {
 	set bool
 }
 
-func loadPlacementConfig(targets map[string]remoteMachine) (placementConfig, error) {
+// A mistake in the entry of a host that visible does not report is passed over, since naming it
+// would show the host. Its agents still count toward its group.
+func loadPlacementConfig(targets map[string]remoteMachine, visible func(string) bool) (placementConfig, error) {
 	cfg := placementConfig{groups: agentGroups{of: map[string]string{}}, machines: map[string]machinePlacement{}}
 	file := reposFile()
 	entries, err := privateEntries(file)
@@ -129,6 +169,12 @@ func loadPlacementConfig(targets map[string]remoteMachine) (placementConfig, err
 	for _, alias := range slices.Sorted(maps.Keys(targets)) {
 		target := targets[alias]
 		if !placeableHost(alias, target) {
+			continue
+		}
+		if !visible(alias) {
+			if group, err := parseGroup(target.Group, "", cfg.groups.limits); err == nil && group != "" {
+				cfg.groups.of[alias] = group
+			}
 			continue
 		}
 		cfg.set = cfg.set || target.Limits != nil || target.Group != nil || target.Tags != nil
@@ -223,13 +269,22 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 	if err != nil {
 		return nil, err
 	}
-	config, err := loadPlacementConfig(targets)
+	visible, err := seenBy(spec.Caller, targets)
 	if err != nil {
 		return nil, err
 	}
-	hosts := map[string]*remoteMachine{}
+	config, err := loadPlacementConfig(targets, visible)
+	if err != nil {
+		return nil, err
+	}
+	// The hub goes on measuring every host, also those this caller does not see.
+	hosts, all := map[string]*remoteMachine{}, map[string]*remoteMachine{}
 	for alias, target := range targets {
-		if placeableHost(alias, target) {
+		if !placeableHost(alias, target) {
+			continue
+		}
+		all[alias] = &target
+		if visible(alias) {
 			hosts[alias] = &target
 		}
 	}
@@ -284,7 +339,7 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 		}()
 	}
 	probes.Wait()
-	p.sample(hosts)
+	p.sample(all)
 
 	placed.chosen, placed.slot = p.slots.reserve(ctx, placementRequest{Needs: needs}, candidates, config.groups, s.runningAgents, time.Now())
 	if placed.slot == nil {
@@ -502,7 +557,9 @@ func (s *JobStore) describeHosts(views []machineView) error {
 	if err != nil {
 		return nil
 	}
-	config, err := loadPlacementConfig(targets)
+	config, err := loadPlacementConfig(targets, func(alias string) bool {
+		return slices.ContainsFunc(views, func(view machineView) bool { return view.ID == alias })
+	})
 	if err != nil {
 		return err
 	}

@@ -2266,13 +2266,13 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		}
 		reserved = false
 		globalIdempotency.finish(idempotencyRun, spec.IdempotencyScope, idempotencyKey, job.ID)
-		return runReceipt(job, false)
+		return runReceipt(job, false, spec.Caller)
 	}
 	job, err := launchRun(spec, getStringArg(args, "resume_job_id", ""))
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	return runReceipt(job, false)
+	return runReceipt(job, false, spec.Caller)
 }
 
 func launchRun(spec jobSpec, resumeJobID string) (*Job, error) {
@@ -2286,6 +2286,7 @@ func launchRun(spec jobSpec, resumeJobID string) (*Job, error) {
 }
 
 func replayRun(spec jobSpec, jobID string) (*mcp.CallToolResult, error) {
+	chosen := strings.TrimSpace(spec.Machine) == autoMachine
 	job := globalStore.get(jobID)
 	if job == nil {
 		return mcp.NewToolResultError(fmt.Sprintf("idempotency_key %q launched job %s, which is no longer retained", spec.IdempotencyKey, jobID)), nil
@@ -2293,16 +2294,30 @@ func replayRun(spec jobSpec, jobID string) (*mcp.CallToolResult, error) {
 	job.mu.RLock()
 	spec.Machine = job.Machine
 	job.mu.RUnlock()
+	if chosen {
+		// The refusal of a named machine names it, which this caller never did.
+		targets, err := loadRemoteMachines()
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		visible, err := seenBy(spec.Caller, targets)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		if !visible(spec.Machine) {
+			return mcp.NewToolResultError(fmt.Sprintf("idempotency_key %q launched job %s on a host you may no longer use", spec.IdempotencyKey, jobID)), nil
+		}
+	}
 	if err := preflightLaunch(spec); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	if err := spec.checkCompletion(); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	return runReceipt(job, true)
+	return runReceipt(job, true, spec.Caller)
 }
 
-func runReceipt(job *Job, replay bool) (*mcp.CallToolResult, error) {
+func runReceipt(job *Job, replay bool, caller callerIdentity) (*mcp.CallToolResult, error) {
 	job.mu.RLock()
 	respData := map[string]any{
 		"job_id":    job.ID,
@@ -2318,6 +2333,7 @@ func runReceipt(job *Job, replay bool) (*mcp.CallToolResult, error) {
 	}
 	job.addExecutionMetadataLocked(respData)
 	job.mu.RUnlock()
+	job.addPlacement(respData, caller)
 
 	jsonBytes, err := json.Marshal(respData)
 	if err != nil {
@@ -2368,6 +2384,7 @@ func handleStatus(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	}
 	job.addExecutionMetadataLocked(respData)
 	job.mu.RUnlock()
+	job.addPlacement(respData, callerFrom(ctx))
 
 	if globalSchedules != nil {
 		var queued []map[string]any
@@ -2426,6 +2443,7 @@ func handleResult(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	}
 	job.addExecutionMetadataLocked(respData)
 	job.mu.RUnlock()
+	job.addPlacement(respData, callerFrom(ctx))
 	if truncated {
 		respData["truncated"] = true
 	}
@@ -2443,9 +2461,6 @@ func (j *Job) addExecutionMetadataLocked(out map[string]any) {
 	out["session_id"] = j.SessionID
 	if view := j.syncViewLocked(); view != nil {
 		out["sync"] = view
-	}
-	if j.Sync != nil && j.Sync.Placement != nil {
-		out["placement"] = j.Sync.Placement
 	}
 	if j.ContinuedFromJobID != "" {
 		out["continued_from_job_id"] = j.ContinuedFromJobID
