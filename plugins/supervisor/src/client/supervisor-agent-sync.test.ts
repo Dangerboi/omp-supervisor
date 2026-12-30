@@ -129,8 +129,10 @@ test("a spawn without sync probes nothing and sends neither sync nor a cwd of it
 
 test("the delivered result ends with where the work is", async () => {
   for (const [sync, line] of [
-    [{ base: "abc123", branch: "supervisor/sub_s" }, "Its work is on branch supervisor/sub_s; see it with `git diff abc123...supervisor/sub_s`."],
-    [{ base: "abc123" }, "Nothing changed, so there is no branch."],
+    [{ base: "abc123", branch: "supervisor/sub_s" }, "Its work is on branch supervisor/sub_s; see it with `git diff abc123..supervisor/sub_s`."],
+    [{ base: "abc123", changed: false }, "Nothing changed, so there is no branch."],
+    [{ base: "abc123", changed: false, extras: 2 }, "There is no branch, but 2 commits or stashes of the agent are kept as refs/omp-supervisor/sub_s/extra/<n>."],
+    [{ base: "abc123", changed: true, branch: "supervisor/sub_s", extras: 1 }, "Its work is on branch supervisor/sub_s; see it with `git diff abc123..supervisor/sub_s`. 1 commit or stash of the agent is kept beside it as refs/omp-supervisor/sub_s/extra/<n>."],
     [{ base: "abc123", error: "The work is still on box in /c." }, "Its work could not be fetched. The work is still on box in /c."],
   ]) {
     const h = await harness(name => name === "capabilities" ? synced
@@ -159,4 +161,15 @@ test("a job that is collecting is reported as collecting, not as finished", asyn
   expect(progress[0]).toStartWith("collecting, ");
   expect(h.sent("result")).toEqual([]);
   expect(ended).toContain("still being collected");
+});
+
+test("the delivered result carries the warnings of the collection", async () => {
+  const sync = { changed: true, branch: "supervisor/sub_s", warnings: ["The agent left an unfinished rebase.", "ovnfs was not used."] };
+  const h = await harness(name => name === "capabilities" ? synced
+    : name === "events" ? events("done")
+    : name === "result" ? { job_id: "sub_s", status: "done", report: "the report", sync }
+    : { job_id: "sub_s", status: "running", sync: { phase: "preparing" } }, { hook: true });
+  await h.run({ op: "spawn", message: "task", sync: true });
+  const text = await h.jobs[0]({ signal: new AbortController().signal, isShutdown: () => false, reportProgress() {} });
+  expect(text).toContain("Warnings:\n- The agent left an unfinished rebase.\n- ovnfs was not used.");
 });

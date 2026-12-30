@@ -71,8 +71,9 @@ const listing = {
     { host: "boxone", job_id: "sub_busy", repo: "/src/app", bytes: 512, age: "3m0s", stays: "the job is still running working" },
     { host: "boxone", job_id: "sub_now", repo: "/src/lib", bytes: 2048, age: "26h0m0s", removes_at: "the next run" },
     { host: "gone", error: "ssh: connect to host gone port 22:\nNo route to host" },
+    { host: "boxtwo", job_id: "sub_later", checkout_id: "sub_first", repo: "/src/app", bytes: null, age: "3m0s", stays: "kept" },
   ],
-  count: 4,
+  count: 5,
 };
 
 test("remote checkouts returns the hub's list and sends no arguments", async () => {
@@ -87,6 +88,7 @@ test("remote checkouts returns the hub's list and sends no arguments", async () 
 test("the command prints one row per checkout and keeps an unreachable host visible", async () => {
   const h = await harness(name => name === "checkouts" ? listing : {});
   const lines = (await h.slash("checkouts")).split("\n").map(line => line.split(/ {2,}/));
+  expect(lines[5]).toEqual(["boxtwo", "sub_later (folder sub_first)", "/src/app", "not measured", "3m00s", "stays: kept"]);
   expect(lines.slice(0, 5)).toEqual([
     ["HOST", "JOB", "REPO", "SIZE", "AGE", "REMOVAL"],
     ["boxone", "sub_due", "/src/app", "3.0 MiB", "8d", "goes 2027-01-05T10:00:00Z"],

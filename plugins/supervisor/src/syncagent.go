@@ -23,7 +23,7 @@ const (
 
 // agentSpec is sync.agent of a launch: the definition the caller's task tool would run.
 type agentSpec struct {
-	Name, Prompt, Model, Thinking, Source, OmpVersion string
+	Name, Prompt, Model, Thinking, OmpVersion string
 	// Tools is nil when the definition names none, which leaves the call and the policy to decide.
 	Tools []string
 	// Spawns lists the agents the job may start; "*" alone means any, and none at all means no task tool.
@@ -46,7 +46,7 @@ func parseAgentSpec(raw any) (*agentSpec, error) {
 	spec := &agentSpec{}
 	fields := map[string]*string{
 		"name": &spec.Name, "system_prompt": &spec.Prompt, "model": &spec.Model,
-		"thinking": &spec.Thinking, "source": &spec.Source, "omp_version": &spec.OmpVersion,
+		"thinking": &spec.Thinking, "omp_version": &spec.OmpVersion,
 	}
 	for key, value := range options {
 		var err error

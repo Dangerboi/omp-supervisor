@@ -258,7 +258,6 @@ async function remoteAgentDefinition(pi, ctx, name, params) {
             model,
             thinking: params.thinking?.trim() || level || agent.thinkingLevel,
             spawns: agent.spawns ?? [],
-            source: agent.source,
             omp_version: pi.pi.VERSION,
         },
         warnings: dropped.length ? [`agent ${name}: not carried to the remote job: ${dropped.join(", ")}`] : [],
@@ -845,15 +844,22 @@ const phaseText = sync => sync?.phase === "reconnecting"
 
 const checkoutNote = sync => sync?.removed ? `checkout removed ${sync.removed}` : sync?.kept ? `checkout kept: ${oneLine(sync.kept, 200)}` : "";
 
-function syncLine(sync) {
+function syncLine(sync, jobId) {
     if (!isRecord(sync)) return "";
     if (sync.error) return `Its work could not be fetched. ${oneLine(sync.error, 1500)}`;
     const landing = isRecord(sync.landing) ? sync.landing : undefined;
-    if (sync.landed && landing?.commit) return `Its work landed as ${String(landing.commit).slice(0, 8)} on ${landing.branch} (${landing.verified ? "checks passed" : "unverified: no check command"}).`;
-    if (!sync.branch) return "Nothing changed, so there is no branch.";
-    const diff = sync.base ? `; see it with \`git diff ${sync.base}...${sync.branch}\`` : "";
-    if (landing?.state === "waiting" && landing.reason) return `Its work waits on ${sync.branch} because ${oneLine(landing.reason, 1500)}${diff}.`;
-    return `Its work is on branch ${sync.branch}${diff}.`;
+    const extras = sync.extras > 0 ? sync.extras : 0;
+    const kept = where => `${extras} ${extras === 1 ? "commit or stash of the agent is" : "commits or stashes of the agent are"} kept ${where}as refs/omp-supervisor/${jobId}/extra/<n>`;
+    const beside = extras ? ` ${kept("beside it ")}.` : "";
+    if (sync.landed && landing?.commit) return `Its work landed as ${String(landing.commit).slice(0, 8)} on ${landing.branch} (${landing.verified ? "checks passed" : "unverified: no check command"}).${beside}`;
+    if (!sync.branch) {
+        if (extras) return `There is no branch, but ${kept("")}.`;
+        return sync.changed === false ? "Nothing changed, so there is no branch." : "";
+    }
+    // Two dots: what differs from the snapshot, also where the agent went below it.
+    const diff = sync.base ? `; see it with \`git diff ${sync.base}..${sync.branch}\`` : "";
+    if (landing?.state === "waiting" && landing.reason) return `Its work waits on ${sync.branch} because ${oneLine(landing.reason, 1500)}${diff}.${beside}`;
+    return `Its work is on branch ${sync.branch}${diff}.${beside}`;
 }
 
 function createJobTracker(pi) {
@@ -979,9 +985,11 @@ function createJobTracker(pi) {
         const model = payload?.model_resolved || payload?.model;
         const head = `Remote job ${jobLabel(job)} ended: ${finalStatus}${machine ? ` on ${machine}` : ""}${model ? `, model ${model}` : ""}.`;
         if (!res.ok) return { status: finalStatus, text: `${head}\nThe result could not be read (${res.error}); use remote op result with to ${job.jobId}.${note}` };
-        const work = syncLine(payload?.sync);
+        const work = syncLine(payload?.sync, job.jobId);
+        const warnings = Array.isArray(payload?.sync?.warnings) ? payload.sync.warnings : [];
+        const caution = warnings.length ? `\n\nWarnings:\n${warnings.map(warning => `- ${oneLine(warning, 1500)}`).join("\n")}` : "";
         const report = typeof payload?.report === "string" && payload.report.trim() ? payload.report.trim() : res.text.trim() || "(no report)";
-        return { status: finalStatus, text: `${head}\n\n${report}${payload?.truncated ? `\n\n(report truncated; remote op result with to ${job.jobId} reads it again)` : ""}${note}${work ? `\n\n${work}` : ""}` };
+        return { status: finalStatus, text: `${head}\n\n${report}${payload?.truncated ? `\n\n(report truncated; remote op result with to ${job.jobId} reads it again)` : ""}${note}${caution}${work ? `\n\n${work}` : ""}` };
     };
 
     const readStatus = async (job, signal) => {
@@ -1441,7 +1449,7 @@ function createRemoteTool(pi, tracker, identity) {
         machine: str("spawn/models/session/machines: exact id from machines; omitted means the default launch target"),
         cwd: str("spawn/schedule: working directory on the destination (spawn with sync: a directory of your repo on the hub's machine, default this session's); sessions: working-directory substring"),
         sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])), land: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("branch")])), allow_large: bool("only for after the user agreed to send large files") })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>. When the job ends done it is also put on the branch it started from as one commit, after a clean merge and the repo's check command; otherwise, or with {land: \"branch\"}, it only waits on supervisor/<job id>. Uncommitted work is never overwritten." })),
-        agent: str("spawn with sync: run the job as this `task` agent, sending the hub its name, system prompt, tools, model, thinking level, spawns, source and your omp version."),
+        agent: str("spawn with sync: run the job as this `task` agent, sending the hub its name, system prompt, tools, model, thinking level, spawns and your omp version."),
         model: str("spawn/schedule: model override, interpreted on the destination"),
         thinking: str("spawn/schedule: reasoning effort"),
         fallback: str("spawn/schedule: none (only the requested model; default for a concrete model), chain (destination fallback chains; default for roles), or comma-separated provider/model selectors allowed after the requested model"),
@@ -1502,7 +1510,7 @@ function createRemoteTool(pi, tracker, identity) {
         if (jobId && payload) tracker.markRead(jobId, payload.status, payload.sync);
         if (params.op === "result" && payload && typeof payload.report === "string") {
             const { report, ...rest } = payload;
-            const work = isTerminalStatus(payload.status) ? syncLine(payload.sync) : "";
+            const work = isTerminalStatus(payload.status) ? syncLine(payload.sync, payload.job_id ?? jobId) : "";
             return { content: [{ type: "text", text: `${JSON.stringify(rest)}\n\nreport:\n${report}${work ? `\n\n${work}` : ""}` }], details: { ...details, status: payload.status, payload: rest } };
         }
         return { content: [{ type: "text", text: res.text }], details: { ...details, ...(payload ? { status: payload.status, payload } : {}) } };
@@ -2218,6 +2226,7 @@ async function callCheckouts(args, signal) {
 }
 
 function sizeLabel(bytes) {
+    if (bytes === null) return "not measured";
     if (!Number.isFinite(bytes)) return "?";
     let unit = 0;
     for (; bytes >= 1024 && unit < 3; unit++) bytes /= 1024;
@@ -2236,7 +2245,7 @@ function checkoutTable(rows) {
     if (rows.length === 0) return "No checkouts on any host.";
     const table = [["HOST", "JOB", "REPO", "SIZE", "AGE", "REMOVAL"], ...rows.filter(isRecord).map(row => row.error
         ? [row.host, `not listed: ${oneLine(row.error, 300)}`]
-        : [row.host, row.job_id, row.repo || "-", sizeLabel(row.bytes), ageLabel(row.age),
+        : [row.host, row.checkout_id ? `${row.job_id} (folder ${row.checkout_id})` : row.job_id, row.repo || "-", sizeLabel(row.bytes), ageLabel(row.age),
             row.stays ? `stays: ${oneLine(row.stays, 200)}` : `goes ${row.removes_at === "the next run" ? "at the next run" : row.removes_at}`])];
     const widths = [];
     for (const cells of table) cells.slice(0, -1).forEach((cell, i) => { widths[i] = Math.max(widths[i] ?? 0, String(cell).length); });

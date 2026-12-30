@@ -134,7 +134,7 @@ func TestAgentReachesTheHostsOmp(t *testing.T) {
 	prompt := "You are the helper. " + strings.Repeat("AGENTMARK ", 20000)
 	args := agentLaunch(e, "hello", map[string]any{
 		"name": "helper", "system_prompt": prompt, "model": accessTask, "thinking": "low",
-		"tools": []any{"read", "bash", "task", "wait"}, "spawns": []any{}, "source": "user", "omp_version": "19.0.1",
+		"tools": []any{"read", "bash", "task", "wait"}, "spawns": []any{}, "omp_version": "19.0.1",
 	})
 	args["tools"] = []any{"bash", "read", "task", "edit"}
 	job := startAgentJob(t, e, args)

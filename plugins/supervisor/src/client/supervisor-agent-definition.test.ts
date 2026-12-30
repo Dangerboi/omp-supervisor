@@ -101,7 +101,7 @@ test("a user agent is sent with the tools a task child gets and its role resolve
   expect(res.isError).toBeUndefined();
   expect(h.sent[0].sync).toEqual({
     from: "commit",
-    agent: { name: "helper", system_prompt: "user helper", tools: ["read", "bash", "wait"], model: "acme/small", thinking: "low", spawns: [], source: "user", omp_version: "19.0.0" },
+    agent: { name: "helper", system_prompt: "user helper", tools: ["read", "bash", "wait"], model: "acme/small", thinking: "low", spawns: [], omp_version: "19.0.0" },
   });
   expect(h.sent[0]).not.toHaveProperty("model");
 });
@@ -111,13 +111,13 @@ test("a project agent of the session's folder shadows the user's, also when anot
   const h = await harness();
   await h.run({ agent: "helper", sync: true, cwd: "/elsewhere" });
   const { agent } = h.sent[0].sync;
-  expect([agent.source, agent.system_prompt, agent.model, agent.tools]).toEqual(["project", "project helper", "acme/session", undefined]);
+  expect([agent.system_prompt, agent.model, agent.tools]).toEqual(["project helper", "acme/session", undefined]);
 });
 
 test("a bundled agent is sent, and what the job does not get is said", async () => {
   const h = await harness();
   const res = await h.run({ agent: "scout", sync: true });
-  expect(h.sent[0].sync.agent).toMatchObject({ source: "bundled", tools: ["read", "grep", "task", "wait"], spawns: ["helper"] });
+  expect(h.sent[0].sync.agent).toMatchObject({ tools: ["read", "grep", "task", "wait"], spawns: ["helper"] });
   expect(res.content[0].text).toContain("output schema");
 });
 
