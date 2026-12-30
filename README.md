@@ -334,12 +334,14 @@ A job with `sync.land: "apply"` (which moved subagents use) merges its change on
 
 - A conflict writes nothing, and no conflict markers. The job's agent [repairs](#repair) it on a copy of the folder as it is now. After its tries the result says what conflicts and names the branch `supervisor/<job id>`.
 - An ignored file at a path the change writes keeps the whole change out. So does a merge or rebase in progress.
+- So does a change git would only note in the index: a file marked `skip-worktree` or outside your sparse checkout, or a submodule.
 - A file of the change that you edit between the snapshot and the write starts the merge over.
+- The hub holds the folder's `index.lock` while it checks and writes, so a `git stash`, `switch`, `reset`, `commit` or `add` of yours fails for that moment. It waits 20 seconds for one of yours. The change goes into whatever branch is checked out then.
 - The results of several subagents are applied one after the other.
 
 A moved subagent's work is applied only while the session that started it is running. If the session ended first, nothing is written, and the resumed session reports the branch. A cancel during the write is too late.
 
-If the hub stops while it writes, the next start looks at the files: all written means applied, none written means it applies again. Anything between is left as it is, and the reason lists the files and two commands, one to finish and one to undo.
+git keeps writing when the hub stops, and the next start waits for it: a finished write is applied, also when you edited files since, and one that wrote nothing is done again. Anything between is left as it is: `sync.landing.partial` lists the files and two commands, one to finish and one to undo. They are `git` commands and work in any shell.
 
 #### When a host does not answer
 

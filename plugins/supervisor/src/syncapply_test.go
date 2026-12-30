@@ -417,13 +417,16 @@ func TestHubRestartWhileItAppliesSaysWhatIsLeft(t *testing.T) {
 				}
 				return
 			}
-			result := e.waits(reloaded, "restarted", "added.txt", "To finish", "To undo")
+			result := e.waits(reloaded, "restarted", "holds part")
 			if e.read("a.txt") != "one\n" || e.read("added.txt") != "added.txt\n" {
 				t.Fatal("the restart touched the folder")
 			}
-			reason := landView(t, result)["reason"].(string)
+			partial, _ := landView(t, result)["partial"].(string)
+			if !strings.Contains(partial, "added.txt") {
+				t.Fatalf("partial %q", partial)
+			}
 			command := func(after string) string {
-				_, rest, _ := strings.Cut(reason, after+", run `")
+				_, rest, _ := strings.Cut(partial, after+", run `")
 				found, _, _ := strings.Cut(rest, "`")
 				return found
 			}

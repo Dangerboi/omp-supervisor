@@ -372,6 +372,9 @@ func (j *Job) syncViewLocked() map[string]any {
 		if l.Reason != "" {
 			landed["reason"] = l.Reason
 		}
+		if l.Partial != "" {
+			landed["partial"] = l.Partial
+		}
 		if tries := st.Repair.triesOf(j.ID); tries > 0 {
 			landed["tries"] = tries
 		}

@@ -65,6 +65,11 @@ type landState struct {
 	// Before is the folder's snapshot and Commit what it becomes.
 	Applied bool   `json:"applied,omitempty"`
 	Before  string `json:"before,omitempty"`
+	// Index is the index git writes the folder through, which a restart looks at.
+	Index string `json:"index,omitempty"`
+
+	// Partial is a write that stopped halfway, whole: its commands may not be cut.
+	Partial string `json:"partial,omitempty"`
 
 	// moving marks the step a cancel cannot stop any more; cancelAsked is one that came then.
 	moving, cancelAsked bool
@@ -74,6 +79,8 @@ type landOutcome struct {
 	commit, reason   string
 	verified, landed bool
 	held, handed     bool
+	// partial says what a write that stopped halfway left, with the commands to finish and undo it.
+	partial string
 	// repair is what the job's author is asked to fix before the outcome is settled.
 	repair *repairFailure
 	// hooksChanged says the commit's files are not the ones the check ran on.
@@ -120,7 +127,7 @@ func (s *JobStore) startLandingLocked(j *Job) func() {
 	if st.Landing != nil {
 		// A move a restart cut off, which runLanding takes up first; too late to cancel.
 		next.Commit, next.Worktree, next.moving = st.Landing.Commit, st.Landing.Worktree, st.Landing.Commit != ""
-		next.Before = st.Landing.Before
+		next.Before, next.Index = st.Landing.Before, st.Landing.Index
 		next.Verified, next.HooksChanged = st.Landing.Verified, st.Landing.HooksChanged
 	}
 	st.Landing = next
@@ -151,14 +158,22 @@ func (s *JobStore) runLanding(ctx context.Context, j *Job, wait func(context.Con
 			return
 		}
 	}
-	if ctx.Err() != nil && !outcome.landed {
+	if ctx.Err() != nil && !outcome.landed && outcome.partial == "" {
 		outcome.reason = landCanceledBy
 	}
 	j.mu.RLock()
 	applies := j.Sync.Land == landApply
 	j.mu.RUnlock()
-	if applies && !outcome.keep {
-		dropApplyRefs(j)
+	if applies {
+		j.mu.RLock()
+		index := j.Sync.Landing.Index
+		j.mu.RUnlock()
+		if index != "" {
+			_ = os.RemoveAll(filepath.Dir(index))
+		}
+		if !outcome.keep {
+			dropApplyRefs(j)
+		}
 	}
 	if s.finishLanding(j, outcome) {
 		s.publishSync(j)
@@ -176,6 +191,7 @@ func (s *JobStore) finishLanding(j *Job, outcome landOutcome) bool {
 	st := j.Sync
 	l := st.Landing
 	l.moving = false
+	l.Partial = sanitizeSecretString(outcome.partial)
 	l.Held, l.Verified, l.Handed = outcome.held || outcome.landed, outcome.verified, outcome.handed
 	if outcome.landed {
 		l.State, l.Commit, l.Reason, l.HooksChanged = landLanded, outcome.commit, "", outcome.hooksChanged
@@ -252,24 +268,23 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	}
 
 	verified := false
-	release := func() {}
-	defer func() { release() }()
+	var stuck landOutcome
 	for moves := 0; ; moves++ {
 		if moves > maxLandMoves {
+			if stuck.reason != "" {
+				return stuck
+			}
 			return landWait("%s kept moving: it changed %d times while it was being landed", firstNonEmpty(st.Branch, root), moves)
 		}
 		s.setLanding(j, landMerging)
-		release()
 		var t *target
 		var index []string
 		if st.Land == landApply {
 			var now string
-			var done func()
-			if now, index, done, err = folderNow(ctx, root, j.ID); err == nil {
-				t, release = &target{Root: root, Tip: now, Worktree: root, Branch: applyFolder}, done
+			if now, index, err = folderNow(ctx, root, j.ID); err == nil {
+				t = &target{Root: root, Tip: now, Worktree: root, Branch: applyFolder}
 			}
 		} else {
-			release = func() {}
 			t, err = landTarget(ctx, root, st.Branch)
 		}
 		if err != nil {
@@ -319,6 +334,10 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		if st.Land == landApply {
 			outcome, again := s.applyTree(ctx, j, t, index, tree)
 			if again {
+				stuck = outcome
+				if why := j.applyStop(ctx); why != "" {
+					return landWait("%s, so nothing was changed in %s", why, root)
+				}
 				continue
 			}
 			return outcome
@@ -471,7 +490,7 @@ func (s *JobStore) moveLanding(ctx context.Context, j *Job, t *target, commit st
 		var partial *landPartialError
 		switch {
 		case errors.As(err, &partial):
-			return landWait("%v", err), false
+			return partialOutcome(t.Worktree, "", err), false
 		case asked:
 			return landWait("%s", landCanceledBy), false
 		case err == nil, errors.As(err, &moved), errors.Is(err, errLandHeadMoved):
@@ -489,6 +508,12 @@ func (s *JobStore) moveLanding(ctx context.Context, j *Job, t *target, commit st
 	s.warnUnclean(moveCtx, j, t, commit)
 	landMoved()
 	return landOutcome{landed: true, commit: commit, verified: verified, hooksChanged: hooksChanged}, false
+}
+
+func partialOutcome(worktree, when string, partial error) landOutcome {
+	out := landWait("%s%s may hold part of the landing", when, worktree)
+	out.partial = partial.Error()
+	return out
 }
 
 type landUnknownError struct{ err error }
@@ -849,7 +874,7 @@ func (s *JobStore) takeUpMove(j *Job) (landOutcome, bool) {
 		}
 		return landOutcome{landed: true, commit: l.Commit, verified: l.Verified, hooksChanged: l.HooksChanged}, true
 	case errors.As(err, &partial):
-		return landWait("the Supervisor restarted while it moved %s. %v", st.Branch, err), true
+		return partialOutcome(l.Worktree, "the Supervisor restarted while it moved "+st.Branch+": ", err), true
 	case err != nil:
 		out := landWait("whether %s got the commit %s could not be read: %v", st.Branch, l.Commit, err)
 		out.commit, out.unknown = l.Commit, true

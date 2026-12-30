@@ -894,17 +894,11 @@ func moveCheckedOut(ctx context.Context, t *target, commit string) error {
 		return &landOverwriteError{overlap}
 	}
 	landStep("head")
-	if err := refreshIndex(ctx, wt); err != nil {
-		return err
-	}
-	// A refusal comes before git writes anything; a failure after a clean rehearsal may not.
-	if err := moveGit(ctx, wt, "read-tree", "-n", "-m", "-u", t.Tip, commit); err != nil {
-		return err
-	}
 	if err := bringOver(ctx, wt, t.Tip, commit); err != nil {
 		fresh, cancel := context.WithTimeout(context.WithoutCancel(ctx), landCleanupLimit)
 		defer cancel()
-		written, readErr := dirtyOverlap(fresh, t, changed)
+		// A refusal comes before git writes anything; another failure may not.
+		written, _, readErr := sortWritten(fresh, wt, t.Tip, commit, changed, gitKilled(err))
 		if readErr == nil && len(written) == 0 {
 			return err
 		}
@@ -1003,7 +997,7 @@ func indexLock(ctx context.Context, worktree string) (string, error) {
 
 // partialMove says what is left in the worktree and how to finish or undo it by hand.
 func partialMove(ctx context.Context, t *target, commit string, paths []string, cause error) error {
-	wt := shellQuote(t.Worktree)
+	wt := quoteShell(t.Worktree)
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s may hold part of the landing", t.Worktree)
 	if cause != nil {
@@ -1024,13 +1018,13 @@ func partialMove(ctx context.Context, t *target, commit string, paths []string, 
 		}
 	}
 	fmt.Fprintf(&b, " To finish, run `%s` and then `git -C %s update-ref %s %s %s`. To undo, run that first command and then `%s`.",
-		reset(t.Tip, commit), wt, shellQuote("refs/heads/"+t.Branch), commit, t.Tip, reset(commit, t.Tip))
+		reset(t.Tip, commit), wt, quoteShell("refs/heads/"+t.Branch), commit, t.Tip, reset(commit, t.Tip))
 	return &landPartialError{b.String()}
 }
 
 // indexHolds reports whether the worktree's index has each of paths as commit does.
-func indexHolds(ctx context.Context, worktree, commit string, paths []string) (bool, error) {
-	out, err := gitOutput(ctx, worktree, nil, "diff-index", "--cached", "--name-only", "-z", "--no-renames", commit)
+func indexHolds(ctx context.Context, worktree string, env []string, commit string, paths []string) (bool, error) {
+	out, err := gitOutput(ctx, worktree, env, "diff-index", "--cached", "--name-only", "-z", "--no-renames", commit)
 	if err != nil {
 		return false, err
 	}
@@ -1082,7 +1076,7 @@ func finishMove(ctx context.Context, root, branch, commit, worktree string) (mov
 		return false, err
 	}
 	if on && !locked() {
-		if held, err := indexHolds(ctx, worktree, commit, changed); err != nil {
+		if held, err := indexHolds(ctx, worktree, nil, commit, changed); err != nil {
 			return false, err
 		} else if held {
 			now, err := gitCommit(ctx, root, "refs/heads/"+branch)
@@ -1097,11 +1091,11 @@ func finishMove(ctx context.Context, root, branch, commit, worktree string) (mov
 			}
 		}
 	}
-	paths, err := dirtyOverlap(ctx, t, changed)
-	if err != nil || len(paths) == 0 && !locked() {
+	written, _, err := sortWritten(ctx, worktree, tip, commit, changed, locked())
+	if err != nil || len(written) == 0 && !locked() {
 		return false, err
 	}
-	return false, partialMove(ctx, t, commit, paths, nil)
+	return false, partialMove(ctx, t, commit, written, nil)
 }
 
 func containsLanding(ctx context.Context, root, branch, commit string) (bool, error) {

@@ -889,6 +889,8 @@ function syncLine(sync, jobId) {
     // Two dots: what differs from the snapshot, also where the agent went below it.
     const since = landing?.since || sync.base;
     const diff = since ? `; see it with \`git diff ${since}..${sync.branch}\`` : "";
+    // Uncut: the commands that finish and undo a half written folder have to stay whole.
+    if (landing?.partial) return `${landing.apply ? "Your folder holds part of the change" : "A worktree holds part of the landing"}. ${landing.partial} Its work is on ${sync.branch}${diff}.${beside}`;
     if (landing?.apply && landing.state === "waiting" && landing.reason) {
         const yours = landing.handed ? " This is yours to solve now: bring what you need from that branch into your folder; if you cannot, ask the user." : "";
         return `Nothing was changed in your folder, because ${oneLine(landing.reason, 1500)}. Its work is on ${sync.branch}${diff}.${beside}${yours}`;
@@ -1736,7 +1738,7 @@ function createRemoteTool(pi, tracker, identity, hostQuestions) {
         query: str("models: substring of provider, id or selector; list/sessions: substring match"),
         machine: str("spawn/models/session/machines: exact id from machines; omitted means the default launch target. spawn with sync: \"auto\" lets the hub pick an SSH host by load and needs"),
         cwd: str("spawn/schedule: working directory on the destination (spawn with sync: a directory of your repo on the hub's machine, default this session's); sessions: working-directory substring"),
-        sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])), land: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("branch")])), allow_large: bool("only for after the user agreed to send large files"), needs: Type.Optional(Type.Array(Type.String(), { description: "with machine auto: tags, linux/darwin/win32, or programs the host must have, on top of the repo's needs" })) })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>. When the job ends done it is also put on the branch it started from as one commit, after a clean merge and the repo's check command; otherwise, or with {land: \"branch\"}, it only waits on supervisor/<job id>. Uncommitted work is never overwritten." })),
+        sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])), land: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("branch"), Type.Literal("apply")])), allow_large: bool("only for after the user agreed to send large files"), needs: Type.Optional(Type.Array(Type.String(), { description: "with machine auto: tags, linux/darwin/win32, or programs the host must have, on top of the repo's needs" })) })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>. When the job ends done it is also put on the branch it started from as one commit, after a clean merge and the repo's check command; otherwise, or with {land: \"branch\"}, it only waits on supervisor/<job id>. Uncommitted work is never overwritten." })),
         agent: str("spawn with sync: run the job as this `task` agent, sending the hub its name, system prompt, tools, model, thinking level, spawns and your omp version."),
         model: str("spawn/schedule: model override, interpreted on the destination"),
         thinking: str("spawn/schedule: reasoning effort"),
@@ -1827,7 +1829,7 @@ function createRemoteTool(pi, tracker, identity, hostQuestions) {
             const sync = params.sync === true ? {} : params.sync || undefined;
             if (sync !== undefined) {
                 if (op !== "spawn") return fail(`sync only works with op spawn: the snapshot of your files is taken when a job starts, and ${op} starts none from them. Leave sync out. Nothing was sent.`, { op });
-                if (!isRecord(sync)) return fail("sync takes true or {from: \"working\" | \"commit\", land: \"auto\" | \"branch\"}. Nothing was sent.", { op });
+                if (!isRecord(sync)) return fail("sync takes true or {from: \"working\" | \"commit\", land: \"auto\" | \"branch\" | \"apply\"}. Nothing was sent.", { op });
             }
             const agentName = params.agent?.trim();
             if (agentName && (op !== "spawn" || sync === undefined)) return fail("agent only works with op spawn together with sync. Add sync, or leave agent out. Nothing was sent.", { op });

@@ -228,6 +228,15 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 		return err
 	}
 	dropAgentPrompt(key.id)
+	// Kept until now for the commands of a half written folder.
+	for _, j := range jobs {
+		j.mu.RLock()
+		applies := j.Sync.Land == landApply
+		j.mu.RUnlock()
+		if applies {
+			dropApplyRefs(j)
+		}
+	}
 	now := time.Now()
 	for _, j := range jobs {
 		j.mu.Lock()

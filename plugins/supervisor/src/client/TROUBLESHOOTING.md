@@ -130,7 +130,9 @@ The result says why. Its work is on `supervisor/<job id>`; see it with `git diff
 - `the session that started the job ended`: nothing is written into a folder whose session is gone. Bring in what you need by hand.
 - `ignored files are in the way`: move the named files, then take the work from the branch.
 - A conflict the job's agent could not solve: merge the named files by hand.
-- `holds part of the change`: the hub or its machine stopped while git wrote. Save edits of your own in the listed files, then run the finish or the undo command from the reason. Both are `sh` commands.
+- `holds part of the change`: git was cut off while it wrote into your folder. `sync.landing.partial` names the files. Save your own edits and files there, then run its finish or its undo command; both are `git` commands.
+- `git cannot write ... skip-worktree, outside the sparse checkout or a submodule`: nothing was changed. Take what you need from the branch yourself.
+- `index.lock exists`: a git command ran in the folder for more than 20 seconds, or one was interrupted and left the file. Remove it once no git command runs there.
 
 ### The job ends as an error
 
@@ -176,7 +178,7 @@ The result says why. Its work is on `supervisor/<job id>`; see it with `git diff
 - **`the change touches ..., which belongs to the hooks folder`**: read the change on the branch, then merge it yourself.
 - **`the hooks cannot run: the worktree the job started in is gone`**: merge the branch yourself in a worktree that has the hooks.
 - **`index.lock': File exists`**: another git command ran in the repo for more than 20 seconds, or one was interrupted and left the file. Remove the file it names once no git command runs.
-- **`may hold part of the landing`**: git was cut off while it updated your files, or could not take them back. Save your own edits in the named files, then run the commands in the reason to finish or undo the update. Remove `index.lock` first if the reason says so.
+- **`may hold part of the landing`**: git was cut off while it updated your files, or could not take them back. Save your own edits in the named files, then run the commands in `sync.landing.partial` to finish or undo the update. Remove `index.lock` first if it says so.
 
 ### No check command was saved
 

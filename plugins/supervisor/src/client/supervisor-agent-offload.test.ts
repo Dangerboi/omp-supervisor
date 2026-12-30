@@ -332,3 +332,14 @@ test("repo offload sets the mode, and show says it", async () => {
   expect(out[1]).toContain("offload: remote_first");
   expect(out[2]).toContain("Usage:");
 });
+
+test("a half written folder is reported as such, with its commands whole", async () => {
+  const partial = `/repo holds part of the change. To finish, run \`${"git ".repeat(500)}finish\`. To undo, run \`${"git ".repeat(500)}undo\`.`;
+  const sync = { landed: false, branch: "supervisor/sub_1", base: "abc", landing: { apply: true, state: "waiting", reason: "/repo holds part of the change", partial } };
+  const h = await harness(hubPlacing([there()], (name, args) => name === "events" ? { job_id: args.job_id, ...page("done", { sync }) }
+    : name === "result" ? { status: "done", report: "r", sync } : undefined));
+  await h.task(batch({ name: "One", agent: "task", task: "w", solutionSpace: "x" }));
+  const text = await h.started[0].run(signal());
+  expect(text).not.toContain("Nothing was changed");
+  expect(text).toContain(partial);
+});
