@@ -278,19 +278,17 @@ func (s *JobStore) startReleased(spec jobSpec, decided *jobSync, decide func(*Jo
 		return nil
 	}
 	st := j.Sync
-	next := *decided
-	next.Root, next.cancel, next.launched, next.Held = st.Root, st.cancel, st.launched, st.Held
-	added := next.Warnings
-	next.Warnings = st.Warnings
-	for _, note := range added {
-		next.addWarningsLocked(note.Machine, note.Text)
+	root := st.Root
+	st.Phase, st.syncPlan = decided.Phase, decided.syncPlan
+	st.Root = root
+	for _, note := range decided.Warnings {
+		st.addWarningsLocked(note.Machine, note.Text)
 	}
-	if next.Placement == nil {
-		next.Placement = st.Placement
+	if decided.Placement != nil {
+		st.Placement = decided.Placement
 	}
-	*st = next
 	decide(j)
-	j.reportAccessModel(next.Access)
+	j.reportAccessModel(st.Access)
 	j.mu.Unlock()
 	if err := s.save(j); err != nil {
 		return err

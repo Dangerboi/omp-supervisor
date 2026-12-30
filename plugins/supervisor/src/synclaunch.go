@@ -347,14 +347,13 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Jo
 			Root: snap.Root, CommonDir: snap.CommonDir, Subdir: snap.Subdir, Branch: snap.Branch, Head: snap.Head, Base: snap.Base,
 			RepoKey: syncRepoKey(hub, snap.CommonDir), CheckoutID: job.ID,
 			Setup: config.Setup, Check: config.Check, Platform: hello.Platform, EnvFile: config.EnvFile, HostCopy: config.HostCopies[spec.Machine],
-			Land:     land,
-			Attached: spec.Sync.Attached,
-			Agent:    kept,
-			Access:   l.access,
-			PickID:   ompTakesSessionID(hello.Omp),
+			Land:   land,
+			Agent:  kept,
+			Access: l.access,
+			PickID: ompTakesSessionID(hello.Omp),
 		},
-		syncRun:     syncRun{cancel: cancel, launched: launched},
 		syncOutcome: syncOutcome{Proposal: spec.Sync.propose, Warnings: warnings},
+		syncMerge:   syncMerge{Attached: spec.Sync.Attached},
 	}
 	if l.held == nil {
 		job.Sync.Placement = l.placement

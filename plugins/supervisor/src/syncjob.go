@@ -118,8 +118,7 @@ type syncPlan struct {
 	PickID bool `json:"pick_id,omitempty"`
 	// Land is "branch" for work that must wait on its branch, "apply" for work that is written into
 	// the folder instead.
-	Land     string `json:"land,omitempty"`
-	Attached bool   `json:"attached,omitempty"`
+	Land string `json:"land,omitempty"`
 }
 
 // syncRun is the current launch and the background step that works for the job.
@@ -180,7 +179,8 @@ type syncMerge struct {
 	// LandCheckout says the host may still hold the checkout the check ran in.
 	LandCheckout bool `json:"land_checkout,omitempty"`
 	// Landed marks work the user's branch has taken, so the checkout is not needed any more.
-	Landed bool `json:"landed,omitempty"`
+	Landed   bool `json:"landed,omitempty"`
+	Attached bool `json:"attached,omitempty"`
 	// Unread says that no session has read an attached continuation yet: it needs one to be applied,
 	// and the limit on an unread job does not run before the first read.
 	Unread bool `json:"unread,omitempty"`
@@ -250,7 +250,7 @@ func (s *jobSync) next() *jobSync {
 	}
 	return &jobSync{
 		syncPlan:  s.syncPlan,
-		syncMerge: syncMerge{SetupBase: s.SetupBase, FrameBase: frame, Unread: s.Attached, Repair: repair},
+		syncMerge: syncMerge{SetupBase: s.SetupBase, FrameBase: frame, Attached: s.Attached, Unread: s.Attached, Repair: repair},
 	}
 }
 

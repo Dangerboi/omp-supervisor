@@ -712,3 +712,19 @@ func TestNoCompletionNoticeNamesAHiddenHost(t *testing.T) {
 		}
 	}
 }
+
+func TestAHeldJobReadWhileItWaitedIsNotAppliedAfterItsSessionEnded(t *testing.T) {
+	e := newHoldEnv(t)
+	e.private[e.repo] = map[string]any{"enabled": true, "secret_scan": false}
+	e.save()
+	e.down()
+	job, _ := e.held(e.host.Alias, map[string]any{"sync": map[string]any{"land": "apply"}, "parent_session_id": "s1"})
+	for _, gone := range []bool{false, true} {
+		callTool(t, handleEvents, map[string]any{"job_id": job.ID, "watcher_session_id": "s1", "watcher_gone": gone})
+	}
+	e.up()
+	e.syncEnv.waits(job, "session", "ended")
+	if e.read("held.txt") != "missing" || e.branchFile(job, "held.txt") != "held.txt" {
+		t.Fatalf("held.txt %q: the folder changed, or the work is not on its branch", e.read("held.txt"))
+	}
+}
