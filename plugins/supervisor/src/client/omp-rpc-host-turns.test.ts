@@ -7,13 +7,15 @@ import { cleanup, newHost, until } from "./omp-rpc-host-harness";
 setDefaultTimeout(30_000);
 afterEach(cleanup);
 
-type Step = { user?: string; assistant?: string; accepted?: true; end?: Step[] };
+type Step = { user?: string; assistant?: string; accepted?: true; start?: true; end?: Step[] };
 type Case = {
 	name: string;
 	launches: { prompt?: string; steps: Step[] }[];
 	report: string;
 	added: string;
 	added_turn: boolean;
+	// These two are of the last launch.
+	prompt_accepted?: boolean;
 	prompt_taken?: boolean;
 };
 
@@ -24,6 +26,7 @@ const message = ({ user, assistant }: Step) => ({
 });
 const frame = (step: Step) =>
 	step.accepted ? { type: "response", id: "p", command: "prompt", success: true }
+	: step.start ? { type: "agent_start" }
 	: step.end ? { type: "agent_end", messages: step.end.map(message) }
 	: { type: "message_end", message: message(step) };
 
@@ -42,7 +45,7 @@ for (const row of cases) {
 			}
 		};
 		// Each launch has its own record; the hub keeps what an earlier one said until a later one says something.
-		let report = "", added = "", addedTurn = false, taken = false;
+		let report = "", added = "", addedTurn = false, accepted = false, taken = false;
 		for (const [n, { prompt, steps }] of row.launches.entries()) {
 			const run = host.start({ cwd, max_time: "5m", job_id: "job1", hub_id: "hub", added_turn: addedTurn });
 			await until("omp", () => host.pids("omps").length > n && saved()?.omp === host.pids("omps")[n]);
@@ -54,11 +57,13 @@ for (const row of cases) {
 			report = record.report || report;
 			added = record.added || added;
 			addedTurn = record.added_turn === true;
+			accepted = record.prompt_accepted === true;
 			taken = record.prompt_taken === true;
 			run.child.stdin.end();
 			await run.done;
 		}
 		expect({ report, added, addedTurn }).toEqual({ report: row.report, added: row.added, addedTurn: row.added_turn });
+		if (row.prompt_accepted !== undefined) expect(accepted).toBe(row.prompt_accepted);
 		if (row.prompt_taken !== undefined) expect(taken).toBe(row.prompt_taken);
 	});
 }

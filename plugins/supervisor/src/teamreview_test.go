@@ -484,7 +484,7 @@ func TestSharedTurnCases(t *testing.T) {
 	}
 	type step struct {
 		User, Assistant *string
-		Accepted        bool
+		Accepted, Start bool
 		End             []step
 	}
 	var cases []struct {
@@ -494,8 +494,10 @@ func TestSharedTurnCases(t *testing.T) {
 			Steps  []step
 		}
 		Report, Added string
-		AddedTurn     bool  `json:"added_turn"`
-		PromptTaken   *bool `json:"prompt_taken"`
+		AddedTurn     bool `json:"added_turn"`
+		// These two are of the last launch.
+		PromptAccepted *bool `json:"prompt_accepted"`
+		PromptTaken    *bool `json:"prompt_taken"`
 	}
 	if err := json.Unmarshal(raw, &cases); err != nil {
 		t.Fatal(err)
@@ -514,14 +516,17 @@ func TestSharedTurnCases(t *testing.T) {
 		t.Run(row.Name, func(t *testing.T) {
 			job := &Job{ID: fmt.Sprintf("sub_turn_%d", i), Steerable: true, Status: "running", Sync: &jobSync{}}
 			globalStore.add(job)
+			var child *rpcChild
 			for _, launch := range row.Launches {
 				job.Sync.Unsent = launch.Prompt
-				child := &rpcChild{job: job, resumingAdded: job.TurnAdded, initialPrompt: launch.Prompt, initialPromptID: "p"}
+				child = &rpcChild{job: job, resumingAdded: job.TurnAdded, initialPrompt: launch.Prompt, initialPromptID: "p"}
 				for _, next := range launch.Steps {
 					switch {
 					case next.Accepted:
 						yes := true
 						child.handleFrame(rpcFrame{Type: "response", ID: "p", Command: "prompt", Success: &yes})
+					case next.Start:
+						child.handleFrame(rpcFrame{Type: "agent_start"})
 					case next.End != nil:
 						end := rpcFrame{Type: "agent_end"}
 						for _, said := range next.End {
@@ -539,6 +544,9 @@ func TestSharedTurnCases(t *testing.T) {
 			}
 			if job.Report != row.Report || job.Added != row.Added || job.TurnAdded != row.AddedTurn {
 				t.Errorf("report = %q, added = %q, added turn = %v", job.Report, job.Added, job.TurnAdded)
+			}
+			if row.PromptAccepted != nil && child.promptAccepted != *row.PromptAccepted {
+				t.Errorf("accepted = %v", child.promptAccepted)
 			}
 			if row.PromptTaken != nil && (job.Sync.Unsent == "") != *row.PromptTaken {
 				t.Errorf("unsent = %q", job.Sync.Unsent)

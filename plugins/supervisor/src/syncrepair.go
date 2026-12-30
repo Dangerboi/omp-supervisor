@@ -42,14 +42,15 @@ type undecidedFiles struct {
 }
 
 // repairRecord is all a job keeps of its last repair. A record is replaced, never changed, and only this file reads
-// or makes one; the rest of the hub says what happened, in this order:
+// or makes one. The rest of the hub says what happened:
 //
-//	begun       before the checkout is touched, and saved
-//	handedOver  the author is resumed
+//	begun                  before the checkout is touched, and saved
+//	handedOver             the author is resumed
 //	repairTurnEndedLocked  the first end of any turn of the job, a follow-up's too
-//	closeRepairLocked      the work of that turn was collected
-//	continued   a follow-up job takes the checkout over
+//	closeRepairLocked      the work of that turn was collected, also after the job's end
+//	pruneUndecided         a result is about to land
 //	endRepairLocked        the job ends while its author repairs
+//	continued              a follow-up job takes the checkout over
 type repairRecord struct {
 	// Job is whose repair it is: a continuation keeps the record, and its own tries.
 	Job string `json:"job"`
@@ -107,7 +108,7 @@ func (r *repairRecord) continued(held bool) *repairRecord {
 		return nil
 	}
 	next := *r
-	next.Done = false
+	next.Done, next.Confirmed = false, false
 	if held {
 		next.Undecided = nil
 	}

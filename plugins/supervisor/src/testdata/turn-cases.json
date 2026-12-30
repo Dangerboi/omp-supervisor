@@ -193,6 +193,72 @@
 		"report": "task report", "added": "noted", "added_turn": true
 	},
 	{
+		"name": "a turn for each prompt",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"end": []},
+				{"start": true},
+				{"user": "do more"},
+				{"assistant": "steered"},
+				{"end": []}
+			]}
+		],
+		"report": "steered", "added": "", "added_turn": false
+	},
+	{
+		"name": "a turn of its own for a job's message",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"end": []},
+				{"start": true},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"},
+				{"assistant": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+				{"end": []}
+			]}
+		],
+		"report": "task report", "added": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "added_turn": true
+	},
+	{
+		"name": "a turn that has just begun",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"end": []},
+				{"start": true},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"},
+				{"assistant": "noted"},
+				{"end": []},
+				{"start": true}
+			]}
+		],
+		"report": "task report", "added": "noted", "added_turn": true
+	},
+	{
+		"name": "a turn of the task after one of a job's message",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"end": []},
+				{"start": true},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"},
+				{"assistant": "noted"},
+				{"end": []},
+				{"start": true},
+				{"user": "[Team message tm_4 from the session that started you, sent while you could not take it.]\nalso this"},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"},
+				{"assistant": "both done"},
+				{"end": []}
+			]}
+		],
+		"report": "both done", "added": "noted", "added_turn": false
+	},
+	{
 		"name": "a resumed turn of the task",
 		"launches": [
 			{"steps": [
@@ -271,6 +337,22 @@
 		"report": "both", "added": "", "added_turn": false
 	},
 	{
+		"name": "a prompt just sent",
+		"launches": [
+			{"prompt": "the task", "steps": []}
+		],
+		"report": "", "added": "", "added_turn": false, "prompt_accepted": false, "prompt_taken": false
+	},
+	{
+		"name": "a prompt omp has only just answered",
+		"launches": [
+			{"prompt": "the task", "steps": [
+				{"accepted": true}
+			]}
+		],
+		"report": "", "added": "", "added_turn": false, "prompt_accepted": true, "prompt_taken": false
+	},
+	{
 		"name": "a prompt omp has answered but not stored",
 		"launches": [
 			{"prompt": "the task", "steps": [
@@ -278,7 +360,7 @@
 				{"user": "another message"}
 			]}
 		],
-		"report": "", "added": "", "added_turn": false, "prompt_taken": false
+		"report": "", "added": "", "added_turn": false, "prompt_accepted": true, "prompt_taken": false
 	},
 	{
 		"name": "a prompt omp has stored",
@@ -288,7 +370,7 @@
 				{"user": "the task"}
 			]}
 		],
-		"report": "", "added": "", "added_turn": false, "prompt_taken": true
+		"report": "", "added": "", "added_turn": false, "prompt_accepted": true, "prompt_taken": true
 	},
 	{
 		"name": "a stored prompt with text around it",
@@ -298,7 +380,7 @@
 				{"user": "Read this first.\n\nthe task\n"}
 			]}
 		],
-		"report": "", "added": "", "added_turn": false, "prompt_taken": true
+		"report": "", "added": "", "added_turn": false, "prompt_accepted": true, "prompt_taken": true
 	},
 	{
 		"name": "a reply before omp has answered the prompt",
@@ -308,7 +390,7 @@
 				{"accepted": true}
 			]}
 		],
-		"report": "early", "added": "", "added_turn": false, "prompt_taken": false
+		"report": "early", "added": "", "added_turn": false, "prompt_accepted": true, "prompt_taken": false
 	},
 	{
 		"name": "a reply to a prompt omp has reworded",
@@ -319,6 +401,6 @@
 				{"assistant": "a reply"}
 			]}
 		],
-		"report": "a reply", "added": "", "added_turn": false, "prompt_taken": true
+		"report": "a reply", "added": "", "added_turn": false, "prompt_accepted": true, "prompt_taken": true
 	}
 ]
