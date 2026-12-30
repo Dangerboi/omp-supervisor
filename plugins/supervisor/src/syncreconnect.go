@@ -125,14 +125,11 @@ func (s *JobStore) loseConnectionLocked(j *Job, cause string) {
 // resumeLocked asks the host about the job's run and starts omp on its session again.
 func (s *JobStore) resumeLocked(j *Job) {
 	st := j.Sync
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
 	st.Phase = syncReconnecting
-	st.cancel, st.launched = cancel, done
+	ctx, done := st.beginStartLocked()
 	j.PID, j.Retry, j.turnBusy = 0, nil, false
 	goSync(func() {
-		defer close(done)
-		defer cancel()
+		defer done()
 		s.reconnect(ctx, j)
 	})
 }

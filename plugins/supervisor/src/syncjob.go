@@ -589,6 +589,18 @@ func (s *JobStore) publishSync(j *Job) {
 	compressCaptureLogged(s, j)
 }
 
+// beginStartLocked opens a background step that works for the job: the job's end cancels ctx, and what
+// stops the agent waits until done is called. The job's mu is held, or nothing else has the job yet.
+func (st *jobSync) beginStartLocked() (ctx context.Context, done func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	launched := make(chan struct{})
+	st.cancel, st.launched = cancel, launched
+	return ctx, func() {
+		cancel()
+		close(launched)
+	}
+}
+
 func (s *JobStore) finishSync(j *Job) {
 	s.save(j)
 	s.stopSyncAgent(j)

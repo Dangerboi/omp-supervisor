@@ -142,8 +142,9 @@ func (s *JobStore) launchQuotaResume(j *Job) (int, error) {
 	spec := j.continuationSpecLocked()
 	if j.Sync != nil {
 		// Ending the job ends what this start waits for.
-		ctx, cancel := context.WithCancel(context.Background())
-		spec.ctx, j.Sync.cancel = ctx, cancel
+		ctx, done := j.Sync.beginStartLocked()
+		defer done()
+		spec.ctx = ctx
 	}
 	caller := j.Caller
 	j.mu.Unlock()

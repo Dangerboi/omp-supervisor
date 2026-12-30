@@ -1933,7 +1933,7 @@ func startJob(spec jobSpec) (*Job, error) {
 			job.captureDone = make(chan struct{})
 		}
 		if spec.Sync != nil {
-			job.Sync = spec.Sync.prior.next()
+			job.Sync = spec.Sync.prior
 			job.Sync.Phase = syncWorking
 			// A first start without an attach is always remote, so the launch line is there.
 			job.beginTurnLocked(launch["launch_id"].(string), spec.Prompt, true)
@@ -2025,13 +2025,9 @@ func startJob(spec jobSpec) (*Job, error) {
 
 	var child *rpcChild
 	if spec.Sync != nil {
-		worker := job
-		if spec.attach != nil {
-			worker = spec.attach.job
-		}
-		worker.mu.Lock()
-		worker.Sync.NoTeam = !grant.Team
-		worker.mu.Unlock()
+		job.mu.Lock()
+		job.Sync.NoTeam = !grant.Team
+		job.mu.Unlock()
 	}
 	if spec.attach != nil {
 		if child, err = store.attachWorker(spec, grant.ModelRules, cmd, cancelFn, stdin, stdout, logFile, stderrFile, wait); err != nil {

@@ -61,6 +61,9 @@ fs.appendFileSync(path.join(dir, "args.jsonl"), JSON.stringify(args) + "\n");
 const at = args.indexOf("-R");
 if (at >= 0 && fs.existsSync(path.join(dir, "mute-forward"))) {
   fs.writeFileSync(path.join(dir, "hung-forward"), String(process.pid));
+  // A helper that keeps stderr open makes the start go on for a while after this ssh is killed.
+  if (fs.readFileSync(path.join(dir, "mute-forward"), "utf8") === "linger")
+    require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 4000)"], { detached: true, stdio: ["ignore", "ignore", "inherit"] }).unref();
   return setInterval(() => {}, 1000);
 }
 if (at >= 0) {
@@ -586,6 +589,35 @@ func TestCancelDuringAQuotaResumeEndsItsStart(t *testing.T) {
 		t.Fatal("the resume went on waiting for the port after the cancel")
 	}
 	if result := e.final(job); result["status"] != "canceled" {
+		t.Fatalf("result: %v", result)
+	}
+}
+
+func TestACancelDuringAQuotaResumeCollectsOnlyAfterItsStartEnded(t *testing.T) {
+	e := newAccessEnv(t, newSyncEnv(t), syncFakeOmp, nil)
+	job := e.start("[quota]", accessModel)
+	e.quotaPaused(job)
+	if err := os.WriteFile(filepath.Join(e.host.Dir, "mute-forward"), []byte("linger"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resumed := make(chan struct{})
+	go func() {
+		defer close(resumed)
+		globalStore.resumeAfterQuota(job)
+	}()
+	e.until("ssh to be asked for the forward", func() bool { return e.mutedPid() > 0 })
+	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
+	time.Sleep(time.Second)
+	select {
+	case <-resumed:
+		t.Fatal("the start ended too soon to be overtaken")
+	default:
+	}
+	if n := e.ops("sync_collect"); n != 0 {
+		t.Fatalf("collected %d times while the start still ran", n)
+	}
+	<-resumed
+	if result := e.final(job); result["status"] != "canceled" || e.ops("sync_collect") == 0 {
 		t.Fatalf("result: %v", result)
 	}
 }

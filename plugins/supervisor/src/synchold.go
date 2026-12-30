@@ -177,21 +177,17 @@ func (spec jobSpec) canAnswer() bool {
 
 // holdSync starts the wait for a held job's host. The job's mu is not held.
 func (s *JobStore) holdSync(j *Job) {
-	ctx, cancel := context.WithCancel(context.Background())
-	launched := make(chan struct{})
 	j.mu.Lock()
 	if j.agentOverLocked() {
 		j.mu.Unlock()
-		cancel()
 		// It ended meanwhile; what it left is dropped.
 		s.settlePrepare(j, nil)
 		return
 	}
-	j.Sync.cancel, j.Sync.launched = cancel, launched
+	ctx, done := j.Sync.beginStartLocked()
 	j.mu.Unlock()
 	goSync(func() {
-		defer close(launched)
-		defer cancel()
+		defer done()
 		s.settlePrepare(j, s.waitForHost(ctx, j))
 	})
 }

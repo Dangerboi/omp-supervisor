@@ -337,8 +337,6 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Jo
 		}
 	}
 
-	prepareCtx, cancel := context.WithCancel(context.Background())
-	launched := make(chan struct{})
 	job.CWD = ""
 	job.Sync = &jobSync{
 		Phase: syncPreparing,
@@ -382,6 +380,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Jo
 		// Before the job is counted, so that no other choice counts it twice.
 		l.slot.attach(job.ID)
 	}
+	prepareCtx, done := job.Sync.beginStartLocked()
 	spec.prepared = nil
 	store.add(job)
 	job.mu.Lock()
@@ -394,17 +393,16 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Jo
 	}
 	// The ref is written only once a record names the job, so a killed hub leaves none behind.
 	if err := snap.keep(context.Background()); err != nil {
-		close(launched)
+		done()
 		store.settlePrepare(job, fmt.Errorf("the snapshot could not be stored: %w", err))
 		return job, nil
 	}
 	if l.held != nil {
-		close(launched)
-		cancel()
+		done()
 		store.holdSync(job)
 		return job, nil
 	}
-	goSync(func() { store.prepareSync(prepareCtx, job, spec, remote, launched) })
+	goSync(func() { store.prepareSync(prepareCtx, job, spec, remote, done) })
 	return job, nil
 }
 
@@ -426,10 +424,9 @@ func continueSyncLater(spec jobSpec, job *Job, limit time.Duration) (*Job, error
 	}
 	logFile.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	launched := make(chan struct{})
-	job.Sync = spec.Sync.prior.next()
-	job.Sync.Phase, job.Sync.cancel, job.Sync.launched = syncPreparing, cancel, launched
+	job.Sync = spec.Sync.prior
+	job.Sync.Phase = syncPreparing
+	ctx, done := job.Sync.beginStartLocked()
 	job.reportAccessModel(job.Sync.Access)
 	job.captureDone = make(chan struct{})
 	if limit > 0 {
@@ -443,7 +440,7 @@ func continueSyncLater(spec jobSpec, job *Job, limit time.Duration) (*Job, error
 	spec.attach = &workerAttach{job: job, logPath: job.LogPath}
 	spec.ctx = ctx
 	goSync(func() {
-		defer close(launched)
+		defer done()
 		store.settlePrepare(job, store.startPrepared(ctx, job, spec))
 	})
 	return job, nil
@@ -469,8 +466,8 @@ func (s *JobStore) beginLaunch(attach *workerAttach, launchID, prompt string) er
 	return s.save(j)
 }
 
-func (s *JobStore) prepareSync(ctx context.Context, j *Job, spec jobSpec, remote *remoteMachine, launched chan struct{}) {
-	defer close(launched)
+func (s *JobStore) prepareSync(ctx context.Context, j *Job, spec jobSpec, remote *remoteMachine, done func()) {
+	defer done()
 	s.settlePrepare(j, s.sendAndStart(ctx, j, spec, remote))
 }
 
