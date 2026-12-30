@@ -456,8 +456,8 @@ exec `+shellQuote(real)+` "$@"
 	job.mu.RLock()
 	defer job.mu.RUnlock()
 	// The commit stays on record: the branch may well hold it.
-	if job.Sync.Landing.Commit != e.git("rev-parse", "main") {
-		t.Fatalf("kept %q", job.Sync.Landing.Commit)
+	if job.Sync.Landing.Unknown != e.git("rev-parse", "main") {
+		t.Fatalf("kept %q", job.Sync.Landing.Unknown)
 	}
 }
 

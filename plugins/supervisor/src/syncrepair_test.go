@@ -771,7 +771,7 @@ func TestAContinuationAfterARepairRepairsItsOwnConflict(t *testing.T) {
 
 func TestTipCheckAnswersAreBounded(t *testing.T) {
 	for i := range maxTipChecks * 3 {
-		keepTipCheck(t.Name()+strconv.Itoa(i), "broken")
+		keepTipCheck(t.Name()+strconv.Itoa(i), checkFailure{why: "broken"})
 	}
 	kept := 0
 	tipChecks.Range(func(any, any) bool { kept++; return true })

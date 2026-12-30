@@ -694,6 +694,13 @@ func (e *syncEnv) restart(job *Job) *Job {
 			e.t.Fatal(err)
 		}
 	}
+	// An apply's index is under the data folder, where the git of a killed hub may still write it.
+	applies := filepath.Join(filepath.Dir(old.dataDir), "apply")
+	if _, err := os.Stat(applies); err == nil {
+		if err := os.Symlink(applies, filepath.Join(next, "apply")); err != nil {
+			e.t.Fatal(err)
+		}
+	}
 	job.mu.Lock()
 	job.Status = "canceled"
 	cancel, pid, monitor := job.Sync.cancel, job.PID, job.monitorDone

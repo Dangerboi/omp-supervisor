@@ -122,11 +122,11 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	// The plugin asks for every task here, so a repository whose config keeps work away answers
 	// before any host or load is asked. A config that cannot be read is told only when it matters.
 	const landsOnBranch = `"land" is "branch", so no work may reach the folder`
-	if private.land != nil && *private.land == "branch" {
+	if private.keepsFromLanding() {
 		return stay(landsOnBranch)
 	}
 	repo, commonRoot, repoErr := placeConfig(ctx, cwd, commonDir, private)
-	if repoErr == nil && repo.Land == "branch" {
+	if repoErr == nil && repo.Land == landBranch {
 		return stay(landsOnBranch)
 	}
 	pool, err := loadHostPool(ask.caller)
@@ -250,7 +250,7 @@ func placeConfig(ctx context.Context, cwd, commonDir string, private *configKeys
 	if err != nil || head == "" {
 		return &repoConfig{Needs: private.needs}, root, err
 	}
-	repo, err := loadRepoConfig(ctx, &repoSnapshot{Root: root, CommonDir: commonDir, Base: head}, "")
+	repo, err := loadRepoSettings(ctx, &repoSnapshot{Root: root, CommonDir: commonDir, Base: head})
 	return repo, root, err
 }
 

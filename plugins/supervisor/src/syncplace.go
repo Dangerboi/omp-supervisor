@@ -373,8 +373,7 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 			return nil, err
 		}
 	}
-	// Needs do not depend on the platform, which no host is chosen for yet.
-	repo, err := loadRepoConfig(ctx, placed.snap, "")
+	repo, err := loadRepoSettings(ctx, placed.snap)
 	if err != nil {
 		return nil, err
 	}

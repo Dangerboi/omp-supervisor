@@ -9,7 +9,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -21,7 +20,6 @@ import (
 // The folder's index.lock is held for the check and the write, so that no git command of the user's
 // runs in between.
 const (
-	landApply   = "apply"
 	applyStem   = "apply-"
 	applyFolder = "your folder"
 
@@ -81,6 +79,8 @@ func sessionThere(ctx context.Context, j *Job) bool {
 // applyDir holds the index of a job's apply, at a path a restart knows.
 func applyDir(jobID string) string { return filepath.Join(syncDataDir(), "apply", jobID) }
 
+func applyIndex(jobID string) string { return filepath.Join(applyDir(jobID), "index") }
+
 func indexEnv(index string) []string { return []string{"GIT_INDEX_FILE=" + index} }
 
 // folderNow commits the folder's files, ignored ones left out, without touching its index. The
@@ -96,8 +96,8 @@ func folderNow(ctx context.Context, root, jobID string) (commit string, env []st
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", nil, err
 	}
-	env = indexEnv(filepath.Join(dir, "index"))
-	err = copyIndex(ctx, root, filepath.Join(dir, "index"))
+	env = indexEnv(applyIndex(jobID))
+	err = copyIndex(ctx, root, applyIndex(jobID))
 	var head string
 	if err == nil {
 		head, err = gitCommit(ctx, root, "HEAD")
@@ -191,16 +191,15 @@ func (j *Job) applyStop(ctx context.Context) string {
 	return ""
 }
 
-// applyTree writes what tree changes against the folder's snapshot t.Tip into the folder. again says
-// that nothing was written because the folder changed, so it has to be merged anew; the outcome then
-// says why, should that go on.
-func (s *JobStore) applyTree(ctx context.Context, j *Job, t *target, env []string, tree string) (outcome landOutcome, again bool) {
-	root := t.Root
-	changed, err := landChangedPaths(ctx, root, t.Tip, tree)
+// applyToFolder writes what tree changes against the folder's snapshot tip into the folder. again
+// says that nothing was written because the folder changed, so it has to be merged anew; the outcome
+// then says why, should that go on.
+func (s *JobStore) applyToFolder(ctx context.Context, j *Job, root, tip string, env []string, tree string) (outcome landOutcome, again bool) {
+	changed, err := landChangedPaths(ctx, root, tip, tree)
 	if err != nil {
 		return landWait("%v", err), false
 	}
-	after, err := hubCommit(ctx, root, jobRef(applyStem+j.ID, "merged"), "omp-supervisor apply of "+j.ID, tree, nil, t.Tip)
+	after, err := hubCommit(ctx, root, jobRef(applyStem+j.ID, "merged"), "omp-supervisor apply of "+j.ID, tree, nil, tip)
 	if err != nil {
 		return landWait("the combined files could not be kept: %v", err), false
 	}
@@ -220,8 +219,7 @@ func (s *JobStore) applyTree(ctx context.Context, j *Job, t *target, env []strin
 	}
 	j.mu.Lock()
 	l := j.Sync.Landing
-	l.moving, l.Before, l.Commit, l.Worktree = true, t.Tip, after, root
-	l.Index = filepath.Join(applyDir(j.ID), "index")
+	l.Move = &landMove{Before: tip, Commit: after, Worktree: root}
 	j.mu.Unlock()
 	// A restart compares the folder with these two commits, so they are saved before a file is written.
 	if err := s.save(j); err != nil {
@@ -229,7 +227,7 @@ func (s *JobStore) applyTree(ctx context.Context, j *Job, t *target, env []strin
 	}
 	unmoved := func() {
 		j.mu.Lock()
-		l.moving, l.Before, l.Commit, l.Worktree = false, "", "", ""
+		l.Move = nil
 		j.mu.Unlock()
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), landMoveLimit)
@@ -265,16 +263,16 @@ func (s *JobStore) applyTree(ctx context.Context, j *Job, t *target, env []strin
 		return landWait("%s, so nothing was changed in %s", why, root), false
 	}
 	landStep("write")
-	if err := moveGit(writeCtx, root, env, "read-tree", "-m", "-u", "--no-recurse-submodules", t.Tip, after); err != nil {
-		written, _, readErr := sortWritten(writeCtx, root, t.Tip, after, changed, gitKilled(err))
-		if readErr == nil && len(written) == 0 {
+	if err := readTree(writeCtx, root, env, tip, after); err != nil {
+		written, partial, cause := failedWrite(writeCtx, root, tip, after, changed, err)
+		if !partial {
 			unmoved()
 			return landWait("%s cannot take the change: %v", root, err), true
 		}
-		return partialApply(writeCtx, root, t.Tip, after, written, errors.Join(err, readErr)), false
+		return partialApply(writeCtx, root, tip, after, written, cause), false
 	}
 	landStep("applied")
-	return appliedOutcome(writeCtx, root, env, t.Tip, after), false
+	return appliedOutcome(writeCtx, root, env, tip, after), false
 }
 
 // appliedOutcome looks for what was written. What git only noted in the index, as it does outside a
@@ -282,9 +280,9 @@ func (s *JobStore) applyTree(ctx context.Context, j *Job, t *target, env []strin
 func appliedOutcome(ctx context.Context, root string, env []string, before, after string) landOutcome {
 	kept, err := indexOnly(ctx, root, env, before, after)
 	if err == nil && len(kept) == 0 {
-		return landOutcome{landed: true, applied: true}
+		return landOutcome{landed: true}
 	}
-	if back := moveGit(ctx, root, env, "read-tree", "-m", "-u", "--no-recurse-submodules", after, before); back != nil {
+	if back := readTree(ctx, root, env, after, before); back != nil {
 		return partialApply(ctx, root, before, after, kept, errors.Join(err, back))
 	}
 	if err != nil {
@@ -336,10 +334,6 @@ func indexOnly(ctx context.Context, root string, env []string, before, after str
 	return kept, nil
 }
 
-// gitKilled reports whether git was cut off, which may leave a file half written. A refusal is an
-// exit of its own.
-func gitKilled(err error) bool { return gitExitCode(err) != 128 }
-
 // editedSince reports whether one of paths changed, or appeared, since the index that env names was
 // written.
 func editedSince(ctx context.Context, root string, env, paths []string) (bool, error) {
@@ -356,142 +350,6 @@ func editedSince(ctx context.Context, root string, env, paths []string) (bool, e
 		found[path] = true
 	}
 	return slices.ContainsFunc(paths, func(path string) bool { return found[path] }), nil
-}
-
-// ignoredInTheWay returns those of paths where the folder has something the index that env names
-// does not hold.
-func ignoredInTheWay(ctx context.Context, root string, env, paths []string) ([]string, error) {
-	listing, err := gitOutput(ctx, root, env, "ls-files", "-s", "-z")
-	if err != nil {
-		return nil, err
-	}
-	ignoreCase, err := gitOutput(ctx, root, nil, "config", "--type=bool", "--get", "core.ignorecase")
-	if err != nil && gitExitCode(err) != 1 {
-		return nil, err
-	}
-	fold := func(p string) string { return p }
-	if ignoreCase == "true" {
-		fold = strings.ToLower
-	}
-	tracked := map[string]bool{}
-	for _, entry := range splitNUL(listing) {
-		if meta, path, ok := strings.Cut(entry, "\t"); ok {
-			tracked[fold(path)] = strings.HasPrefix(meta, "160000 ")
-		}
-	}
-	var found []string
-	for _, path := range paths {
-		in, err := untrackedInTheWay(root, path, tracked, fold)
-		if err != nil {
-			return nil, err
-		}
-		if in {
-			found = append(found, path)
-		}
-	}
-	return found, nil
-}
-
-// folderDiffers returns those of paths that the folder does not hold as rev has them.
-func folderDiffers(ctx context.Context, root, rev string, paths []string) ([]string, error) {
-	tmp, err := os.MkdirTemp("", "omp-apply-index-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(tmp)
-	env := []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")}
-	if _, err := gitOutput(ctx, root, env, "read-tree", rev); err != nil {
-		return nil, err
-	}
-	if _, err := gitOutput(ctx, root, env, "update-index", "-q", "--refresh"); err != nil {
-		// -q still fails for files that differ, which is what is asked next.
-		var failed *gitError
-		if !errors.As(err, &failed) || gitExitCode(err) != 1 {
-			return nil, err
-		}
-	}
-	out, err := gitOutput(ctx, root, env, "diff-files", "-z", "--name-only", "--no-renames")
-	if err != nil {
-		return nil, err
-	}
-	dirty := map[string]bool{}
-	for _, path := range splitNUL(out) {
-		dirty[path] = true
-	}
-	held, err := pathsIn(ctx, root, rev, paths)
-	if err != nil {
-		return nil, err
-	}
-	inRev := map[string]bool{}
-	for _, path := range held {
-		inRev[path] = true
-	}
-	var differ []string
-	for _, path := range paths {
-		if inRev[path] {
-			if dirty[path] {
-				differ = append(differ, path)
-			}
-		} else if info := fileAt(root, path); info != nil && !info.IsDir() {
-			differ = append(differ, path)
-		}
-	}
-	return differ, nil
-}
-
-// fileAt is what the folder has at path, nil for nothing. What lies behind a link is not at path.
-func fileAt(root, path string) fs.FileInfo {
-	for i := range len(path) {
-		if path[i] != '/' {
-			continue
-		}
-		if info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(path[:i]))); err != nil || !info.IsDir() {
-			return nil
-		}
-	}
-	info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(path)))
-	if err != nil {
-		return nil
-	}
-	return info
-}
-
-// sortWritten sorts the paths that a write from before to after was to change: each is as before, as
-// after, or neither. written are those a write reached: as after, or removed on the way to it, since
-// git unlinks a file before it writes it. After a git that was killed, every path that is not as
-// before counts. Anything else is the user's. behind are those not yet as after.
-func sortWritten(ctx context.Context, root, before, after string, paths []string, killed bool) (written, behind []string, err error) {
-	old, err := folderDiffers(ctx, root, before, paths)
-	if err != nil {
-		return nil, nil, err
-	}
-	behind, err = folderDiffers(ctx, root, after, paths)
-	if err != nil {
-		return nil, nil, err
-	}
-	stays, err := pathsIn(ctx, root, after, paths)
-	if err != nil {
-		return nil, nil, err
-	}
-	stays, err = pathsIn(ctx, root, before, stays)
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, path := range old {
-		if killed || !slices.Contains(behind, path) || slices.Contains(stays, path) && fileAt(root, path) == nil {
-			written = append(written, path)
-		}
-	}
-	return written, behind, nil
-}
-
-// quoteShell quotes a word for the shell of the hub's machine, where the commands of a half written
-// folder are run.
-func quoteShell(word string) string {
-	if runtime.GOOS == "windows" {
-		return `"` + word + `"`
-	}
-	return shellQuote(word)
 }
 
 // partialApply says what is left of a write that stopped halfway, and how to finish or undo it.
@@ -517,69 +375,56 @@ func partialApply(ctx context.Context, root, before, after string, paths []strin
 	fmt.Fprintf(&b, ". The commands work until the job's checkout is removed, about %d days after it ends", int(checkoutKeep().Hours())/24)
 	fmt.Fprintf(&b, ". Your index is as it was. Save your own edits and files at the paths of the change first. To finish, run `%s`. To undo, run `%s`.", command(before, after), command(after, before))
 	out := landWait("%s holds part of the change", root)
-	out.partial, out.keep = b.String(), true
+	out.partial = b.String()
 	return out
 }
 
-// takeUpApply settles a write that a restart cut off. false says that it wrote nothing: the apply
-// starts from the beginning.
-func (s *JobStore) takeUpApply(j *Job, st jobSync, l landState) (landOutcome, bool) {
-	root := l.Worktree
-	ctx, cancel := context.WithTimeout(context.Background(), landMoveLimit)
-	defer cancel()
-	unread := func(err error) (landOutcome, bool) {
+// takeUpApply looks at the write into the folder that a restart cut off. nil says that it wrote
+// nothing.
+func takeUpApply(ctx context.Context, jobID string, move landMove) *landOutcome {
+	root := move.Worktree
+	unread := func(err error) *landOutcome {
 		out := landWait("the Supervisor restarted while it wrote into %s, and the folder could not be read: %v", root, err)
-		out.keep = true
-		return out, true
+		// Its commands may still be needed.
+		out.unknown = true
+		return &out
 	}
-	// The git of the write outlives the hub, and holds the lock of its index while it writes.
-	writing := l.Index + ".lock"
-	held := func() bool { _, err := os.Lstat(writing); return err == nil }
-	for deadline := time.Now().Add(landRecoverWait); held() && time.Now().Before(deadline); {
-		time.Sleep(landRetryDelay)
-	}
-	release, err := holdIndex(ctx, root, j.ID)
+	index := applyIndex(jobID)
+	running := awaitGit(index + ".lock")
+	release, err := holdIndex(ctx, root, jobID)
 	if err != nil {
 		return unread(err)
 	}
 	defer release()
-	changed, err := landChangedPaths(ctx, root, l.Before, l.Commit)
+	changed, err := landChangedPaths(ctx, root, move.Before, move.Commit)
 	if err != nil {
 		return unread(err)
 	}
 	// git writes its index after the last file: one that holds the change says the write was done,
 	// whatever the user edited since.
-	env := indexEnv(l.Index)
+	env := indexEnv(index)
 	done := false
-	if _, err := os.Stat(l.Index); err == nil && !held() {
-		if done, err = indexHolds(ctx, root, env, l.Commit, changed); err != nil {
+	if _, err := os.Stat(index); err == nil && !running() {
+		if done, err = indexHolds(ctx, root, env, move.Commit, changed); err != nil {
 			return unread(err)
 		}
 	}
 	if done {
-		out := appliedOutcome(ctx, root, env, l.Before, l.Commit)
-		out.keep = out.keep || out.partial != ""
-		return out, true
+		out := appliedOutcome(ctx, root, env, move.Before, move.Commit)
+		return &out
 	}
-	written, behind, err := sortWritten(ctx, root, l.Before, l.Commit, changed, held())
+	written, behind, err := sortWritten(ctx, root, move.Before, move.Commit, changed, running())
 	switch {
 	case err != nil:
 		return unread(err)
 	case len(behind) == 0:
-		return landOutcome{landed: true, applied: true}, true
+		return &landOutcome{landed: true}
 	case len(written) == 0:
-		_ = os.RemoveAll(filepath.Dir(l.Index))
-		j.mu.Lock()
-		j.Sync.Landing.Before, j.Sync.Landing.Commit, j.Sync.Landing.Worktree, j.Sync.Landing.moving = "", "", "", false
-		j.mu.Unlock()
-		if st.Pending.Status != "done" {
-			return landWait("%s", landCanceledBy), true
-		}
-		return landOutcome{}, false
+		return nil
 	}
-	out := partialApply(ctx, root, l.Before, l.Commit, written, nil)
+	out := partialApply(ctx, root, move.Before, move.Commit, written, nil)
 	out.reason = "the Supervisor restarted while it wrote into the folder: " + out.reason
-	return out, true
+	return &out
 }
 
 func dropApplyRefs(j *Job) {
