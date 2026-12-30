@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -231,7 +232,7 @@ func TestAutoWithAHostDownGoesElsewhereAndAsksAboutIt(t *testing.T) {
 	e := newHoldEnv(t)
 	e.addHost("jump", map[string]any{"policy": hidden()})
 	e.addHost("broke", map[string]any{"via": "jump"})
-	e.write(filepath.Join(e.bin, "broke"), "echo x >> "+shellQuote(filepath.Join(e.bin, "broke.log"))+"\necho refused >&2\nexit 255\n")
+	e.write(filepath.Join(e.bin, "broke"), "echo x >> "+shellQuote(filepath.Join(e.bin, "broke.log"))+"\necho 'ssh: connect to host jump port 22: refused' >&2\nexit 255\n")
 	connections := func() int {
 		data, _ := os.ReadFile(filepath.Join(e.bin, "broke.log"))
 		return strings.Count(string(data), "x")
@@ -250,9 +251,9 @@ func TestAutoWithAHostDownGoesElsewhereAndAsksAboutIt(t *testing.T) {
 	if far := downOf(t, receipt)["far"]; far == nil || !slices.Equal(far["via"].([]any), []any{"bastion"}) {
 		t.Fatalf("via: %v", receipt["host_down"])
 	}
-	// The host in between is one this caller may not know of.
-	if host["via"] != nil {
-		t.Fatalf("via: %v", host)
+	// The host in between is one this caller may not know of, also when ssh names it.
+	if said, _ := json.Marshal(receipt); host["via"] != nil || strings.Contains(string(said), "jump") {
+		t.Fatalf("via: %s", said)
 	}
 	e.final(e.job(receipt))
 

@@ -196,7 +196,7 @@ You need:
 
 - A hub newer than 0.13.0, and a session on the hub's own machine, because the hub reads your files.
 - `git` 2.40 or newer and [`gitleaks`](https://github.com/gitleaks/gitleaks) on the hub's machine.
-- An SSH `omp` host with `git` and the current launcher. Update the launcher by running `/supervisor target add <name> <sshHost>` again on the hub host, with the same flags as before. This rewrites the host's entry in `machines.json` without its `policy`, so copy that first and put it back. `limits`, `group`, `tags` and `maxCommands` are kept.
+- An SSH `omp` host with `git` and the current launcher. Update the launcher by running `/supervisor target add <name> <sshHost>` again on the hub host, with the same flags as before. This rewrites the host's entry in `machines.json` without its `policy`, so copy that first and put it back. `limits`, `group`, `tags`, `via` and `maxCommands` are kept.
 
 #### Turn a repo on
 
@@ -296,6 +296,17 @@ To change the limits, add to a host's entry in `machines.json`:
 ```
 
 A mistake in these settings refuses launches with `auto` only. `remote` op `machines` shows a `placement` row per machine once any of them is set or `auto` has been used: agents in use, the limit, the group, the tags, why it is full, and the latest load while the hub is measuring.
+
+#### When a host does not answer
+
+A synced launch that cannot reach a host asks you once per host and session, with `omp`'s own dialog: **Retry** or **Skip for this session**. The question names the hosts it is reached through: `via` in its `machines.json` entry, else the `ProxyJump` of your ssh config. It does not hold up other work. It closes after 10 minutes, and then nothing changes.
+
+- **A job another host can take** runs there (`machine: "auto"`).
+- **A job only that host can take** (a named `machine`, or `auto` where nothing else fits) is held. Its `sync.phase` is `waiting for host` and `sync.waiting_for` lists the hosts. It starts when one answers, with the files as they were when you launched it. It fails when you skip the host, and ends at its `maxTime` or when you cancel it. A hub restart keeps it. It takes no place on a host while it waits.
+- **Retry** tries the host again at once. The hub also tries on its own, at least once a minute.
+- **Skip** leaves the host out for the rest of the session: `auto` does not contact it, and a synced launch that names it is refused. There is no way to take a skip back except a new session.
+
+A subagent, a session inside a Supervisor job and a session without a user (print or RPC mode) never ask: the host is skipped for that session and the result says so once. An older plugin gets the launch refused, as before. The Supervisor never starts a host. A job whose connection drops after it started [reconnects](#lost-connections) and does not ask.
 
 #### What is sent
 
@@ -1111,6 +1122,7 @@ Every key variable except `DEVIN_API_KEY` supports a `<VAR>_FILE` counterpart th
 | `proxyCommand`, `factoryComputer`, `sshOptions` | SSH `omp` host | Optional SSH relay settings (`proxyCommand` and `factoryComputer` are mutually exclusive). |
 | `maxCommands` | SSH `omp` host | How many [setup commands](#setup) of synced jobs may run there at once (default `2`). |
 | `limits`, `group`, `tags` | SSH `omp` host | What [`machine: "auto"`](#let-the-hub-choose-the-host) reads: `limits` is `{agents, min_free_mb, max_cpu_percent}` (default `32`, `4096`, `80`), `group` names a shared limit, `tags` is a list of strings. |
+| `via` | SSH `omp` host | The host this one is reached through, named when it [does not answer](#when-a-host-does-not-answer). Without it, the ssh config's `ProxyJump`. |
 | `policy` | Any (including local hub ID) | Machine access policy (`callers`, `models`, `tools`, `options`, `model_ids`). |
 
 ## Troubleshooting

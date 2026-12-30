@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -191,6 +192,21 @@ func hiddenNames(targets map[string]remoteMachine, visible func(string) bool) fu
 	}
 }
 
+// unnamed takes the names of hidden machines out of what ssh said, which can name a host in between.
+func unnamed(text string, targets map[string]remoteMachine, visible func(string) bool) string {
+	for alias, target := range targets {
+		if visible(alias) {
+			continue
+		}
+		for _, name := range []string{alias, target.SSHHost} {
+			if name != "" {
+				text = regexp.MustCompile(`\b`+regexp.QuoteMeta(name)+`\b`).ReplaceAllLiteralString(text, "another host")
+			}
+		}
+	}
+	return text
+}
+
 func downInfo(ctx context.Context, caller callerIdentity, machine string, target *remoteMachine, reason string) (hostDownInfo, error) {
 	targets, err := loadRemoteMachines()
 	if err != nil {
@@ -200,7 +216,7 @@ func downInfo(ctx context.Context, caller callerIdentity, machine string, target
 	if err != nil {
 		return hostDownInfo{}, err
 	}
-	return hostDownInfo{Machine: machine, Reason: reason, Via: hostVia(ctx, target, hiddenNames(targets, visible))}, nil
+	return hostDownInfo{Machine: machine, Reason: unnamed(reason, targets, visible), Via: hostVia(ctx, target, hiddenNames(targets, visible))}, nil
 }
 
 // holdSync starts the wait for a held job's host. The job's mu is not held.

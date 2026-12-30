@@ -430,6 +430,9 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 	aliases := slices.Sorted(maps.Keys(hosts))
 	candidates, hellos := p.probeAll(ctx, s.placementAsk(ctx, spec, needs, syncRepoKey(hub, placed.snap.CommonDir)), config, aliases, targets)
 	p.sample(all)
+	for i := range candidates {
+		candidates[i].Unreachable = unnamed(candidates[i].Unreachable, targets, visible)
+	}
 
 	placed.chosen, placed.slot = p.slots.reserve(ctx, placementRequest{Needs: needs}, candidates, config.groups, s.runningAgents, time.Now())
 	var could, away []string

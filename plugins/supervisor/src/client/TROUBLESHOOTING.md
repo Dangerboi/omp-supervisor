@@ -68,6 +68,12 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 
 To run on a host regardless, name it as `machine`.
 
+**A host that does not answer**
+
+- **A job stays in `waiting for host`**: the hosts in `sync.waiting_for` do not answer. Check `ssh -o BatchMode=yes <sshHost> echo ok` on the hub machine, then answer **Retry**, or wait: the hub tries at least once a minute. Cancel the job to give it up.
+- **`is skipped for this session`**: you answered **Skip**, or a session without a user or a subagent could not reach the host. Start a new session to use it again.
+- **`was skipped for this session, and no other host can take the job`**: the held job ended without running. Launch it again from a new session once the host is back.
+
 **The repo**
 
 - **`sync is not turned on for <folder>`**: run `/supervisor repo on` in the repo. A committed `.omp-supervisor.json` never turns it on.
