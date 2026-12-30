@@ -168,16 +168,16 @@ func loadAccessPolicy() (*accessPolicy, error) {
 		if !explicit && errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("access policy: %w", err)
+		return nil, unreadable(fmt.Errorf("access policy: %w", err))
 	}
 	var p accessPolicy
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&p); err != nil {
-		return nil, fmt.Errorf("access policy %s: %w", path, err)
+		return nil, unreadable(fmt.Errorf("access policy %s: %w", path, err))
 	}
 	if err := p.validate(); err != nil {
-		return nil, fmt.Errorf("access policy %s: %w", path, err)
+		return nil, unreadable(fmt.Errorf("access policy %s: %w", path, err))
 	}
 	return &p, nil
 }
@@ -366,6 +366,18 @@ func (r *callerRule) listsOp(tool string) bool {
 	return false
 }
 
+// checkRunAllowed refuses a held job's launch to a caller that may not launch any more.
+func checkRunAllowed(caller callerIdentity) error {
+	policy, err := loadAccessPolicy()
+	if err != nil || policy == nil {
+		return err
+	}
+	if caller = policy.resolve(caller); !policy.ruleFor(caller).allowsOp("run", nil) {
+		return policyRefusal{fmt.Errorf("caller %s may not use run (policy.json ops)", caller.label())}
+	}
+	return nil
+}
+
 func accessToolMiddleware(next server.ToolHandlerFunc) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		policy, err := loadAccessPolicy()
@@ -405,6 +417,7 @@ func newSupervisorMCPServer() *server.MCPServer {
 	s := server.NewMCPServer("Supervisor", "1.0.0",
 		server.WithToolHandlerMiddleware(accessToolMiddleware),
 		server.WithToolHandlerMiddleware(subagentIDMiddleware),
+		server.WithToolHandlerMiddleware(hiddenHostsMiddleware),
 		server.WithToolFilter(accessToolFilter),
 	)
 	registerTools(s)

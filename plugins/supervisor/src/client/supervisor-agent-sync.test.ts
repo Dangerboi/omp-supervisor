@@ -212,7 +212,7 @@ test("a host that is down is asked about once per host and session, naming the h
   expect(ui.asked.map(q => [q.title, q.options])).toEqual([["box (reached through bastion) is not answering. What now?", ["Retry", "Skip for this session"]]]);
   expect(ui.asked[0].settings.timeout).toBeGreaterThan(0);
   expect(h.sent("run").map(args => args.host_down)).toEqual(["ask", "ask"]);
-  expect(h.sent("hosts")).toEqual([{ action: "skip", machine: "box", caller_root_session_id: "sess-sync" }]);
+  expect(h.sent("hosts")).toEqual([{ action: "skip", machine: "box", caller_root_session_id: "sess-sync", job_id: "sub_s" }]);
 
   down = [{ machine: "other", reason: "no answer" }];
   await spawn(h);
@@ -222,7 +222,7 @@ test("a host that is down is asked about once per host and session, naming the h
   await spawn(h);
   await settled();
   expect(ui.asked.length).toBe(3);
-  expect(h.sent("hosts").at(-1)).toEqual({ action: "skip", machine: "box", caller_root_session_id: "sess-two" });
+  expect(h.sent("hosts").at(-1)).toEqual({ action: "skip", machine: "box", caller_root_session_id: "sess-two", job_id: "sub_s" });
 });
 
 test("a resumed session does not ask again, and retry is passed on", async () => {
@@ -230,7 +230,7 @@ test("a resumed session does not ask again, and retry is passed on", async () =>
   const h = await harness(downHub(() => [box]), { context: ui.context });
   await spawn(h);
   await settled();
-  expect(h.sent("hosts")).toEqual([{ action: "retry", machine: "box", caller_root_session_id: "sess-sync" }]);
+  expect(h.sent("hosts")).toEqual([{ action: "retry", machine: "box", caller_root_session_id: "sess-sync", job_id: "sub_s" }]);
   const again = await harness(downHub(() => [box]), { context: ui.context });
   again.entries.push(...h.entries);
   await spawn(again);

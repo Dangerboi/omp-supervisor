@@ -146,6 +146,13 @@ test("sync.allow_large is offered by the remote tool and reaches the hub", async
   expect(launches.map(args => args.sync)).toEqual([{ allow_large: true }]);
 });
 
+test("target add refuses the name the hub keeps for choosing a host", async () => {
+  const machines = join(home, ".omp", "supervisor", "machines.json");
+  const { run } = load(shippedAgent);
+  expect(await run("target add auto box.example")).toContain("reserved");
+  expect(existsSync(machines)).toBe(false);
+});
+
 test.skipIf(process.platform === "win32")("target add over an existing entry keeps its maxCommands, description and placing settings", async () => {
   // An ssh that runs the remote command here, so the probe and the install are real.
   const bin = join(home, "bin"), remote = join(home, "remote");

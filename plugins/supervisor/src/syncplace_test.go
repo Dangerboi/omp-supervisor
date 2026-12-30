@@ -28,6 +28,8 @@ type placeEnv struct {
 func newPlaceEnv(t *testing.T) *placeEnv {
 	t.Helper()
 	e := &placeEnv{syncEnv: newSyncEnv(t), bin: t.TempDir(), machines: map[string]map[string]any{}, private: map[string]any{}}
+	// What ssh made of a destination is remembered across the tests otherwise.
+	sshResolutions.Clear()
 
 	oldLoad, oldProbe, oldEvery, oldFor := loadMachineModels, placementProbeLimit, placementSampleEvery, placementSampleFor
 	oldSyncLimit := syncCollectLimit
@@ -62,11 +64,11 @@ func newPlaceEnv(t *testing.T) *placeEnv {
 	}
 	e.private = entries
 
-	// ssh -G, which only reads the config, answers what a test wrote to the file "config".
-	dispatch := fmt.Sprintf(`[ "$1" = -G ] && { cat %s 2>/dev/null; exit 0; }
+	// ssh -G, which only reads the config, answers what a test wrote for that host, else to "config".
+	dispatch := fmt.Sprintf(`[ "$1" = -G ] && { host=; prev=; for a; do [ "$prev" = -- ] && host=$a; prev=$a; done; cat %[1]s-"$host" 2>/dev/null || cat %[1]s 2>/dev/null; exit 0; }
 while [ "$1" != "--" ]; do shift; done
-[ "$2" = %s ] && exec %s "$@"
-exec %s/"$2"
+[ "$2" = %[2]s ] && exec %[3]s "$@"
+exec %[4]s/"$2"
 `, shellQuote(filepath.Join(e.bin, "config")), shellQuote(e.host.Alias), shellQuote(filepath.Join(e.host.Dir, "ssh")), shellQuote(e.bin))
 	installFakeSSH(t, t.TempDir(), dispatch)
 
@@ -343,18 +345,21 @@ func TestAutoPlacementLooksUpTheReposNeedsOnEachHost(t *testing.T) {
 	}
 }
 
-// slow makes a host take its time over one op.
-func (e *placeEnv) slow(script, op string) {
+// intercept runs action in a host's script before it passes one op on.
+func (e *placeEnv) intercept(script, op, action string) {
 	e.t.Helper()
 	data, err := os.ReadFile(script)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	wait := `IFS= read -r line
-case "$line" in *'"op":"` + op + `"'*) sleep 2 ;; esac
+case "$line" in *'"op":"` + op + `"'*) ` + action + ` ;; esac
 { printf '%s\n' "$line"; exec cat; } | env`
 	e.write(script, strings.Replace(strings.TrimPrefix(string(data), "#!/bin/sh\n"), "exec env", wait, 1))
 }
+
+// slow makes a host take its time over one op.
+func (e *placeEnv) slow(script, op string) { e.intercept(script, op, "sleep 2") }
 
 func TestBurstOfAutoLaunchesCannotOverbook(t *testing.T) {
 	e := newPlaceEnv(t)
@@ -535,7 +540,7 @@ func TestAGroupSharedWithThisMachine(t *testing.T) {
 	e.private["groups"] = map[string]any{"rack": map[string]any{"agents": 2}}
 	e.private["local"] = map[string]any{"group": "rack"}
 	e.configure(e.host.Alias, e.host.Home, map[string]any{"group": "rack"})
-	globalStore.add(&Job{ID: "sub_here", Machine: "hub-test", Status: "running", Subagents: []subagentRecord{{ID: "s", Status: "running"}}})
+	globalStore.add(&Job{ID: "sub_here", Machine: "hub-test", Status: "running", PID: os.Getpid(), Subagents: []subagentRecord{{ID: "s", Status: "running"}}})
 	e.refused(nil, `agent limit of group "rack" reached (2 of 2 in use)`)
 	// The settings are no repository entries to a launch.
 	e.final(e.run("[write named.txt]"))

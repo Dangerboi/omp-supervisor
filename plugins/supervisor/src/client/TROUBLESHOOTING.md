@@ -65,12 +65,14 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
 - **`needs an SSH omp host, and machines.json has none`**: add one with `/supervisor target add`.
 - **`machine "auto" chooses the host of a synced job`**: add `sync`, or name a machine.
 - **`sync.needs chooses a host`**: use it with `machine: "auto"`, or drop it.
+- **`the name is reserved`**: rename the machine `auto` in `machines.json`.
+- **`limits, group and tags are read for SSH omp hosts only`**: remove them from the named backend's entry.
 
 To run on a host regardless, name it as `machine`.
 
 **A host that does not answer**
 
-- **A job stays in `waiting for host`**: the hosts in `sync.waiting_for` do not answer. Check `ssh -o BatchMode=yes <sshHost> echo ok` on the hub machine, then answer **Retry**, or wait: the hub tries at least once a minute. Cancel the job to give it up.
+- **A job stays in `waiting for host`**: the hosts in `sync.waiting_for` do not answer. Check `ssh -o BatchMode=yes <sshHost> echo ok` on the hub machine, then answer **Retry**, or wait: the hub tries at least once a minute. Cancel the job to give it up. It also waits while `repos.json`, `machines.json` or `policy.json` cannot be read; the Supervisor's log names the file.
 - **`is skipped for this session`**: you answered **Skip**, or a session without a user or a subagent could not reach the host. Start a new session to use it again.
 - **`was skipped for this session, and no other host can take the job`**: the held job ended without running. Launch it again from a new session once the host is back.
 

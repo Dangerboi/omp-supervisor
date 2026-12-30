@@ -1,14 +1,20 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 )
 
 type holdEnv struct{ *placeEnv }
@@ -42,7 +48,7 @@ func (e holdEnv) ask(machine, mode, session, prompt string, extra map[string]any
 	for key, value := range extra {
 		args[key] = value
 	}
-	res, out := callTool(e.t, handleRun, args)
+	res, out := callTool(e.t, exit("run", handleRun), args)
 	return res.IsError, out
 }
 
@@ -309,7 +315,7 @@ func TestAutoHoldsAJobOnlyADownHostCouldTake(t *testing.T) {
 	if result["status"] != "done" || result["machine"] != e.host.Alias || e.branchFile(job, "held.txt") != "held.txt" {
 		t.Fatalf("result: %v", result)
 	}
-	if chosen, out := leftOutOf(t, result); chosen != e.host.Alias || len(out) != 0 {
+	if chosen, out := leftOutOf(t, result); chosen != e.host.Alias || out["plain"] != "lacks the needs: gpu" {
 		t.Fatalf("placement: %v", result["placement"])
 	}
 
@@ -347,5 +353,342 @@ func TestOnlyTheCallersHostsCanBeAnsweredFor(t *testing.T) {
 	rule := &callerRule{Ops: []string{"spawn"}}
 	if !rule.allowsOp("hosts", nil) || (&callerRule{Ops: []string{"status"}}).allowsOp("hosts", nil) {
 		t.Error("answering for a host goes with launching")
+	}
+}
+
+// record is what a job keeps of the host it runs on and of what it was asked for.
+func jobRecord(job *Job) map[string]any {
+	job.mu.RLock()
+	defer job.mu.RUnlock()
+	st := job.Sync
+	return map[string]any{
+		"machine": job.Machine, "tools": job.Tools, "rules": len(job.ModelRules), "fallback": job.FallbackPolicy,
+		"allowed": job.AllowedModels, "steerable": job.Steerable, "model": job.Model,
+		"setup": st.Setup, "check": st.Check, "platform": st.Platform, "env_file": st.EnvFile, "host_copy": st.HostCopy,
+		"pick_id": st.PickID, "land": st.Land, "repo_key": st.RepoKey, "from": st.From, "access": st.Access != nil,
+	}
+}
+
+func TestAHeldJobKeepsTheRecordOfANormalLaunch(t *testing.T) {
+	e := newHoldEnv(t)
+	e.private[e.repo] = map[string]any{"enabled": true, "secret_scan": false, "land": "branch",
+		"setup": map[string]any{"linux": "true", "darwin": "true"}, "check": map[string]any{"default": "true"},
+		"env_file": "env", "host_copies": map[string]any{e.host.Alias: "/nowhere"}}
+	e.save()
+	if err := os.WriteFile(filepath.Join(e.host.Home, "env"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	normal := e.run("[write a.txt]")
+	e.final(normal)
+	e.down()
+	held, _ := e.held(e.host.Alias, nil)
+	e.up()
+	if result := e.final(held); result["status"] != "done" {
+		t.Fatalf("result: %v", result)
+	}
+	want, got := jobRecord(normal), jobRecord(held)
+	for key := range want {
+		if !reflect.DeepEqual(want[key], got[key]) {
+			t.Errorf("%s: %#v after a wait, %#v without", key, got[key], want[key])
+		}
+	}
+}
+
+func TestAHostThatAnswersWithAnErrorIsNotDown(t *testing.T) {
+	refuse := func(op, message string) string {
+		return `echo '{"type":"error","op":"` + op + `","code":"host_error","message":"` + message + `"}'; exit 1`
+	}
+	needs := []any{}
+	for i := range 70 {
+		needs = append(needs, fmt.Sprintf("tool%d", i))
+	}
+	for name, c := range map[string]struct {
+		op, action string
+		extra      map[string]any
+		want       string
+	}{
+		"load unreadable":  {"host_load", refuse("host_load", "memory cannot be read"), nil, "memory cannot be read"},
+		"omp is broken":    {"model_access", refuse("model_access", "omp failed"), map[string]any{"model": placeModel}, "omp failed"},
+		"a slow model ask": {"model_access", "exec sleep 20", map[string]any{"model": placeModel}, ""},
+		"too many tools":   {"", "", map[string]any{"sync": map[string]any{"needs": needs}}, "Invalid tools"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newHoldEnv(t)
+			if c.op != "" {
+				e.intercept(filepath.Join(e.host.Dir, "ssh.real"), c.op, c.action)
+			}
+			placementProbeLimit = 3 * time.Second
+			for _, mode := range []string{"ask", "skip"} {
+				refused, out := e.ask("auto", mode, "s1", "x", c.extra)
+				if !refused {
+					t.Fatalf("%s: a job was started or held: %v", mode, out)
+				}
+				text := out["__error_text"].(string)
+				if !strings.Contains(text, c.want) || strings.Contains(text, "unreachable") || strings.Contains(text, "Skipped for this session") {
+					t.Fatalf("%s: %s", mode, text)
+				}
+			}
+			if globalStore.skips().has(sessionKey(callerIdentity{}, "s1"), e.host.Alias) {
+				t.Fatal("skipped a host that is up")
+			}
+		})
+	}
+}
+
+func TestAHeldJobTakesThePolicyOfTheHostItRunsOn(t *testing.T) {
+	for name, c := range map[string]struct {
+		cap  []string
+		want []string
+	}{"a narrower cap": {[]string{"read"}, []string{"read"}}, "no cap": {nil, nil}} {
+		t.Run(name, func(t *testing.T) {
+			e := newHoldEnv(t)
+			e.addHost("aaa", map[string]any{"policy": map[string]any{"tools": []string{"read", "bash"}}})
+			e.write(filepath.Join(e.bin, "aaa"), "exit 255\n")
+			if c.cap != nil {
+				e.configure(e.host.Alias, e.host.Home, map[string]any{"policy": map[string]any{"tools": c.cap}})
+			}
+			e.down()
+			job, _ := e.held("auto", nil)
+			e.up()
+			result := e.final(job)
+			if result["status"] != "done" || result["machine"] != e.host.Alias {
+				t.Fatalf("result: %v", result)
+			}
+			if tools := jobRecord(job)["tools"].([]string); !slices.Equal(tools, c.want) {
+				t.Fatalf("tools %v, want %v", tools, c.want)
+			}
+		})
+	}
+}
+
+// waits fails unless the job is still held after several tries.
+func (e holdEnv) waits(job *Job, what string) {
+	e.t.Helper()
+	time.Sleep(4 * holdRetryDelayMax)
+	if status, phase := syncState(job); status != "running" || phase != "waiting for host" {
+		e.t.Fatalf("%s: %s %q, %v", what, status, phase, e.final(job)["report"])
+	}
+}
+
+func TestAHeldJobWaitsOutAConfigFileThatCannotBeRead(t *testing.T) {
+	e := newHoldEnv(t)
+	policy := filepath.Join(e.bin, "policy.json")
+	t.Setenv("SUPERVISOR_POLICY_FILE", policy)
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(policy, "{}")
+	for _, machine := range []string{e.host.Alias, "auto"} {
+		for _, file := range []string{policy, os.Getenv("SUPERVISOR_REPOS_FILE"), os.Getenv("SUPERVISOR_REMOTE_MACHINES_FILE")} {
+			e.down()
+			job, _ := e.held(machine, nil)
+			good, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(file, `{"half`)
+			e.up()
+			e.waits(job, machine+": "+filepath.Base(file))
+			write(file, string(good))
+			if result := e.final(job); result["status"] != "done" {
+				t.Fatalf("%s, %s: %v", machine, filepath.Base(file), result["report"])
+			}
+		}
+	}
+}
+
+func TestAHeldJobIsNotSentOnceItMayNotRun(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(t *testing.T, e holdEnv, policy string)
+		want   string
+	}{
+		"sync turned off": {func(t *testing.T, e holdEnv, _ string) {
+			e.private[e.repo] = map[string]any{"enabled": false}
+			e.save()
+		}, "sync is not turned on"},
+		"the hub's machine taken away": {func(t *testing.T, e holdEnv, policy string) {
+			os.WriteFile(policy, []byte(`{"anonymous":{"machines":["sync-*"]}}`), 0600)
+		}, "may not launch on machine hub-test"},
+		"run taken away": {func(t *testing.T, e holdEnv, policy string) {
+			os.WriteFile(policy, []byte(`{"anonymous":{"ops":["status"]}}`), 0600)
+		}, "may not use run"},
+	} {
+		for _, machine := range []string{"sync-host", "auto"} {
+			t.Run(name+" "+machine, func(t *testing.T) {
+				e := newHoldEnv(t)
+				policy := filepath.Join(e.bin, "policy.json")
+				os.WriteFile(policy, []byte("{}"), 0600)
+				t.Setenv("SUPERVISOR_POLICY_FILE", policy)
+				e.down()
+				job, _ := e.held(machine, nil)
+				c.change(t, e, policy)
+				// An attempt that had read the file before the change is over by then.
+				time.Sleep(4 * holdRetryDelayMax)
+				e.up()
+				e.until("the job to end", func() bool { status, _ := syncState(job); return status != "running" })
+				job.mu.RLock()
+				report := job.Report
+				job.mu.RUnlock()
+				if !strings.Contains(report, c.want) || e.ops("sync_receive") != 0 {
+					t.Fatalf("report %q, %d files sent", report, e.ops("sync_receive"))
+				}
+			})
+		}
+	}
+}
+
+func TestAHeldJobWaitsAgainWhenItsHostIsLostBeforeOmpRan(t *testing.T) {
+	for _, op := range []string{"sync_have", "sync_receive", "model_access", "exec"} {
+		t.Run(op, func(t *testing.T) {
+			e := newHoldEnv(t)
+			e.private[e.repo] = map[string]any{"enabled": true, "secret_scan": false, "land": "branch", "setup": "true"}
+			e.save()
+			e.down()
+			job, _ := e.held(e.host.Alias, map[string]any{"model": "anthropic/claude-haiku-5-5"})
+			e.cut(op, "ssh: connect to host sync-host port 22: Connection refused")
+			e.up()
+			e.until("the host to be asked "+op, func() bool { return e.ops(op) >= 1 })
+			e.until("the job to wait again", func() bool {
+				status, phase := syncState(job)
+				if status != "running" {
+					t.Fatalf("ended: %v", e.final(job)["report"])
+				}
+				return phase == "waiting for host"
+			})
+			e.uncut(op)
+			if result := e.final(job); result["status"] != "done" || e.branchFile(job, "held.txt") != "held.txt" {
+				t.Fatalf("result: %v", result)
+			}
+		})
+	}
+}
+
+func TestAHubRestartWhileAHeldJobStartsKeepsItHeld(t *testing.T) {
+	e := newHoldEnv(t)
+	e.down()
+	job, _ := e.held(e.host.Alias, nil)
+	e.cut("sync_receive", "hang")
+	e.up()
+	e.until("the transfer", func() bool { return e.ops("sync_receive") == 1 })
+	e.uncut("sync_receive")
+	reloaded := e.restart(job)
+	if result := e.final(reloaded); result["status"] != "done" || e.branchFile(reloaded, "held.txt") != "held.txt" {
+		t.Fatalf("result: %v", result)
+	}
+}
+
+func TestASkipGivenWhileAHeldJobStartsStopsIt(t *testing.T) {
+	e := newHoldEnv(t)
+	e.intercept(filepath.Join(e.host.Dir, "ssh.real"), "model_access", "sleep 1")
+	e.down()
+	job, _ := e.held(e.host.Alias, map[string]any{"model": "anthropic/claude-haiku-5-5"})
+	e.up()
+	e.until("the model to be asked about", func() bool { return e.ops("model_access") >= 1 })
+	e.hosts("skip", e.host.Alias, "s1")
+	result := e.final(job)
+	if result["status"] != "error" || e.ops("sync_receive") != 0 || !strings.Contains(result["report"].(string), "skipped") {
+		t.Fatalf("%d transfers, %v", e.ops("sync_receive"), result)
+	}
+}
+
+func TestASkipForAJobThatAlreadyRunsIsIgnored(t *testing.T) {
+	e := newHoldEnv(t)
+	e.down()
+	job, _ := e.held(e.host.Alias, nil)
+	e.up()
+	e.final(job)
+	// The question was still open when the host came back.
+	res, out := callTool(t, handleHosts, map[string]any{"action": "skip", "machine": e.host.Alias, "caller_root_session_id": "s1", "job_id": job.ID})
+	if res.IsError || out["action"] != "ignored" {
+		t.Fatalf("skip: %v", out)
+	}
+	if refused, out := e.ask(e.host.Alias, "ask", "s1", "[write b.txt]", nil); refused {
+		t.Fatalf("the host was skipped: %v", out)
+	} else {
+		e.final(e.job(out))
+	}
+}
+
+// exit is a tool as the server answers it.
+func exit(name string, tool server.ToolHandlerFunc) server.ToolHandlerFunc {
+	wrapped := hiddenHostsMiddleware(tool)
+	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		request.Params.Name = name
+		return wrapped(ctx, request)
+	}
+}
+
+func TestNoAnswerNamesAHiddenHost(t *testing.T) {
+	e := newHoldEnv(t)
+	// The hidden machine is a jump host under an alias, a user@host and the name ssh resolves it to.
+	e.addHost("jumpbox", map[string]any{"policy": hidden()})
+	e.configure("jumpbox", t.TempDir(), map[string]any{"policy": hidden(), "sshHost": "me@bastion"})
+	if err := os.WriteFile(filepath.Join(e.bin, "config-me@bastion"), []byte("hostname gate.internal\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.addHost("broke", nil)
+	e.write(filepath.Join(e.bin, "broke"), "echo 'ssh: connect to host gate.internal port 22 via bastion (jumpbox): refused' >&2\nexit 255\n")
+	if err := os.WriteFile(filepath.Join(e.bin, "config-broke"), []byte("proxyjump me@bastion:22\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	quiet := func(what, name string, tool server.ToolHandlerFunc, args map[string]any) map[string]any {
+		t.Helper()
+		_, out := callTool(t, exit(name, tool), args)
+		data, _ := json.Marshal(out)
+		for _, name := range []string{"jumpbox", "bastion", "gate.internal"} {
+			if strings.Contains(string(data), name) {
+				t.Errorf("%s names %s: %s", what, name, data)
+			}
+		}
+		return out
+	}
+	args := e.args("x")
+	args["machine"], args["host_down"], args["root_session_id"] = "broke", "skip", "s0"
+	quiet("a named launch that skips", "run", handleRun, args)
+
+	// A held job that starts elsewhere keeps what was said of the host that stayed away.
+	e.configure(e.host.Alias, e.host.Home, map[string]any{"tags": []string{"gpu"}})
+	e.configure("broke", t.TempDir(), map[string]any{"tags": []string{"gpu"}})
+	e.down()
+	args = e.args("[write c.txt]")
+	args["machine"], args["host_down"], args["root_session_id"] = "auto", "ask", "s1"
+	args["sync"] = map[string]any{"needs": []any{"gpu"}}
+	receipt := quiet("the held receipt", "run", handleRun, args)
+	job := e.job(receipt)
+	e.up()
+	e.final(job)
+	quiet("status", "status", handleStatus, map[string]any{"job_id": job.ID})
+	quiet("result", "result", handleResult, map[string]any{"job_id": job.ID})
+	quiet("jobs", "jobs", handleJobs, map[string]any{})
+}
+
+func TestOnlyJobsThatAreAliveTakeAPlace(t *testing.T) {
+	e := newHoldEnv(t)
+	e.limit(1)
+	// A plain job of an earlier hub whose ssh has since ended.
+	globalStore.add(&Job{ID: "sub_gone", Machine: e.host.Alias, Status: "running", PID: 0})
+	e.started("[hold]", nil)
+}
+
+func TestAutoIsNoMachineName(t *testing.T) {
+	e := newHoldEnv(t)
+	e.addHost("auto", nil)
+	res, out := callTool(t, handleMachines, nil)
+	if !res.IsError || !strings.Contains(out["__error_text"].(string), "reserved") {
+		t.Fatalf("machines: %v", out)
+	}
+}
+
+func TestPlacingSettingsOnABackendAreRefused(t *testing.T) {
+	e := newHoldEnv(t)
+	e.private["groups"] = map[string]any{"rack": map[string]any{"agents": 2}}
+	e.machines["cloud"] = map[string]any{"kind": "devin", "group": "rack"}
+	e.save()
+	refused, out := e.ask("auto", "ask", "s1", "x", nil)
+	if !refused || !strings.Contains(out["__error_text"].(string), `"cloud"`) {
+		t.Fatalf("run: %v", out)
 	}
 }

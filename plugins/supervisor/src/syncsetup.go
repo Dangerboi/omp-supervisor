@@ -315,6 +315,10 @@ func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, 
 	}
 	var why string
 	var unreachable *hostUnreachable
+	// A held job waits for its host again instead of ending.
+	if j.Sync.Held != nil && errors.As(err, &unreachable) {
+		return err
+	}
 	switch {
 	case errors.As(err, &unreachable):
 		why = fmt.Sprintf("could not run: the connection dropped %d times, the last time with %s", maxSetupRetries+1, sanitizeSecretString(unreachable.Err.Error()))

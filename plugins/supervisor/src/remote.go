@@ -66,11 +66,11 @@ func loadRemoteMachines() (map[string]remoteMachine, error) {
 	}
 	data, err := os.ReadFile(p)
 	if err != nil {
-		return nil, fmt.Errorf("read remote machines: %w", err)
+		return nil, unreadable(fmt.Errorf("read remote machines: %w", err))
 	}
 	var targets map[string]remoteMachine
 	if err = json.Unmarshal(data, &targets); err != nil {
-		return nil, fmt.Errorf("remote machine configuration: %w", err)
+		return nil, unreadable(fmt.Errorf("remote machine configuration: %w", err))
 	}
 	return targets, nil
 }
@@ -347,6 +347,9 @@ func allMachineViews() ([]machineView, map[string]remoteMachine, error) {
 	sort.Strings(aliases)
 	for _, alias := range aliases {
 		target := targets[alias]
+		if alias == autoMachine {
+			return nil, nil, fmt.Errorf("remote machine %q: the name is reserved for letting the hub choose; rename the entry in machines.json", alias)
+		}
 		if alias == "" || strings.TrimSpace(alias) != alias {
 			return nil, nil, fmt.Errorf("remote machine %q is not a usable run.machine selector", alias)
 		}

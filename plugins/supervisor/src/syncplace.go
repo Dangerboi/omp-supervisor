@@ -81,9 +81,14 @@ func (s *JobStore) runningAgents() runningAgents {
 	}
 	for id, j := range s.jobs {
 		j.mu.RLock()
+		// A held job takes no place, and is not listed: a place reserved for it stays until it starts.
+		if j.phaseLocked() == syncWaiting && j.Status == "running" {
+			j.mu.RUnlock()
+			continue
+		}
 		machine, n := j.Machine, 0
-		// A held job takes no place until it starts.
-		if j.Status == "running" && j.phaseLocked() != syncWaiting {
+		// A record can go on saying running for a process that ended under an earlier hub.
+		if j.Status == "running" && j.aliveLocked() {
 			n = 1
 			for i := range j.Subagents {
 				if r := &j.Subagents[i]; r.EndedAt == nil && r.Status != "" {
@@ -127,7 +132,7 @@ func (j *Job) addHostAnswers(out map[string]any, caller callerIdentity) {
 	var waiting []string
 	if j.Sync != nil {
 		chosen = j.Sync.Placement
-		if j.Sync.Held != nil && j.Status == "running" {
+		if j.phaseLocked() == syncWaiting && j.Status == "running" {
 			waiting = slices.Clone(j.Sync.Held.Hosts)
 		}
 	}
@@ -158,7 +163,7 @@ func (j *Job) addHostAnswers(out map[string]any, caller callerIdentity) {
 func (j *Job) addHostDown(out map[string]any, caller callerIdentity) {
 	j.mu.RLock()
 	down := j.hostDown
-	if down == nil && j.Sync != nil && j.Sync.Held != nil && j.Status == "running" {
+	if down == nil && j.phaseLocked() == syncWaiting && j.Status == "running" {
 		down = j.Sync.Held.Down
 	}
 	j.mu.RUnlock()
@@ -173,12 +178,13 @@ func (j *Job) addHostDown(out map[string]any, caller callerIdentity) {
 	if err != nil {
 		return
 	}
-	hidden := hiddenNames(targets, visible)
 	shown := []hostDownInfo{}
 	for _, host := range down {
 		if visible(host.Machine) {
-			host.Reason = unnamed(host.Reason, targets, visible)
-			host.Via = slices.DeleteFunc(slices.Clone(host.Via), hidden)
+			host.Via = slices.DeleteFunc(slices.Clone(host.Via), func(name string) bool {
+				_, configured := targets[name]
+				return configured && !visible(name)
+			})
 			shown = append(shown, host)
 		}
 	}
@@ -196,6 +202,11 @@ type placementConfig struct {
 // A mistake in the entry of a host that visible does not report is passed over, since naming it
 // would show the host. Its agents still count toward its group.
 func loadPlacementConfig(targets map[string]remoteMachine, visible func(string) bool) (placementConfig, error) {
+	cfg, err := readPlacementConfig(targets, visible)
+	return cfg, unreadable(err)
+}
+
+func readPlacementConfig(targets map[string]remoteMachine, visible func(string) bool) (placementConfig, error) {
 	cfg := placementConfig{groups: agentGroups{of: map[string]string{}}, machines: map[string]machinePlacement{}}
 	file := reposFile()
 	entries, err := privateEntries(file)
@@ -218,6 +229,9 @@ func loadPlacementConfig(targets map[string]remoteMachine, visible func(string) 
 	for _, alias := range slices.Sorted(maps.Keys(targets)) {
 		target := targets[alias]
 		if !placeableHost(alias, target) {
+			if visible(alias) && backendKind(target.Kind) && (target.Limits != nil || target.Group != nil || target.Tags != nil) {
+				return cfg, fmt.Errorf("%s: %q: limits, group and tags are read for SSH omp hosts only", machinesFile, alias)
+			}
 			continue
 		}
 		if !visible(alias) {
@@ -356,24 +370,30 @@ func (p *placer) couldMeet(c hostCandidate, target *remoteMachine, needs []strin
 
 // placeSyncJob chooses the host of a synced job and reserves its place there.
 func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
+	release := spec.release
 	switch {
 	case spec.Sync == nil:
 		return nil, fmt.Errorf(`machine "auto" chooses the host of a synced job; add sync, or name a machine`)
 	case spec.Continue || normalizeSessionID(spec.SessionID) != "":
 		return nil, fmt.Errorf(`machine "auto" starts a new job, and a session stays on its host; name that machine, or drop session_id and continue`)
-	case strings.TrimSpace(spec.CWD) == "":
+	case release == nil && strings.TrimSpace(spec.CWD) == "":
 		return nil, fmt.Errorf("sync needs cwd: the folder on the Supervisor host of the repository to copy")
 	}
 	if err := checkSyncAccess(spec.Caller); err != nil {
 		return nil, err
 	}
-	cwd, err := resolveJobCwd(spec.CWD)
-	if err != nil {
-		return nil, err
+	base, jobID, cwd := context.Background(), "", ""
+	if release != nil {
+		base, jobID = release.ctx, release.job.ID
+	} else {
+		if cwd, err = resolveJobCwd(spec.CWD); err != nil {
+			return nil, err
+		}
+		jobID = generateJobID()
 	}
 	// The choice and the launch that follows share the launch's one limit.
-	ctx, cancel := context.WithTimeout(context.Background(), syncLaunchLimit)
-	placed := &placedLaunch{ctx: ctx, cancel: cancel, jobID: generateJobID()}
+	ctx, cancel := context.WithTimeout(base, syncLaunchLimit)
+	placed := &placedLaunch{ctx: ctx, cancel: cancel, jobID: jobID}
 	defer func() {
 		if err == nil {
 			return
@@ -386,8 +406,11 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 		}
 		cancel()
 	}()
-	commonDir, err := repoCommonDir(ctx, cwd)
-	if err != nil {
+	var commonDir string
+	if release != nil {
+		placed.snap = release.snapshot()
+		commonDir = placed.snap.CommonDir
+	} else if commonDir, err = repoCommonDir(ctx, cwd); err != nil {
 		return nil, err
 	}
 	if err := repoEnabled(commonDir); err != nil {
@@ -419,8 +442,10 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 	if len(hosts) == 0 {
 		return nil, fmt.Errorf(`machine "auto" needs an SSH omp host, and machines.json has none`)
 	}
-	if placed.snap, err = takeSnapshot(ctx, cwd, placed.jobID, spec.Sync.From == "commit"); err != nil {
-		return nil, err
+	if release == nil {
+		if placed.snap, err = takeSnapshot(ctx, cwd, placed.jobID, spec.Sync.From == "commit"); err != nil {
+			return nil, err
+		}
 	}
 	// Needs do not depend on the platform, which no host is chosen for yet.
 	repo, err := loadRepoConfig(ctx, placed.snap, "")
@@ -436,13 +461,15 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 	aliases := slices.Sorted(maps.Keys(hosts))
 	candidates, hellos := p.probeAll(ctx, s.placementAsk(ctx, spec, needs, syncRepoKey(hub, placed.snap.CommonDir)), config, aliases, targets)
 	p.sample(all)
-	for i := range candidates {
-		candidates[i].Unreachable = unnamed(candidates[i].Unreachable, targets, visible)
+	for _, c := range candidates {
+		if c.broken != nil {
+			return nil, c.broken
+		}
 	}
 
 	placed.chosen, placed.slot = p.slots.reserve(ctx, placementRequest{Needs: needs}, candidates, config.groups, s.runningAgents, time.Now())
 	var could, away []string
-	if spec.canAnswer() {
+	if spec.canAnswer() && release == nil {
 		for i, c := range candidates {
 			if c.Unreachable == "" {
 				continue
@@ -460,11 +487,17 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 			}
 		}
 	}
+	if placed.slot == nil && release != nil && slices.ContainsFunc(placed.chosen.LeftOut, func(host leftOutHost) bool {
+		return strings.HasPrefix(host.Reason, "full:") || strings.HasPrefix(host.Reason, "unreachable:")
+	}) {
+		// A host that is full or away takes the job later.
+		return nil, errStillWaiting
+	}
 	if placed.slot == nil {
 		// Held only for a job that no host could take even with room, but one that is away.
 		full := slices.ContainsFunc(placed.chosen.LeftOut, func(host leftOutHost) bool { return strings.HasPrefix(host.Reason, "full:") })
 		if spec.HostDown == hostDownAsk && len(could) > 0 && !full {
-			placed.held = &heldLaunch{Auto: true, Hosts: could, Needs: needs, Down: placed.down}
+			placed.held = &heldLaunch{Auto: true, Hosts: could, Down: placed.down}
 			placed.machine = could[0]
 			return placed, nil
 		}
@@ -481,7 +514,7 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 
 // launchRefusal says why policy keeps this launch off the host, without asking the host. It also
 // returns what the model check needs.
-func launchRefusal(spec jobSpec, alias string, target *remoteMachine) (string, modelWanted) {
+func launchRefusal(spec jobSpec, alias string, target *remoteMachine) (modelWanted, error) {
 	spec.Machine = alias
 	raw := strings.TrimSpace(spec.RawModel)
 	model, _, _ := parseModelAndThinking(raw, spec.Thinking)
@@ -490,17 +523,11 @@ func launchRefusal(spec jobSpec, alias string, target *remoteMachine) (string, m
 	}
 	want := modelWanted{Raw: raw, Model: model}
 	grant, err := authorizeOmpLaunch(spec, target, raw)
-	if err == nil {
-		_, err = spawnOptions(spec.Options, nil, alias)
-	}
 	if agent := spec.Sync.agent; err == nil && agent != nil {
 		_, err = agentTools(agent.Name, grant.Tools, agent.Tools, len(agent.Spawns) == 0)
 	}
-	if err != nil {
-		return err.Error(), want
-	}
 	want.Rules = slices.Concat(spec.InheritedModelRules, grant.ModelRules)
-	return "", want
+	return want, err
 }
 
 // probe fills in what c cannot know without the host, and returns the host's hello.
@@ -509,9 +536,14 @@ func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMach
 		c.Unusable = "its entry in machines.json is not usable"
 		return nil
 	}
-	refused, want := launchRefusal(ask.spec, c.Machine, target)
-	if refused != "" {
-		c.Refused = refused
+	want, err := launchRefusal(ask.spec, c.Machine, target)
+	var config configError
+	if errors.As(err, &config) {
+		c.broken = err
+		return nil
+	}
+	if err != nil {
+		c.Refused = err.Error()
 		return nil
 	}
 	if c.Skipped = ask.skipped(c.Machine); c.Skipped {
@@ -519,13 +551,16 @@ func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMach
 	}
 	ctx, cancel := context.WithTimeout(ctx, probeLimit(target))
 	defer cancel()
-	hello, err := p.hello(ctx, c.Machine, target, ask.tools)
+	hello, fresh, err := p.hello(ctx, c.Machine, target, ask.tools)
 	if err != nil {
 		var refusal *hostError
-		if errors.As(err, &refusal) && refusal.Code == "old_launcher" {
-			c.Unusable = refusal.Message
-		} else {
+		switch {
+		case hostAway(err):
 			c.Unreachable = hostText(err.Error())
+		case errors.As(err, &refusal) && refusal.Code == "old_launcher":
+			c.Unusable = refusal.Message
+		default:
+			c.Unusable = hostText(err.Error())
 		}
 		return nil
 	}
@@ -544,7 +579,7 @@ func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMach
 	}
 
 	var calls sync.WaitGroup
-	var loadErr, modelErr error
+	var loadErr, haveErr, modelErr error
 	calls.Add(3)
 	go func() {
 		defer calls.Done()
@@ -556,18 +591,33 @@ func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMach
 	go func() {
 		defer calls.Done()
 		// Only a preference: a host that cannot say is taken to hold nothing.
-		commits, err := hostHave(ctx, target, ask.repoKey)
-		c.HasRepo = err == nil && len(commits) > 0
+		var commits []string
+		commits, haveErr = hostHave(ctx, target, ask.repoKey)
+		c.HasRepo = haveErr == nil && len(commits) > 0
 	}()
 	go func() {
 		defer calls.Done()
 		c.NoModel, modelErr = hostModelRefusal(ctx, target, want, ask.hubRoles, ask.hubServes)
 	}()
 	calls.Wait()
-	if err := errors.Join(loadErr, modelErr); err != nil {
-		c.Unreachable = hostText(err.Error())
+	// Our own limit running out on one question says nothing about a host that answered another.
+	answered := ctx.Err() != nil && (fresh || loadErr == nil || haveErr == nil)
+	for _, err := range []error{loadErr, modelErr} {
+		switch {
+		case err == nil:
+		case hostAway(err) && !answered:
+			c.Unreachable = hostText(err.Error())
+		case c.Unusable == "":
+			c.Unusable = hostText(err.Error())
+		}
 	}
 	return hello
+}
+
+// hostAway reports that no answer came from the host, unlike an answer that was an error.
+func hostAway(err error) bool {
+	var unreachable *hostUnreachable
+	return errors.As(err, &unreachable)
 }
 
 func probeLimit(target *remoteMachine) time.Duration {
@@ -581,18 +631,19 @@ func helloKey(alias string, target *remoteMachine) string {
 	return strings.Join([]string{alias, target.SSHHost, target.Command}, "\x00")
 }
 
-// hello keeps a host's answer, with the tools found on its PATH, for hostToolsTTL.
-func (p *placer) hello(ctx context.Context, alias string, target *remoteMachine, tools []string) (*hostHello, error) {
+// hello keeps a host's answer, with the tools found on its PATH, for hostToolsTTL. It reports
+// whether the host was asked now.
+func (p *placer) hello(ctx context.Context, alias string, target *remoteMachine, tools []string) (*hostHello, bool, error) {
 	key := helloKey(alias, target)
 	p.mu.Lock()
 	known := p.hellos[key]
 	p.mu.Unlock()
 	if known.hello != nil && time.Since(known.at) < hostToolsTTL && !slices.ContainsFunc(tools, func(tool string) bool { return !slices.Contains(known.asked, tool) }) {
-		return known.hello, nil
+		return known.hello, false, nil
 	}
 	hello, err := probeHost(ctx, alias, target, tools...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// An old launcher may be updated any moment, so its answer is not kept.
 	if slices.Contains(hello.Features, "host_load") {
@@ -600,7 +651,7 @@ func (p *placer) hello(ctx context.Context, alias string, target *remoteMachine,
 		p.hellos[key] = knownHello{hello, tools, time.Now()}
 		p.mu.Unlock()
 	}
-	return hello, nil
+	return hello, true, nil
 }
 
 func hostLoadOf(ctx context.Context, target *remoteMachine) (hostLoad, error) {

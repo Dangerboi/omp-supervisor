@@ -44,11 +44,13 @@ type hostCandidate struct {
 	// Unusable is why a host that answered cannot be placed on at all.
 	Unusable string
 	Refused  string
-	Skipped  bool
-	NoModel  string
-	HasRepo  bool
-	Limits   hostLimits
-	History  loadHistory
+	// broken is a file of the user's that could not be read, which ends the whole choice.
+	broken  error
+	Skipped bool
+	NoModel string
+	HasRepo bool
+	Limits  hostLimits
+	History loadHistory
 }
 
 type leftOutHost struct {

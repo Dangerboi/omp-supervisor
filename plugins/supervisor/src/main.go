@@ -1242,6 +1242,7 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("action", mcp.Required(), mcp.Enum("skip", "retry")),
 		mcp.WithString("machine", mcp.Required(), mcp.Description("Exact id from machines")),
 		mcp.WithString("caller_root_session_id", mcp.Description("Runtime-owned; do not set. The session the answer is for")),
+		mcp.WithString("job_id", mcp.Description("Runtime-owned; do not set. The job whose launch raised the question: a skip of a host that has since taken it is ignored")),
 	), handleHosts)
 
 	s.AddTool(mcp.NewTool("place",
@@ -1535,6 +1536,10 @@ type jobSpec struct {
 	placed *placedLaunch
 	// HostDown says what the caller does about a host that does not answer.
 	HostDown string
+	// asked is the launch before a host's rules were applied to it, which a held job keeps.
+	asked *jobSpec
+	// release is set when a held job's host may have answered.
+	release *heldRelease
 }
 
 func startJob(spec jobSpec) (*Job, error) {
@@ -1557,6 +1562,13 @@ func startJob(spec jobSpec) (*Job, error) {
 			return nil, err
 		}
 		spec.Machine = machine
+	}
+	request := spec
+	spec.asked = &request
+	if spec.release != nil {
+		if err := checkRunAllowed(spec.Caller); err != nil {
+			return nil, err
+		}
 	}
 	if strings.TrimSpace(spec.Machine) == autoMachine {
 		placed, err := store.placeSyncJob(spec)
@@ -1635,7 +1647,7 @@ func startJob(spec jobSpec) (*Job, error) {
 			return nil, fmt.Errorf("sync starts in a new checkout, which has no previous session to continue; drop continue or sync")
 		case spec.attach == nil && spec.Sync.prior == nil && normalizeSessionID(spec.SessionID) != "":
 			return nil, fmt.Errorf("sync starts in a new checkout, and a session_id resumes a session of another folder; drop session_id or sync")
-		case spec.attach == nil && spec.placed == nil && len(spec.Sync.Needs) > 0:
+		case spec.attach == nil && spec.placed == nil && spec.release == nil && len(spec.Sync.Needs) > 0:
 			return nil, fmt.Errorf(`sync.needs chooses a host, so it only works with machine "auto"`)
 		case spec.attach == nil && spec.Sync.prior != nil && spec.Sync.prior.Checkout == "":
 			return nil, fmt.Errorf("the job ended before a checkout was made on the host; start a new run with sync")
@@ -1700,9 +1712,12 @@ func startJob(spec jobSpec) (*Job, error) {
 		jobID, logPath = spec.attach.job.ID, spec.attach.logPath
 		logFlags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
 	} else {
-		if spec.placed != nil {
+		switch {
+		case spec.release != nil:
+			jobID = spec.release.job.ID
+		case spec.placed != nil:
 			jobID = spec.placed.jobID
-		} else {
+		default:
 			jobID = generateJobID()
 		}
 		logPath = filepath.Join(store.logsDir, fmt.Sprintf("%s.log", jobID))

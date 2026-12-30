@@ -91,7 +91,7 @@ type jobSync struct {
 	Base      string `json:"base"`
 	RepoKey   string `json:"repo_key"`
 
-	// Held is set while the job waits for a host, and on one that ended before it got there.
+	// Held is set on a job that had to wait for a host.
 	Held *heldLaunch `json:"held,omitempty"`
 
 	// Placement is how the host was chosen; a continuation makes no choice and has none.
@@ -456,12 +456,19 @@ func syncRepoKey(hub, commonDir string) string {
 // leaves the transfer to a goroutine.
 func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Duration, want modelWanted) (_ *Job, err error) {
 	store := globalStore
-	if strings.TrimSpace(spec.CWD) == "" {
-		return nil, fmt.Errorf("sync needs cwd: the folder on the Supervisor host of the repository to copy")
-	}
-	cwd, err := resolveJobCwd(spec.CWD)
-	if err != nil {
-		return nil, err
+	// release is a held job whose host may have answered: it takes every step here again, with the
+	// snapshot the job has.
+	release := spec.release
+	base, cwd := context.Background(), ""
+	if release != nil {
+		base = release.ctx
+	} else {
+		if strings.TrimSpace(spec.CWD) == "" {
+			return nil, fmt.Errorf("sync needs cwd: the folder on the Supervisor host of the repository to copy")
+		}
+		if cwd, err = resolveJobCwd(spec.CWD); err != nil {
+			return nil, err
+		}
 	}
 	// Every step before the answer shares one limit: each has its own, and together they pass the plugin's.
 	placed := spec.placed
@@ -470,7 +477,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		ctx = placed.ctx
 	} else {
 		var cancelLaunch context.CancelFunc
-		ctx, cancelLaunch = context.WithTimeout(context.Background(), syncLaunchLimit)
+		ctx, cancelLaunch = context.WithTimeout(base, syncLaunchLimit)
 		defer cancelLaunch()
 	}
 	defer func() {
@@ -492,8 +499,10 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	if placed != nil {
 		hello, held, down = placed.hello, placed.held, placed.down
 	} else {
-		commonDir, err := repoCommonDir(ctx, cwd)
-		if err != nil {
+		var commonDir string
+		if release != nil {
+			commonDir = release.snapshot().CommonDir
+		} else if commonDir, err = repoCommonDir(ctx, cwd); err != nil {
 			return nil, err
 		}
 		if err := repoEnabled(commonDir); err != nil {
@@ -501,11 +510,14 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		}
 		session := sessionKey(spec.Caller, spec.RootSessionID)
 		if spec.canAnswer() && store.skips().has(session, spec.Machine) {
+			if release != nil {
+				return nil, errStillWaiting
+			}
 			return nil, fmt.Errorf("%s is skipped for this session, since it did not answer earlier; nothing was started", spec.Machine)
 		}
 		if hello, err = probeHost(ctx, spec.Machine, remote); err != nil {
 			var unreachable *hostUnreachable
-			if !spec.canAnswer() || !errors.As(err, &unreachable) {
+			if release != nil || !spec.canAnswer() || !errors.As(err, &unreachable) {
 				return nil, err
 			}
 			info := hostDownInfo{Machine: spec.Machine, Reason: hostText(err.Error()), Via: hostVia(ctx, remote)}
@@ -548,6 +560,8 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	var snap *repoSnapshot
 	if placed != nil {
 		snap = placed.snap
+	} else if release != nil {
+		snap = release.snapshot()
 	} else if snap, err = takeSnapshot(ctx, cwd, job.ID, spec.Sync.From == "commit"); err != nil {
 		return nil, err
 	}
@@ -562,7 +576,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	if err != nil {
 		return nil, err
 	}
-	logFile, err := os.OpenFile(job.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	logFile, err := os.OpenFile(job.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open log file: %w", err)
 	}
@@ -600,18 +614,18 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	}
 	job.reportAccessModel(access)
 	spec.lease = lease
+	if release != nil {
+		started = true
+		return release.job, store.startReleased(spec, job, remote)
+	}
 	job.hostDown = down
 	if held != nil {
-		held.RawModel, held.Thinking, held.Fallback, held.CallerModels = spec.RawModel, spec.Thinking, spec.Fallback, spec.CallerModels
-		held.HostCopies = config.HostCopies
-		held.Setups, held.Checks = map[string]string{}, map[string]string{}
-		for _, platform := range heldPlatforms {
-			commands, err := loadRepoConfig(ctx, snap, platform)
-			if err != nil {
-				return nil, err
-			}
-			held.Setups[platform], held.Checks[platform] = commands.Setup, commands.Check
-		}
+		asked := *spec.asked
+		// An omp host takes none, so there are none to keep.
+		asked.Options = nil
+		held.Spec, held.Agent = asked, asked.Sync.agent
+		// Until a host answers the job shows what was asked, not one host's rules.
+		job.Tools, job.ModelRules = asked.Tools, asked.InheritedModelRules
 		job.Sync.Phase, job.Sync.Held = syncWaiting, held
 	}
 	job.captureDone = make(chan struct{})
@@ -762,6 +776,9 @@ func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remot
 		if needed {
 			bundle = func(w io.Writer) error { return writeBundle(ctx, root, id, base, have, w) }
 		}
+		if err := s.noteSending(j); err != nil {
+			return err
+		}
 		checkout, err = hostSyncReceive(ctx, remote, syncReceive{RepoKey: repoKey, JobID: id, HubID: hub, Base: base, Branch: branch, Subdir: subdir, HostCopy: hostCopy}, bundle)
 		return err
 	})
@@ -802,6 +819,19 @@ func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remot
 	spec.attach = &workerAttach{job: j, logPath: logPath}
 	spec.ctx = ctx
 	return s.startPrepared(ctx, j, spec)
+}
+
+// noteSending records, before a held job's files leave, that its host may hold them.
+func (s *JobStore) noteSending(j *Job) error {
+	j.mu.Lock()
+	held := j.Sync.Held
+	if held == nil || held.Sent {
+		j.mu.Unlock()
+		return nil
+	}
+	held.Sent = true
+	j.mu.Unlock()
+	return s.save(j)
 }
 
 // startPrepared starts the first omp of a job, again when the host was away or busy for a moment:
@@ -1287,7 +1317,7 @@ func (s *JobStore) discardSync(j *Job) {
 	j.mu.RLock()
 	id, machine, root := j.ID, j.Machine, j.Sync.Root
 	// A held job never sent anything to a host.
-	sent := j.Sync.Held == nil
+	sent := j.Sync.Held == nil || j.Sync.Held.Sent
 	hasAgent := j.Sync.Agent != nil
 	j.mu.RUnlock()
 	if hasAgent {
@@ -1421,6 +1451,12 @@ func (s *JobStore) recoverSync(j *Job) {
 	}
 	if j.Status != "running" || phase != syncPreparing && phase != syncSetup {
 		j.mu.Unlock()
+		return
+	}
+	// A held job whose omp never ran waits again.
+	if j.Sync.Held != nil {
+		j.mu.Unlock()
+		s.waitAgain(j)
 		return
 	}
 	j.Report = "The Supervisor restarted while this job was preparing, so nothing ran. Start it again."

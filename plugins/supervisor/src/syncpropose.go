@@ -562,6 +562,10 @@ func (s *JobStore) tryProposal(ctx context.Context, j *Job) (state, reason, noti
 	}
 
 	file, stale := reposFile(), false
+	// An entry with a platform the reader does not know would refuse every repository's launches.
+	if !slices.Contains(osNeeds, p.Platform) {
+		return failed(fmt.Errorf("the commands were not saved, since the platform %q of the host is not known", p.Platform))
+	}
 	name, err := editRepoEntry(st.CommonDir, func(keys *configKeys, entry map[string]json.RawMessage) (bool, error) {
 		_, _, now, err := proposalConfig(ctx, st.Root, st.CommonDir, st.Base)
 		if stale = err != nil || now != p.Config; stale {

@@ -237,6 +237,11 @@ func decodeEntries(data []byte, file string) (map[string]json.RawMessage, error)
 // privateEntry returns the entry of folder, or nil when the private file has none. Every entry is
 // checked, so a mistake does not wait for the launch of its own repository.
 func privateEntry(file, folder string) (*configKeys, error) {
+	entry, err := findEntry(file, folder)
+	return entry, unreadable(err)
+}
+
+func findEntry(file, folder string) (*configKeys, error) {
 	entries, err := privateEntries(file)
 	if err != nil {
 		return nil, err

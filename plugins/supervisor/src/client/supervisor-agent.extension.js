@@ -916,16 +916,16 @@ function createHostQuestions(pi) {
     const asked = new Set();
     let queue = Promise.resolve();
     const attended = ctx => Boolean(ctx?.hasUI) && ctx.agent?.kind !== "sub" && !process.env.OMP_SUPERVISOR_CHILD && typeof ctx.ui?.select === "function";
-    const ask = async (ctx, sessionId, host) => {
+    const ask = async (ctx, sessionId, host, jobId) => {
         const choice = await ctx.ui.select(`${hostName(host)} is not answering. What now?`, [HOST_RETRY, HOST_SKIP], { timeout: HOST_QUESTION_TIMEOUT_MS });
         if (choice !== HOST_RETRY && choice !== HOST_SKIP) return;
-        const res = await callSupervisorTool(resolveEndpoint(), "hosts", { action: choice === HOST_SKIP ? "skip" : "retry", machine: host.machine, caller_root_session_id: sessionId });
+        const res = await callSupervisorTool(resolveEndpoint(), "hosts", { action: choice === HOST_SKIP ? "skip" : "retry", machine: host.machine, caller_root_session_id: sessionId, job_id: jobId });
         if (!res.ok) ctx.ui.notify?.(`The Supervisor did not take the answer about ${host.machine}: ${res.error}`, "warning");
     };
     return {
         mode: ctx => (attended(ctx) ? "ask" : "skip"),
         // Returns the sentences for the tool result, and opens the questions without waiting for them.
-        report(ctx, sessionId, hosts, held) {
+        report(ctx, sessionId, hosts, held, jobId) {
             if (!Array.isArray(hosts)) return "";
             return hosts.map(host => {
                 const why = host.reason ? ` (${oneLine(host.reason, 300)})` : "";
@@ -937,7 +937,7 @@ function createHostQuestions(pi) {
                     try {
                         pi.appendEntry(HOST_ASKED_ENTRY, { machine: host.machine });
                     } catch { }
-                    queue = queue.then(() => ask(ctx, sessionId, host)).catch(() => { });
+                    queue = queue.then(() => ask(ctx, sessionId, host, jobId)).catch(() => { });
                 }
                 return `\n${hostName(host)} is not answering${why}; ${held ? "the job waits for it" : "the job runs elsewhere"}.`;
             }).join("");
@@ -1916,7 +1916,7 @@ function createRemoteTool(pi, tracker, identity, hostQuestions) {
                 const summary = `${verb} ${job.name || name} as ${jobId}${machine ? ` on ${machine}` : ""} (status ${receipt.status || "running"}${phase ? `, ${phase}` : ""}${model ? `, model ${model}` : ""}).`;
                 const warned = [...(agent?.warnings ?? []), ...(receipt.sync?.warnings ?? [])];
                 const warnings = warned.length ? `\nWarnings: ${warned.join("; ")}` : "";
-                return { content: [{ type: "text", text: `${summary}${placementText(receipt.placement)}${hostQuestions.report(ctx, parentSessionId, receipt.host_down, receipt.sync?.phase === "waiting for host")}${warnings}\n${next}` }], details: { op, jobId, name: job.name || name, machine, status: receipt.status, model, agentId: job.agentId, ...(replay ? { idempotentReplay: true } : {}), payload: receipt } };
+                return { content: [{ type: "text", text: `${summary}${placementText(receipt.placement)}${hostQuestions.report(ctx, parentSessionId, receipt.host_down, receipt.sync?.phase === "waiting for host", jobId)}${warnings}\n${next}` }], details: { op, jobId, name: job.name || name, machine, status: receipt.status, model, agentId: job.agentId, ...(replay ? { idempotentReplay: true } : {}), payload: receipt } };
             }
             if (op === "list") {
                 return call("agents", pick([["machine", params.machineFilter], ["limit", params.limit], ["query", params.query], ["include_grok", params.includeGrok === true ? true : undefined]]), params, signal);
@@ -2292,6 +2292,7 @@ async function targetAdd(tokens, endpoint) {
     const usage = "Usage: /supervisor target add <name> <sshHost> [--os linux|darwin|windows] [--dir <dir relative to the target home, default .omp/agent>] [--factory-computer <name>] [--ssh-option Key=Value]... [--proxy-command <command...> (must come last)]";
     if (!name || !sshHost || positional.length > 2) return usage;
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) return `Invalid target name ${JSON.stringify(name)}: use letters, digits, dot, dash or underscore.`;
+    if (name === "auto") return "The target name \"auto\" is reserved: machine \"auto\" lets the hub choose a host. Use another name; nothing was changed.";
     if (sshHost.startsWith("-") || /[\s\0]/.test(sshHost)) return `Invalid ssh host ${JSON.stringify(sshHost)}.`;
     if (osFlag && !["linux", "darwin", "windows"].includes(osFlag)) return `--os must be linux, darwin or windows. ${usage}`;
     if (!relDir || path.isAbsolute(relDir) || /^[A-Za-z]:/.test(relDir) || relDir.split(/[\\/]/).includes("..")) return "--dir must be a path relative to the target's home directory.";

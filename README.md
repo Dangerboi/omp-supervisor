@@ -241,6 +241,7 @@ While the job is `running`, `sync.phase` in `status` shows what it is doing. `/s
 
 | Phase | Meaning |
 | --- | --- |
+| `waiting for host` | The host [does not answer](#when-a-host-does-not-answer); nothing has been sent. |
 | `preparing` | The snapshot is being sent, or a continued job is being started. |
 | `setup` | The setup command is running or waiting for its turn. |
 | `working` | The agent is running. |
@@ -345,9 +346,12 @@ If the hub stops while it writes, the next start looks at the files: all written
 A synced launch that cannot reach a host asks you once per host and session, with `omp`'s own dialog: **Retry** or **Skip for this session**. The question names the hosts it is reached through: `via` in its `machines.json` entry, else the `ProxyJump` of your ssh config. It does not hold up other work. It closes after 10 minutes, and then nothing changes.
 
 - **A job another host can take** runs there (`machine: "auto"`).
-- **A job only that host can take** (a named `machine`, or `auto` where nothing else fits) is held. Its `sync.phase` is `waiting for host` and `sync.waiting_for` lists the hosts. It starts when one answers, with the files as they were when you launched it. It fails when you skip the host, and ends at its `maxTime` or when you cancel it. A hub restart keeps it. It takes no place on a host while it waits.
+- **A job only that host can take** (a named `machine`, or `auto` where nothing else fits) is held. Its `sync.phase` is `waiting for host` and `sync.waiting_for` lists the hosts. It starts when one answers, with the files as they were when you launched it, as any synced launch would then: your repo settings, the access policy and the host's own settings are read at that point. It ends without sending anything if `sync` is off for the repo by then or the policy refuses it. A settings file that cannot be read keeps it waiting, and so does a host that is lost again before the agent starts. It fails when you skip the host, and ends at its `maxTime` or when you cancel it. A hub restart keeps it. It takes no place on a host while it waits.
+- **`auto` with one host full and another down** is refused, with both reasons: the full one may have room sooner than the other comes back.
 - **Retry** tries the host again at once. The hub also tries on its own, at least once a minute.
-- **Skip** leaves the host out for the rest of the session: `auto` does not contact it, and a synced launch that names it is refused. There is no way to take a skip back except a new session.
+- **Skip** leaves the host out for the rest of the session: `auto` does not contact it, and a synced launch that names it is refused. Skipping a host that has meanwhile taken the job does nothing. There is no way to take a skip back except a new session.
+
+Only a host that gives no answer counts as down. One that answers with an error is left out, or refuses the launch, with that error.
 
 A subagent, a session inside a Supervisor job and a session without a user (print or RPC mode) never ask: the host is skipped for that session and the result says so once. An older plugin gets the launch refused, as before. The Supervisor never starts a host. A job whose connection drops after it started [reconnects](#lost-connections) and does not ask.
 
