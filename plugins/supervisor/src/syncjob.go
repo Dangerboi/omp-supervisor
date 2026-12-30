@@ -235,10 +235,10 @@ func syncArg(args map[string]any) (*syncSpec, error) {
 		}
 		if key == "land" {
 			land, _ := value.(string)
-			if land != "auto" && land != "branch" && land != landApply {
+			if land != landAuto && land != landBranch && land != landApply {
 				return nil, fmt.Errorf(`sync.land must be "auto", "branch" or "apply"`)
 			}
-			if land != "auto" {
+			if land != landAuto {
 				spec.Land = land
 			}
 			continue
@@ -391,7 +391,8 @@ func (j *Job) syncViewLocked() map[string]any {
 		view["landed"] = st.Landed
 	}
 	if l := st.Landing; l != nil {
-		landed := map[string]any{"state": l.State, "verified": l.Verified, "branch": st.Branch}
+		// A write in progress already says whether its commit passed the check.
+		landed := map[string]any{"state": l.State, "verified": l.Verified || l.Move != nil && l.Move.Verified, "branch": st.Branch}
 		if st.Land == landApply {
 			landed["apply"] = true
 		}
@@ -615,11 +616,11 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	}
 	logFile.Close()
 
-	if spec.Sync.Land == landApply && config.Land == "branch" {
+	if spec.Sync.Land == landApply && config.Land == landBranch {
 		return nil, fmt.Errorf(`"land" is "branch" for this repository, so no work may be written into the folder; nothing was started`)
 	}
 	land := spec.Sync.Land
-	if config.Land == "branch" {
+	if config.Land == landBranch {
 		land = config.Land
 	}
 	var kept *jobAgent
@@ -1227,7 +1228,7 @@ func (s *JobStore) collectSync(j *Job) {
 	if err != nil {
 		j.Sync.Error = hostNote{machine, fmt.Sprintf("The work could not be collected: %s. It is still on %s in %s.", sanitizeSecretString(err.Error()), machine, st.Checkout)}
 		log.Printf("job %s: %s", j.ID, j.Sync.Error.Text)
-	} else if j.Sync.Pending.Status == "done" && j.Sync.Land != "branch" {
+	} else if j.Sync.Pending.Status == "done" && j.Sync.Land != landBranch {
 		if result.changed {
 			land := s.startLandingLocked(j)
 			j.mu.Unlock()
@@ -1402,7 +1403,7 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 	}
 	pid := j.PID
 	landingNow := j.Sync.Phase == syncLanding
-	if landingNow && j.Sync.Landing.moving {
+	if landingNow && j.Sync.Landing.Move != nil {
 		j.Sync.Landing.cancelAsked = true
 		where := "on " + j.Sync.Branch
 		if j.Sync.Land == landApply {

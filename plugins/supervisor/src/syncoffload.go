@@ -122,7 +122,7 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	switch {
 	case mode == offloadOnRequest:
 		return stay(`"offload" is "on_request"`)
-	case private.land != nil && *private.land == "branch":
+	case private.keepsFromLanding():
 		return stay(`"land" is "branch", so no work may reach the folder`)
 	}
 	targets, err := loadRemoteMachines()
@@ -194,7 +194,7 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	if err != nil {
 		return answer, err
 	}
-	if repo.Land == "branch" {
+	if repo.Land == landBranch {
 		return stay(`"land" is "branch", so no work may reach the folder`)
 	}
 	if !ask.askHosts {
@@ -273,7 +273,7 @@ func placeConfig(ctx context.Context, cwd, commonDir string, private *configKeys
 	if err != nil || head == "" {
 		return &repoConfig{Needs: private.needs}, root, err
 	}
-	repo, err := loadRepoConfig(ctx, &repoSnapshot{Root: root, CommonDir: commonDir, Base: head}, "")
+	repo, err := loadRepoSettings(ctx, &repoSnapshot{Root: root, CommonDir: commonDir, Base: head})
 	return repo, root, err
 }
 

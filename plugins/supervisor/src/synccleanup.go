@@ -532,7 +532,7 @@ func (s *JobStore) recordCollected(jobs []*Job) {
 func (j *Job) collectedLateLocked() {
 	st := j.Sync
 	st.CollectedLate = true
-	if j.Status != "done" || st.Land == "branch" || st.Landing != nil {
+	if j.Status != "done" || st.Land == landBranch || st.Landing != nil {
 		return
 	}
 	reason := "collected late"

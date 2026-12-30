@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,8 +35,6 @@ const (
 var (
 	// proposalRetryAfter is how long a proposal that did not work out is not tried again.
 	proposalRetryAfter = 7 * 24 * time.Hour
-	reposLockStale     = 30 * time.Second
-	reposLockWait      = 10 * time.Second
 )
 
 // proposalState marks a job that works out a repository's commands. It is guarded by the job's mu.
@@ -134,7 +131,7 @@ func (s *JobStore) proposeCommands(j *Job, st jobSync, tip string) {
 		MaxCost: proposalCost, MaxTime: proposalTime, Title: "Propose setup and check commands for " + filepath.Base(folder),
 		ParentSessionID: j.ParentSessionID, RootSessionID: j.RootSessionID,
 		Caller: callerIdentity{Name: j.Caller}, InheritedModelRules: append([]modelRule(nil), j.ModelRules...),
-		Sync: &syncSpec{From: "commit", Land: "branch", commit: tip, propose: &proposalState{
+		Sync: &syncSpec{From: "commit", Land: landBranch, commit: tip, propose: &proposalState{
 			For: j.ID, Folder: folder, Platform: st.Platform, Config: fingerprint,
 		}},
 	}
@@ -200,131 +197,6 @@ func proposalConfig(ctx context.Context, root, commonDir, commit string) (privat
 		return nil, nil, "", err
 	}
 	return private, committed, fmt.Sprintf("%x", sha256.Sum256(append(raw, blob...))), nil
-}
-
-// reposEntry reads the private file and the entry that is written as name.
-func reposEntry(file, name string) (entries, entry map[string]json.RawMessage, err error) {
-	data, err := os.ReadFile(file)
-	if err == nil {
-		err = json.Unmarshal(data, &entries)
-	}
-	if err == nil {
-		err = json.Unmarshal(entries[name], &entry)
-	}
-	if err != nil {
-		return nil, nil, fmt.Errorf("cannot read the entry %q of %s: %w", name, file, err)
-	}
-	return entries, entry, nil
-}
-
-// lockRepos takes the lock the plugin's repo command takes before it rewrites the private file.
-func lockRepos(file string) (func(), error) {
-	lock := file + ".lock"
-	for deadline := time.Now().Add(reposLockWait); ; time.Sleep(20 * time.Millisecond) {
-		held, err := os.OpenFile(lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err == nil {
-			_ = held.Close()
-			return func() { _ = os.Remove(lock) }, nil
-		}
-		// Windows denies the creation while the last holder's file is going.
-		if !errors.Is(err, os.ErrExist) && !(runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission)) {
-			return nil, err
-		}
-		info, statErr := os.Stat(lock)
-		if statErr == nil && time.Since(info.ModTime()) > reposLockStale {
-			breakStaleLock(lock)
-		}
-		if time.Now().After(deadline) {
-			if statErr != nil {
-				return nil, err
-			}
-			return nil, fmt.Errorf("%s is held; remove it, and %s.break if there is one, if nothing is writing the file: %w", lock, lock, err)
-		}
-	}
-}
-
-// breakStaleLock removes a lock its writer left. Only who holds lock+".break" removes it, after
-// looking again, so two that saw the same old lock cannot remove the one made since.
-func breakStaleLock(lock string) {
-	guard := lock + ".break"
-	held, err := os.OpenFile(guard, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return
-	}
-	_ = held.Close()
-	defer os.Remove(guard)
-	if info, err := os.Stat(lock); err == nil && time.Since(info.ModTime()) > reposLockStale {
-		_ = os.Remove(lock)
-	}
-}
-
-func encodeConfig(value any) (json.RawMessage, error) {
-	var out bytes.Buffer
-	encoder := json.NewEncoder(&out)
-	// The user edits these commands, so && stays as written.
-	encoder.SetEscapeHTML(false)
-	encoder.SetIndent("", "  ")
-	err := encoder.Encode(value)
-	return out.Bytes(), err
-}
-
-// editRepoEntry rewrites the private entry of a repository under the lock. Every key edit does not
-// touch is kept, as is the file's mode; edit writes nothing when it returns false.
-func editRepoEntry(commonDir string, edit func(keys *configKeys, entry map[string]json.RawMessage) (bool, error)) (name string, err error) {
-	file := reposFile()
-	unlock, err := lockRepos(file)
-	if err != nil {
-		return "", err
-	}
-	defer unlock()
-	keys, err := enabledEntry(commonDir)
-	if err != nil {
-		return "", err
-	}
-	entries, entry, err := reposEntry(file, keys.name)
-	if err != nil {
-		return "", err
-	}
-	write, err := edit(keys, entry)
-	if err != nil || !write {
-		return keys.name, err
-	}
-	if entries[keys.name], err = encodeConfig(entry); err != nil {
-		return "", err
-	}
-	data, err := encodeConfig(entries)
-	if err != nil {
-		return "", err
-	}
-	// One entry the hub refuses would block sync for every repository.
-	written, err := decodeEntries(data, file)
-	if err == nil {
-		_, err = findEntry(written, file, repoFolder(commonDir))
-	}
-	if err != nil {
-		return "", fmt.Errorf("the new file would be refused: %w", err)
-	}
-	// A linked file, as from a dotfiles folder, stays a link.
-	target := resolvedPath(file)
-	info, err := os.Stat(target)
-	if err != nil {
-		return "", err
-	}
-	temp, err := os.CreateTemp(filepath.Dir(target), filepath.Base(target)+".*.tmp")
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(temp.Name())
-	_, err = temp.Write(data)
-	if err = errors.Join(err, temp.Chmod(info.Mode().Perm()), temp.Close()); err != nil {
-		return "", err
-	}
-	return keys.name, os.Rename(temp.Name(), target)
-}
-
-func setEntryKey(entry map[string]json.RawMessage, key string, value any) (err error) {
-	entry[key], err = encodeConfig(value)
-	return err
 }
 
 var (
@@ -539,16 +411,16 @@ func (s *JobStore) tryProposal(ctx context.Context, j *Job) (state, reason, noti
 	if err != nil {
 		return dropped(err)
 	}
-	why, said, err := s.runCheckSteps(ctx, j, &st, target, "proposal")
+	bad, said, err := s.runCheckSteps(ctx, j, &st, target, "proposal")
 	release()
 	if err != nil {
 		return dropped(err)
 	}
-	if why != "" {
+	if bad.why != "" {
 		said, _ = tailCut(said, maxLandOutputInNote)
-		err = fmt.Errorf("%s on the unchanged code; last output: %s", why, said)
+		err = fmt.Errorf("%s on the unchanged code; last output: %s", bad.why, said)
 		// The user's own setup is no command of the proposal.
-		if ownSetup && strings.HasPrefix(why, setupStepName) {
+		if ownSetup && bad.step == stepSetup {
 			return dropped(err)
 		}
 		return failed(err)
@@ -625,10 +497,10 @@ func (s *JobStore) dropProposalWork(j *Job) {
 
 // distrust marks the proposed command that failed on the branch without the job's change. It
 // reports whether the job's check is not to be believed.
-func (s *JobStore) distrust(j *Job, st *jobSync, tipWhy string) bool {
-	step, command := "check", st.Check
-	if strings.HasPrefix(tipWhy, setupStepName) {
-		step, command = "setup", st.Setup
+func (s *JobStore) distrust(j *Job, st *jobSync, step string) bool {
+	command := st.Check
+	if step == stepSetup {
+		command = st.Setup
 	}
 	untrusted, marked := false, false
 	name, err := editRepoEntry(st.CommonDir, func(keys *configKeys, entry map[string]json.RawMessage) (bool, error) {

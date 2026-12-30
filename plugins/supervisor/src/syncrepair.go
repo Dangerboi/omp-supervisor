@@ -8,8 +8,6 @@ import (
 	"log"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -22,8 +20,7 @@ const (
 	maxRepairOutput       = 8000
 	maxRepairEndedMessage = 300
 	// keepAsGiven starts a line of the author's final report that decides a file it left unchanged.
-	keepAsGiven  = "KEEP AS GIVEN: "
-	maxTipChecks = 256
+	keepAsGiven = "KEEP AS GIVEN: "
 )
 
 // repairFailure is a conflict or a failed check that the job's author can be asked to fix.
@@ -309,7 +306,7 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 		return canceled()
 	case err != nil:
 		return false, landWait("%v: %s", err, f.reason)
-	case private.land != nil && *private.land == "branch":
+	case private.keepsFromLanding():
 		return false, landWait(`"land" is "branch" in the private entry of the repository, so no repair was tried: %s`, f.reason)
 	case limit == 0:
 		return handed("")
@@ -468,19 +465,4 @@ func setAside(found hostCollected, result string) (hostCollected, bool) {
 	found.Extras = append(slices.Clone(found.Extras), found.Commit)
 	found.Commit, found.Changed = result, false
 	return found, true
-}
-
-// tipChecks remembers why the check of a branch tip fails by itself, "" when it passes.
-var (
-	tipChecks     sync.Map
-	tipCheckCount atomic.Int32
-)
-
-// keepTipCheck drops what it holds once that is much: an answer costs one more run of the check.
-func keepTipCheck(key, why string) {
-	if tipCheckCount.Add(1) > maxTipChecks {
-		tipChecks.Clear()
-		tipCheckCount.Store(1)
-	}
-	tipChecks.Store(key, why)
 }

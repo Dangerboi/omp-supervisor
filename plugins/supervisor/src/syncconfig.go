@@ -9,9 +9,11 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -30,6 +32,18 @@ type repoConfig struct {
 	HostCopies map[string]string
 	MaxNewMB   int
 }
+
+// The land modes of a job and of a repository's configuration.
+const (
+	landAuto   = "auto"
+	landBranch = "branch"
+	landApply  = "apply"
+)
+
+var (
+	reposLockStale = 30 * time.Second
+	reposLockWait  = 10 * time.Second
+)
 
 var commandPlatforms = append(slices.Clone(osNeeds), "default")
 
@@ -137,7 +151,7 @@ func parseConfigKeys(raw json.RawMessage, where string, committed bool) (*config
 				want = `"branch": a committed file can only keep work from landing`
 			}
 			var land string
-			if err = decodeValue(value, &land, want); err == nil && land != "branch" && (committed || land != "auto") {
+			if err = decodeValue(value, &land, want); err == nil && land != landBranch && (committed || land != landAuto) {
 				err = fmt.Errorf("must be %s", want)
 			}
 			keys.land = &land
@@ -303,6 +317,10 @@ func committedEntry(ctx context.Context, snap *repoSnapshot) (*configKeys, error
 	return parseConfigKeys(data.Bytes(), where, true)
 }
 
+// keepsFromLanding reports that the private entry says "land": "branch", which may have changed
+// since a job was launched.
+func (k *configKeys) keepsFromLanding() bool { return k.land != nil && *k.land == landBranch }
+
 // enabledEntry returns the private entry of a repository the user has turned on.
 func enabledEntry(commonDir string) (*configKeys, error) {
 	file, folder := reposFile(), repoFolder(commonDir)
@@ -323,8 +341,19 @@ func repoEnabled(commonDir string) error {
 	return err
 }
 
-// loadRepoConfig refuses a repository the user has not turned on. A key of the private entry
-// replaces the committed one.
+// loadRepoSettings reads what of a repository's configuration does not depend on a platform: Setup
+// and Check stay empty.
+func loadRepoSettings(ctx context.Context, snap *repoSnapshot) (*repoConfig, error) {
+	cfg, err := loadRepoConfig(ctx, snap, "")
+	if err != nil {
+		return nil, err
+	}
+	cfg.Setup, cfg.Check = "", ""
+	return cfg, nil
+}
+
+// loadRepoConfig reads what configures a repository for a host of platform. It refuses one the user
+// has not turned on. A key of the private entry replaces the committed one.
 func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*repoConfig, error) {
 	private, err := enabledEntry(snap.CommonDir)
 	if err != nil {
@@ -385,4 +414,129 @@ func platformCommand(commands map[string]string, platform string) string {
 		return strings.TrimSpace(command)
 	}
 	return strings.TrimSpace(commands["default"])
+}
+
+// reposEntry reads the private file and the entry that is written as name.
+func reposEntry(file, name string) (entries, entry map[string]json.RawMessage, err error) {
+	data, err := os.ReadFile(file)
+	if err == nil {
+		err = json.Unmarshal(data, &entries)
+	}
+	if err == nil {
+		err = json.Unmarshal(entries[name], &entry)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot read the entry %q of %s: %w", name, file, err)
+	}
+	return entries, entry, nil
+}
+
+// lockRepos takes the lock the plugin's repo command takes before it rewrites the private file.
+func lockRepos(file string) (func(), error) {
+	lock := file + ".lock"
+	for deadline := time.Now().Add(reposLockWait); ; time.Sleep(20 * time.Millisecond) {
+		held, err := os.OpenFile(lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			_ = held.Close()
+			return func() { _ = os.Remove(lock) }, nil
+		}
+		// Windows denies the creation while the last holder's file is going.
+		if !errors.Is(err, os.ErrExist) && !(runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission)) {
+			return nil, err
+		}
+		info, statErr := os.Stat(lock)
+		if statErr == nil && time.Since(info.ModTime()) > reposLockStale {
+			breakStaleLock(lock)
+		}
+		if time.Now().After(deadline) {
+			if statErr != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%s is held; remove it, and %s.break if there is one, if nothing is writing the file: %w", lock, lock, err)
+		}
+	}
+}
+
+// breakStaleLock removes a lock its writer left. Only who holds lock+".break" removes it, after
+// looking again, so two that saw the same old lock cannot remove the one made since.
+func breakStaleLock(lock string) {
+	guard := lock + ".break"
+	held, err := os.OpenFile(guard, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return
+	}
+	_ = held.Close()
+	defer os.Remove(guard)
+	if info, err := os.Stat(lock); err == nil && time.Since(info.ModTime()) > reposLockStale {
+		_ = os.Remove(lock)
+	}
+}
+
+func encodeConfig(value any) (json.RawMessage, error) {
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	// The user edits these commands, so && stays as written.
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "  ")
+	err := encoder.Encode(value)
+	return out.Bytes(), err
+}
+
+// editRepoEntry rewrites the private entry of a repository under the lock. Every key edit does not
+// touch is kept, as is the file's mode; edit writes nothing when it returns false.
+func editRepoEntry(commonDir string, edit func(keys *configKeys, entry map[string]json.RawMessage) (bool, error)) (name string, err error) {
+	file := reposFile()
+	unlock, err := lockRepos(file)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	keys, err := enabledEntry(commonDir)
+	if err != nil {
+		return "", err
+	}
+	entries, entry, err := reposEntry(file, keys.name)
+	if err != nil {
+		return "", err
+	}
+	write, err := edit(keys, entry)
+	if err != nil || !write {
+		return keys.name, err
+	}
+	if entries[keys.name], err = encodeConfig(entry); err != nil {
+		return "", err
+	}
+	data, err := encodeConfig(entries)
+	if err != nil {
+		return "", err
+	}
+	// One entry the hub refuses would block sync for every repository.
+	written, err := decodeEntries(data, file)
+	if err == nil {
+		_, err = findEntry(written, file, repoFolder(commonDir))
+	}
+	if err != nil {
+		return "", fmt.Errorf("the new file would be refused: %w", err)
+	}
+	// A linked file, as from a dotfiles folder, stays a link.
+	target := resolvedPath(file)
+	info, err := os.Stat(target)
+	if err != nil {
+		return "", err
+	}
+	temp, err := os.CreateTemp(filepath.Dir(target), filepath.Base(target)+".*.tmp")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(temp.Name())
+	_, err = temp.Write(data)
+	if err = errors.Join(err, temp.Chmod(info.Mode().Perm()), temp.Close()); err != nil {
+		return "", err
+	}
+	return keys.name, os.Rename(temp.Name(), target)
+}
+
+func setEntryKey(entry map[string]json.RawMessage, key string, value any) (err error) {
+	entry[key], err = encodeConfig(value)
+	return err
 }

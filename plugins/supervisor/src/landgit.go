@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -858,12 +859,11 @@ func moveCheckedOut(ctx context.Context, t *target, commit string) error {
 	if err := bringOver(ctx, wt, t.Tip, commit); err != nil {
 		fresh, cancel := context.WithTimeout(context.WithoutCancel(ctx), landCleanupLimit)
 		defer cancel()
-		// A refusal comes before git writes anything; another failure may not.
-		written, _, readErr := sortWritten(fresh, wt, t.Tip, commit, changed, gitKilled(err))
-		if readErr == nil && len(written) == 0 {
+		written, partial, cause := failedWrite(fresh, wt, t.Tip, commit, changed, err)
+		if !partial {
 			return err
 		}
-		return partialMove(fresh, t, commit, written, errors.Join(err, readErr))
+		return partialMove(fresh, t, commit, written, cause)
 	}
 	landStep("files")
 	on, err := onBranch(ctx, wt, t.Branch)
@@ -905,7 +905,7 @@ func bringOver(ctx context.Context, worktree, from, to string) error {
 	if err := moveGit(ctx, worktree, nil, "update-index", "-q", "--refresh"); err != nil {
 		return err
 	}
-	return moveGit(ctx, worktree, nil, "read-tree", "-m", "-u", "--no-recurse-submodules", from, to)
+	return readTree(ctx, worktree, nil, from, to)
 }
 
 // moveGit runs a git command of a move in a process group of its own, so that what kills the hub's
@@ -997,11 +997,7 @@ func finishMove(ctx context.Context, root, branch, commit, worktree string) (mov
 	if err != nil {
 		return false, err
 	}
-	// The git of the move outlives the hub.
-	locked := func() bool { _, err := os.Lstat(lock); return err == nil }
-	for deadline := time.Now().Add(landRecoverWait); locked() && time.Now().Before(deadline); {
-		time.Sleep(landRetryDelay)
-	}
+	locked := awaitGit(lock)
 	if moved, err = landedOn(root, branch, commit); moved || err != nil {
 		return moved, err
 	}
@@ -1122,4 +1118,193 @@ func removeLandFolder(ctx context.Context, common, folder string) error {
 		}
 	}
 	return os.RemoveAll(folder)
+}
+
+// The waits of a write into a folder.
+var (
+	// landMoveLimit only ends a move that hangs; a cancel does not interrupt it.
+	landMoveLimit = 30 * time.Minute
+	// landRetryDelay is the pause between two tries of a move.
+	landRetryDelay = 200 * time.Millisecond
+	// landRecoverWait is how long a restart waits for the git of a move to let go of the index.
+	landRecoverWait = 2 * time.Minute
+)
+
+// awaitGit waits for the git of a write that a restart cut off, which outlives the hub and holds
+// lock while it writes. running says whether it still does.
+func awaitGit(lock string) (running func() bool) {
+	running = func() bool { _, err := os.Lstat(lock); return err == nil }
+	for deadline := time.Now().Add(landRecoverWait); running() && time.Now().Before(deadline); {
+		time.Sleep(landRetryDelay)
+	}
+	return running
+}
+
+// readTree takes the index env names, and the folder's files, from one commit to another.
+func readTree(ctx context.Context, folder string, env []string, from, to string) error {
+	return moveGit(ctx, folder, env, "read-tree", "-m", "-u", "--no-recurse-submodules", from, to)
+}
+
+// failedWrite looks at what a readTree from before to after that failed with cause left. A refusal
+// comes before git writes anything; another failure may not. partial says something may have been
+// written, and err then holds why it could not be told too.
+func failedWrite(ctx context.Context, folder, before, after string, paths []string, cause error) (written []string, partial bool, err error) {
+	written, _, readErr := sortWritten(ctx, folder, before, after, paths, gitKilled(cause))
+	return written, readErr != nil || len(written) > 0, errors.Join(cause, readErr)
+}
+
+// gitKilled reports whether git was cut off, which may leave a file half written. A refusal is an
+// exit of its own.
+func gitKilled(err error) bool { return gitExitCode(err) != 128 }
+
+// folderDiffers returns those of paths that the folder does not hold as rev has them.
+func folderDiffers(ctx context.Context, root, rev string, paths []string) ([]string, error) {
+	tmp, err := os.MkdirTemp("", "omp-apply-index-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp)
+	env := []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")}
+	if _, err := gitOutput(ctx, root, env, "read-tree", rev); err != nil {
+		return nil, err
+	}
+	if _, err := gitOutput(ctx, root, env, "update-index", "-q", "--refresh"); err != nil {
+		// -q still fails for files that differ, which is what is asked next.
+		var failed *gitError
+		if !errors.As(err, &failed) || gitExitCode(err) != 1 {
+			return nil, err
+		}
+	}
+	out, err := gitOutput(ctx, root, env, "diff-files", "-z", "--name-only", "--no-renames")
+	if err != nil {
+		return nil, err
+	}
+	dirty := map[string]bool{}
+	for _, path := range splitNUL(out) {
+		dirty[path] = true
+	}
+	held, err := pathsIn(ctx, root, rev, paths)
+	if err != nil {
+		return nil, err
+	}
+	inRev := map[string]bool{}
+	for _, path := range held {
+		inRev[path] = true
+	}
+	var differ []string
+	for _, path := range paths {
+		if inRev[path] {
+			if dirty[path] {
+				differ = append(differ, path)
+			}
+		} else if info := fileAt(root, path); info != nil && !info.IsDir() {
+			differ = append(differ, path)
+		}
+	}
+	return differ, nil
+}
+
+// fileAt is what the folder has at path, nil for nothing. What lies behind a link is not at path.
+func fileAt(root, path string) fs.FileInfo {
+	for i := range len(path) {
+		if path[i] != '/' {
+			continue
+		}
+		if info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(path[:i]))); err != nil || !info.IsDir() {
+			return nil
+		}
+	}
+	info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(path)))
+	if err != nil {
+		return nil
+	}
+	return info
+}
+
+// sortWritten sorts the paths that a write from before to after was to change: each is as before, as
+// after, or neither. written are those a write reached: as after, or removed on the way to it, since
+// git unlinks a file before it writes it. After a git that was killed, every path that is not as
+// before counts. Anything else is the user's. behind are those not yet as after.
+func sortWritten(ctx context.Context, root, before, after string, paths []string, killed bool) (written, behind []string, err error) {
+	old, err := folderDiffers(ctx, root, before, paths)
+	if err != nil {
+		return nil, nil, err
+	}
+	behind, err = folderDiffers(ctx, root, after, paths)
+	if err != nil {
+		return nil, nil, err
+	}
+	stays, err := pathsIn(ctx, root, after, paths)
+	if err != nil {
+		return nil, nil, err
+	}
+	stays, err = pathsIn(ctx, root, before, stays)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, path := range old {
+		if killed || !slices.Contains(behind, path) || slices.Contains(stays, path) && fileAt(root, path) == nil {
+			written = append(written, path)
+		}
+	}
+	return written, behind, nil
+}
+
+// quoteShell quotes a word for the shell of the hub's machine, where the commands of a half written
+// folder are run.
+func quoteShell(word string) string {
+	if runtime.GOOS == "windows" {
+		return `"` + word + `"`
+	}
+	return shellQuote(word)
+}
+
+// ignoredInTheWay returns those of paths where the folder has something the index that env names
+// does not hold.
+func ignoredInTheWay(ctx context.Context, root string, env, paths []string) ([]string, error) {
+	listing, err := gitOutput(ctx, root, env, "ls-files", "-s", "-z")
+	if err != nil {
+		return nil, err
+	}
+	ignoreCase, err := gitOutput(ctx, root, nil, "config", "--type=bool", "--get", "core.ignorecase")
+	if err != nil && gitExitCode(err) != 1 {
+		return nil, err
+	}
+	fold := func(p string) string { return p }
+	if ignoreCase == "true" {
+		fold = strings.ToLower
+	}
+	tracked := map[string]bool{}
+	for _, entry := range splitNUL(listing) {
+		if meta, path, ok := strings.Cut(entry, "\t"); ok {
+			tracked[fold(path)] = strings.HasPrefix(meta, "160000 ")
+		}
+	}
+	var found []string
+	for _, path := range paths {
+		in, err := untrackedInTheWay(root, path, tracked, fold)
+		if err != nil {
+			return nil, err
+		}
+		if in {
+			found = append(found, path)
+		}
+	}
+	return found, nil
+}
+
+// landedOn reports whether the branch holds commit, with time of its own.
+func landedOn(root, branch, commit string) (on bool, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), landCleanupLimit)
+	defer cancel()
+	return containsLanding(ctx, root, branch, commit)
+}
+
+func namedPaths(paths []string) string {
+	named := paths[:min(len(paths), maxNamedWarnings)]
+	text := strings.Join(named, ", ")
+	if more := len(paths) - len(named); more > 0 {
+		text += fmt.Sprintf(" and %d more", more)
+	}
+	return text
 }
