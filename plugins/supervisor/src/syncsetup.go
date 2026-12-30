@@ -324,6 +324,26 @@ func setupReport(head, output string) string {
 	return head + label + output
 }
 
+// kept is a copy of the state a start goes on from: the attached job's, else the prior job's. It is
+// zero for a plain job and for a first launch.
+func (spec jobSpec) kept() jobSync {
+	if spec.attach != nil {
+		job := spec.attach.job
+		job.mu.RLock()
+		defer job.mu.RUnlock()
+		if job.Sync != nil {
+			return *job.Sync
+		}
+	} else if spec.Sync != nil && spec.Sync.prior != nil {
+		return *spec.Sync.prior
+	}
+	return jobSync{}
+}
+
+// slowStart says that an omp of this job starts only after the model gateway or an ssh, so nothing that
+// others wait for may be held meanwhile.
+func (st *jobSync) slowStart() bool { return st.Access.throughGateway() || st.Agent != nil }
+
 // addSyncLaunchFields names the checkout on the launch line of a synced job, so the host can keep a
 // record of the run, and hands it the env file.
 func addSyncLaunchFields(init map[string]any, spec jobSpec) error {
@@ -331,12 +351,11 @@ func addSyncLaunchFields(init map[string]any, spec jobSpec) error {
 	if err != nil {
 		return fmt.Errorf("cannot read this hub's id: %w", err)
 	}
-	state := spec.Sync.prior
+	state := spec.kept()
 	if attach := spec.attach; attach != nil {
 		job := attach.job
 		job.mu.Lock()
 		defer job.mu.Unlock()
-		state = job.Sync
 		// A first start gets an id of the hub's choosing, so that it can be resumed from the first moment.
 		// A start that is tried again names the same one.
 		if attach.attempt == 0 && !attach.reconnect && spec.SessionID == "" && state.PickID {

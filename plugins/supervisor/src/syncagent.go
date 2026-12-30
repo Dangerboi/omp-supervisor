@@ -145,33 +145,6 @@ func agentTools(name string, granted, listed []string, noSpawn bool) ([]string, 
 	return tools, nil
 }
 
-// agentOverlay sets for this job what --tools cannot say, and leaves overlay unchanged. No spawns keeps
-// every tool from starting subagents. With a tool list, omp adds none of its own, and the two searches
-// that are off or automatic by default are on when listed: omp exits on a listed tool it does not offer.
-func agentOverlay(overlay map[string]any, noSpawn bool, tools []string) map[string]any {
-	if !noSpawn && len(tools) == 0 {
-		return overlay
-	}
-	out := map[string]any{}
-	for key, value := range overlay {
-		out[key] = value
-	}
-	if noSpawn {
-		out["task"] = map[string]any{"maxRecursionDepth": 0}
-	}
-	if len(tools) > 0 {
-		out["goal"] = map[string]any{"enabled": false}
-		out["dev"] = map[string]any{"autoqa": false}
-		if slices.Contains(tools, "ast_grep") {
-			out["astGrep"] = map[string]any{"enabled": true}
-		}
-		if slices.Contains(tools, "find") {
-			out["find"] = map[string]any{"enabled": "on"}
-		}
-	}
-	return out
-}
-
 func agentPromptPath(checkoutID string) string {
 	return filepath.Join(syncDataDir(), "agent-prompts", checkoutID+".md")
 }
@@ -215,23 +188,6 @@ func agentWarnings(spec *agentSpec, machine, hostOmp string) []string {
 		warnings = append(warnings, fmt.Sprintf("omp on %s is %s and on this machine %s, so agent %s may behave differently there.", machine, there, here, spec.Name))
 	}
 	return warnings
-}
-
-// agentKept is the agent of the job this omp continues or belongs to, and the checkout it is filed under.
-func (spec jobSpec) agentKept() (*jobAgent, string) {
-	if spec.attach != nil {
-		job := spec.attach.job
-		job.mu.RLock()
-		defer job.mu.RUnlock()
-		if job.Sync == nil {
-			return nil, ""
-		}
-		return job.Sync.Agent, job.Sync.CheckoutID
-	}
-	if spec.Sync == nil || spec.Sync.prior == nil {
-		return nil, ""
-	}
-	return spec.Sync.prior.Agent, spec.Sync.prior.CheckoutID
 }
 
 // sendAgentPrompt stores the prompt on the host before an omp starts there: it is too large for the

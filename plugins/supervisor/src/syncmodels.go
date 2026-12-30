@@ -37,37 +37,53 @@ func (a *modelAccess) providers() []string {
 	return out
 }
 
-// overlay adds the roles and chains of this machine to the job's config, so that the host's own do not
-// pick a model the gateway does not serve. It leaves base unchanged.
-func (a *modelAccess) overlay(base map[string]any) map[string]any {
+// jobConfig is the config of one omp start: base, the fallback plan's, then what --tools cannot say of the
+// agent, then what this machine's model access adds. It leaves base unchanged and returns it when nothing
+// is added.
+func jobConfig(base map[string]any, agent *jobAgent, tools []string, access *modelAccess) map[string]any {
 	out := map[string]any{}
 	maps.Copy(out, base)
-	// The token covers no media model, and omp generates paid media on its own where it can.
-	out["media"] = map[string]any{"enabled": false}
-	if len(a.Roles) > 0 {
-		out["modelRoles"] = a.Roles
+	if agent != nil {
+		// No spawns keeps every tool from starting subagents. With a tool list, omp adds none of its own,
+		// and the two searches that are off or automatic by default are on when listed: omp exits on a
+		// listed tool it does not offer.
+		if agent.NoSpawn {
+			out["task"] = map[string]any{"maxRecursionDepth": 0}
+		}
+		if len(tools) > 0 {
+			out["goal"] = map[string]any{"enabled": false}
+			out["dev"] = map[string]any{"autoqa": false}
+			if slices.Contains(tools, "ast_grep") {
+				out["astGrep"] = map[string]any{"enabled": true}
+			}
+			if slices.Contains(tools, "find") {
+				out["find"] = map[string]any{"enabled": "on"}
+			}
+		}
 	}
-	return a.withChains(out)
-}
-
-// withChains adds this machine's fallback chains to the job's config, unless the call set its own.
-// It leaves base unchanged.
-func (a *modelAccess) withChains(base map[string]any) map[string]any {
-	if a == nil || len(a.Chains) == 0 {
+	// Roles and chains of this machine, so that the host's own do not pick a model the gateway does not
+	// serve.
+	if access.throughGateway() {
+		// The token covers no media model, and omp generates paid media on its own where it can.
+		out["media"] = map[string]any{"enabled": false}
+		if len(access.Roles) > 0 {
+			out["modelRoles"] = access.Roles
+		}
+	}
+	// The chains the call set itself stay.
+	if access != nil && len(access.Chains) > 0 {
+		retry := map[string]any{}
+		if had, ok := out["retry"].(map[string]any); ok {
+			maps.Copy(retry, had)
+		}
+		if _, set := retry["fallbackChains"]; !set {
+			retry["fallbackChains"] = access.Chains
+		}
+		out["retry"] = retry
+	}
+	if len(out) == 0 {
 		return base
 	}
-	out := maps.Clone(base)
-	if out == nil {
-		out = map[string]any{}
-	}
-	retry := map[string]any{}
-	if had, ok := out["retry"].(map[string]any); ok {
-		maps.Copy(retry, had)
-	}
-	if _, set := retry["fallbackChains"]; !set {
-		retry["fallbackChains"] = a.Chains
-	}
-	out["retry"] = retry
 	return out
 }
 
@@ -138,81 +154,109 @@ func withLevel(model, level string) string {
 	return model + ":" + level
 }
 
-// hostModelRefusal says why a job's model can run neither on the host's login nor through this
-// machine's gateway, or "". It takes no lease, so a choice of hosts can ask every one of them.
-func hostModelRefusal(ctx context.Context, remote *remoteMachine, want modelWanted, roles map[string]string, served func() map[string]bool, access func(context.Context, *remoteMachine, []string) ([]string, error)) (string, error) {
-	selector := firstNonEmpty(want.Model, want.Raw)
-	model, _ := hubSelector(ctx, selector, roles)
-	if model == "" {
-		host, err := loadMachineModels(ctx, remote, true)
-		if err != nil || len(host.Catalog) > 0 {
-			return "", err
-		}
-		return fmt.Sprintf("this machine's omp names no model for %q, and omp there lists none it has a login for", firstNonEmpty(selector, defaultModelSelector)), nil
+// hubServed is the models this machine's omp has a login for.
+func hubServed(ctx context.Context) map[string]bool {
+	served := map[string]bool{}
+	for _, model := range hubModels(ctx, true).Catalog {
+		served[model.Selector] = true
 	}
-	if want.Destination != nil {
-		model = want.Destination.route(model)
-	}
-	for _, rule := range want.Rules {
-		if !rule.admits(model) {
-			return fmt.Sprintf("%s resolves to %s here, but %s allows only %s", firstNonEmpty(selector, "the default model"), model, rule.Source, strings.Join(rule.Patterns, ", ")), nil
-		}
-	}
-	available, err := access(ctx, remote, []string{model})
-	if err != nil || slices.Contains(available, model) || served()[model] {
-		return "", err
-	}
-	return fmt.Sprintf("no login for %s there, and none on this machine to pass on", model), nil
+	return served
 }
 
-// chooseModelAccess decides, before anything of the repository is copied, what the job's models run on:
-// the host's login when it has the job's model, else a lease on this machine's gateway. A nil access
-// means this machine names no model, and the host's settings decide as they do without sync.
-func chooseModelAccess(ctx context.Context, remote *remoteMachine, machine, jobID string, want modelWanted) (*modelAccess, *gatewayLease, []string, error) {
-	hub := hubModels(ctx, false)
-	route := func(model string) string {
-		if want.Destination != nil && model != "" {
-			return want.Destination.route(model)
-		}
-		return model
+// resolve is hubSelector with the destination's routing.
+func (want modelWanted) resolve(ctx context.Context, selector string, roles map[string]string) (string, string) {
+	model, level := hubSelector(ctx, selector, roles)
+	if want.Destination != nil && model != "" {
+		model = want.Destination.route(model)
 	}
-	resolve := func(selector string) (string, string) {
-		model, level := hubSelector(ctx, selector, hub.Roles)
-		return route(model), level
-	}
+	return model, level
+}
 
-	selector := firstNonEmpty(want.Model, want.Raw)
-	model, level := resolve(selector)
+// forbidding is the first rule that keeps the model out, or nil.
+func (want modelWanted) forbidding(model string) *modelRule {
+	for i := range want.Rules {
+		if !want.Rules[i].admits(model) {
+			return &want.Rules[i]
+		}
+	}
+	return nil
+}
+
+type modelRefusal int
+
+const (
+	modelFits     modelRefusal = iota
+	modelRuledOut              // a rule keeps the model out
+	modelNowhere               // neither the host nor this machine has a login for it
+	modelUnnamed               // this machine names no model, and the host lists none
+)
+
+// modelFit says whether a job's model can run on a host, and how.
+type modelFit struct {
+	// Selector is what was asked, for messages. Model is "" when this machine names none for it, and
+	// then the host's settings decide.
+	Selector, Model, Level string
+	// Available is which of the models asked about the host has a login for. A model that is not in it
+	// runs only through this machine's gateway.
+	Available []string
+	Refusal   modelRefusal
+	// Ruled says which rule refused the model.
+	Ruled string
+}
+
+// fitModel is the one answer, for a launch and for the choice of a host, to whether the job's model can
+// run there. roles are this machine's, serves is the models it has a login for, and has asks the host
+// which of the given ones it has a login for. It takes no lease, so that every host can be asked.
+func fitModel(ctx context.Context, remote *remoteMachine, want modelWanted, roles map[string]string, serves func() map[string]bool, has func(context.Context, []string) ([]string, error)) (modelFit, error) {
+	fit := modelFit{Selector: firstNonEmpty(want.Model, want.Raw)}
+	if want.Destination != nil && want.Model != "" && !isModelRoleSelector(want.Raw) {
+		fit.Selector = want.Destination.route(want.Model)
+	}
+	fit.Model, fit.Level = want.resolve(ctx, fit.Selector, roles)
 	if want.Thinking != "" {
-		level = want.Thinking
+		fit.Level = want.Thinking
 	}
-	if model == "" {
-		hostCtx, cancel := context.WithTimeout(ctx, hostModelsTimeout)
+	if fit.Model == "" {
+		ctx, cancel := context.WithTimeout(ctx, hostModelsTimeout)
 		defer cancel()
-		host, err := loadMachineModels(hostCtx, remote, true)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("cannot tell which models %s has a login for: %w", machine, err)
+		host, err := loadMachineModels(ctx, remote, true)
+		if err == nil && len(host.Catalog) == 0 {
+			fit.Refusal = modelUnnamed
 		}
-		if len(host.Catalog) == 0 {
-			return nil, nil, nil, fmt.Errorf("this machine's omp names no model for %q, and omp on %s lists no model it has a login for, so nothing was copied or started. Pass model as provider/id, or log in on %s with `omp login <provider>`", firstNonEmpty(selector, defaultModelSelector), machine, machine)
-		}
-		return nil, nil, []string{fmt.Sprintf("This machine's omp names no model for %q, so the settings on %s decide which model runs, and it gets no model access from here.", firstNonEmpty(selector, defaultModelSelector), machine)}, nil
+		return fit, err
 	}
-	admitted := func(candidate string) *modelRule {
-		for i := range want.Rules {
-			if !want.Rules[i].admits(candidate) {
-				return &want.Rules[i]
-			}
-		}
-		return nil
+	if rule := want.forbidding(fit.Model); rule != nil {
+		fit.Refusal = modelRuledOut
+		fit.Ruled = fmt.Sprintf("%s resolves to %s here, but %s allows only %s", firstNonEmpty(fit.Selector, "the default model"), fit.Model, rule.Source, strings.Join(rule.Patterns, ", "))
+		return fit, nil
 	}
-	if rule := admitted(model); rule != nil {
-		return nil, nil, nil, fmt.Errorf("%s resolves to %s here, but %s allows only %s", firstNonEmpty(selector, "the default model"), model, rule.Source, strings.Join(rule.Patterns, ", "))
+	var err error
+	fit.Available, err = has(ctx, []string{fit.Model})
+	if err == nil && !slices.Contains(fit.Available, fit.Model) && !serves()[fit.Model] {
+		fit.Refusal = modelNowhere
 	}
+	return fit, err
+}
 
-	ids := []string{model}
+// refusalThere says why placement leaves the host out, or "".
+func (fit modelFit) refusalThere() string {
+	switch fit.Refusal {
+	case modelRuledOut:
+		return fit.Ruled
+	case modelNowhere:
+		return fmt.Sprintf("no login for %s there, and none on this machine to pass on", fit.Model)
+	case modelUnnamed:
+		return fmt.Sprintf("this machine's omp names no model for %q, and omp there lists none it has a login for", firstNonEmpty(fit.Selector, defaultModelSelector))
+	}
+	return ""
+}
+
+// jobModels is what a job on model may ask for: the model, its fallbacks and this machine's roles, as
+// far as the rules admit them.
+func jobModels(ctx context.Context, want modelWanted, hub machineModels, model string) (ids []string, chains map[string][]string, roles map[string]string) {
+	ids = []string{model}
 	need := func(candidate string) bool {
-		if candidate == "" || admitted(candidate) != nil {
+		if candidate == "" || want.forbidding(candidate) != nil {
 			return false
 		}
 		if !slices.Contains(ids, candidate) {
@@ -220,7 +264,7 @@ func chooseModelAccess(ctx context.Context, remote *remoteMachine, machine, jobI
 		}
 		return true
 	}
-	chains := map[string][]string{}
+	chains = map[string][]string{}
 	switch want.Plan.Policy {
 	case fallbackNone:
 	case "", fallbackChain:
@@ -231,7 +275,7 @@ func chooseModelAccess(ctx context.Context, remote *remoteMachine, machine, jobI
 		for _, key := range []string{model, role} {
 			var kept []string
 			for _, entry := range hub.FallbackChains[key] {
-				if candidate, level := resolve(entry); need(candidate) {
+				if candidate, level := want.resolve(ctx, entry, hub.Roles); need(candidate) {
 					kept = append(kept, withLevel(candidate, level))
 				}
 			}
@@ -242,11 +286,11 @@ func chooseModelAccess(ctx context.Context, remote *remoteMachine, machine, jobI
 		}
 	default:
 		for _, entry := range strings.Split(want.Plan.Policy, ",") {
-			candidate, _ := resolve(entry)
+			candidate, _ := want.resolve(ctx, entry, hub.Roles)
 			need(candidate)
 		}
 	}
-	roles := map[string]string{}
+	roles = map[string]string{}
 	names := make([]string, 0, len(hub.Roles))
 	for name := range hub.Roles {
 		names = append(names, name)
@@ -256,42 +300,51 @@ func chooseModelAccess(ctx context.Context, remote *remoteMachine, machine, jobI
 		if nonChatRoles[name] {
 			continue
 		}
-		if candidate, level := resolve(hub.Roles[name]); need(candidate) {
+		if candidate, level := want.resolve(ctx, hub.Roles[name], hub.Roles); need(candidate) {
 			roles[name] = withLevel(candidate, level)
 		}
 	}
 	if len(ids) > 200 {
 		ids = ids[:200]
 	}
+	return ids, chains, roles
+}
 
-	hostCtx, cancel := context.WithTimeout(ctx, hostModelsTimeout)
-	available, err := hostModelAccess(hostCtx, remote, ids)
-	cancel()
+// chainsWithin keeps of each chain the entries whose model is one of models, and returns nil when none
+// is left.
+func chainsWithin(chains map[string][]string, models []string) map[string][]string {
+	var out map[string][]string
+	for key, chain := range chains {
+		chain = slices.DeleteFunc(chain, func(entry string) bool { return !slices.Contains(models, modelBase(entry)) })
+		if len(chain) > 0 {
+			if out == nil {
+				out = map[string][]string{}
+			}
+			out[key] = chain
+		}
+	}
+	return out
+}
+
+// chooseModelAccess decides, before anything of the repository is copied, what the job's models run on:
+// the host's login when it has the job's model, else a lease on this machine's gateway. A nil access
+// means this machine names no model, and the host's settings decide as they do without sync.
+func chooseModelAccess(ctx context.Context, remote *remoteMachine, machine, jobID string, want modelWanted) (*modelAccess, *gatewayLease, []string, error) {
+	hub := hubModels(ctx, false)
+	serves := sync.OnceValue(func() map[string]bool { return hubServed(ctx) })
+	var ids []string
+	var chains map[string][]string
+	var roles map[string]string
+	fit, err := fitModel(ctx, remote, want, hub.Roles, serves, func(ctx context.Context, asked []string) ([]string, error) {
+		ids, chains, roles = jobModels(ctx, want, hub, asked[0])
+		ctx, cancel := context.WithTimeout(ctx, hostModelsTimeout)
+		defer cancel()
+		return hostModelAccess(ctx, remote, ids)
+	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("cannot tell which models %s has a login for: %w", machine, err)
 	}
-	access := &modelAccess{Model: withLevel(model, level)}
-	if slices.Contains(available, model) {
-		var warnings []string
-		if lacking := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(available, id) }); len(lacking) > 0 {
-			warnings = []string{fmt.Sprintf("%s has no login for %s, which subagents or fallbacks of this job may ask for.", machine, strings.Join(lacking, ", "))}
-		}
-		for key, chain := range chains {
-			chain = slices.DeleteFunc(chain, func(entry string) bool { return !slices.Contains(available, modelBase(entry)) })
-			if len(chain) > 0 {
-				if access.Chains == nil {
-					access.Chains = map[string][]string{}
-				}
-				access.Chains[key] = chain
-			}
-		}
-		return access, nil, warnings, nil
-	}
-
-	served := map[string]bool{}
-	for _, candidate := range hubModels(ctx, true).Catalog {
-		served[candidate.Selector] = true
-	}
+	model, available := fit.Model, fit.Available
 	refusal := func(cause error) error {
 		provider, _, _ := strings.Cut(model, "/")
 		message := fmt.Sprintf("%s has no login for %s and this machine has none it can pass on, so nothing was copied or started. Log in on %s with `omp login %s`, or on this machine with `omp login %s` (an API key in the environment alone is not enough here)", machine, model, machine, provider, provider)
@@ -300,12 +353,30 @@ func chooseModelAccess(ctx context.Context, remote *remoteMachine, machine, jobI
 		}
 		return errors.New(message)
 	}
-	if !served[model] {
+	switch {
+	case fit.Refusal == modelUnnamed:
+		return nil, nil, nil, fmt.Errorf("this machine's omp names no model for %q, and omp on %s lists no model it has a login for, so nothing was copied or started. Pass model as provider/id, or log in on %s with `omp login <provider>`", firstNonEmpty(fit.Selector, defaultModelSelector), machine, machine)
+	case model == "":
+		return nil, nil, []string{fmt.Sprintf("This machine's omp names no model for %q, so the settings on %s decide which model runs, and it gets no model access from here.", firstNonEmpty(fit.Selector, defaultModelSelector), machine)}, nil
+	case fit.Refusal == modelRuledOut:
+		return nil, nil, nil, errors.New(fit.Ruled)
+	case fit.Refusal == modelNowhere:
 		return nil, nil, nil, refusal(nil)
 	}
+
+	access := &modelAccess{Model: withLevel(model, fit.Level)}
+	if slices.Contains(available, model) {
+		var warnings []string
+		if lacking := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(available, id) }); len(lacking) > 0 {
+			warnings = []string{fmt.Sprintf("%s has no login for %s, which subagents or fallbacks of this job may ask for.", machine, strings.Join(lacking, ", "))}
+		}
+		access.Chains = chainsWithin(chains, available)
+		return access, nil, warnings, nil
+	}
+
 	var passed, lacking []string
 	for _, id := range ids {
-		if served[id] {
+		if serves()[id] {
 			passed = append(passed, id)
 		} else {
 			lacking = append(lacking, id)
@@ -337,15 +408,7 @@ func chooseModelAccess(ctx context.Context, remote *remoteMachine, machine, jobI
 			access.Roles[name] = value
 		}
 	}
-	for key, chain := range chains {
-		chain = slices.DeleteFunc(chain, func(entry string) bool { return !slices.Contains(passed, modelBase(entry)) })
-		if len(chain) > 0 {
-			if access.Chains == nil {
-				access.Chains = map[string][]string{}
-			}
-			access.Chains[key] = chain
-		}
-	}
+	access.Chains = chainsWithin(chains, passed)
 	var warnings []string
 	if len(lacking) > 0 {
 		warnings = []string{fmt.Sprintf("Neither %s nor this machine can provide %s, which subagents or fallbacks of this job may ask for.", machine, strings.Join(lacking, ", "))}
@@ -384,31 +447,12 @@ func pruneModelGateway(store *JobStore) {
 	})
 }
 
-// accessKept is the model access of the job this omp continues or belongs to.
-func (spec jobSpec) accessKept() *modelAccess {
-	if spec.attach != nil {
-		job := spec.attach.job
-		job.mu.RLock()
-		defer job.mu.RUnlock()
-		return job.Sync.Access
-	}
-	return spec.Sync.prior.Access
-}
-
-// context is the one an omp start of this launch may wait under.
-func (spec jobSpec) context() context.Context {
-	if spec.ctx != nil {
-		return spec.ctx
-	}
-	return context.Background()
-}
-
 // gatewayLease returns the lease of one omp start: the launch's own for the first, else a new one.
 func (spec jobSpec) gatewayLease(jobID string, access *modelAccess) (*gatewayLease, error) {
 	if spec.lease != nil && !spec.lease.movedAway() {
 		return spec.lease, nil
 	}
-	ctx, cancel := context.WithTimeout(spec.context(), gatewayAcquireTimeout)
+	ctx, cancel := context.WithTimeout(spec.ctx, gatewayAcquireTimeout)
 	defer cancel()
 	lease, err := hubGateway().Acquire(ctx, jobID, access.Gateway)
 	if err != nil {

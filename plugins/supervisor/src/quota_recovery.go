@@ -160,7 +160,7 @@ func (s *JobStore) launchQuotaResume(j *Job) (int, error) {
 	spec.Prompt = quotaResumePrompt
 	spec.Caller = callerIdentity{Name: caller}
 	spec.attach = resume
-	if spec.Sync != nil && (spec.Sync.prior.Access.throughGateway() || spec.Sync.prior.Agent != nil) {
+	if spec.Sync != nil && spec.Sync.prior.slowStart() {
 		// The start waits for the gateway and ssh, which no other continuation should wait for. The
 		// mark keeps a second resume of this job out; the claim is checked again when omp has started.
 		j.mu.Lock()

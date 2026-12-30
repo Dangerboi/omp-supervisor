@@ -673,6 +673,16 @@ func extractTitle(prompt string) string {
 	return "OMP Subagent Task"
 }
 
+// askedModel reads the model a launch asks for. An empty one is the default role.
+func askedModel(selector, thinkingArg string) (rawModel, modelName, thinking string) {
+	rawModel = strings.TrimSpace(selector)
+	if rawModel == "" || rawModel == defaultModelSelector {
+		return defaultModelSelector, "", thinkingArg
+	}
+	modelName, thinking, _ = parseModelAndThinking(rawModel, thinkingArg)
+	return rawModel, modelName, thinking
+}
+
 func parseModelAndThinking(rawModel, thinkingArg string) (modelName string, thinking string, isThinkingSplit bool) {
 	if rawModel == "" {
 		return "", thinkingArg, false
@@ -1645,20 +1655,15 @@ func startJob(spec jobSpec) (*Job, error) {
 	if remote == nil {
 		spec.Machine = localMachineName()
 	}
-	rawModel := strings.TrimSpace(spec.RawModel)
-	modelName, thinking, _ := parseModelAndThinking(rawModel, spec.Thinking)
-	if rawModel == "" || rawModel == defaultModelSelector {
-
-		rawModel = defaultModelSelector
-		modelName = ""
-		thinking = spec.Thinking
-	}
+	rawModel, modelName, thinking := askedModel(spec.RawModel, spec.Thinking)
+	askedName := modelName // before a destination routes it
 	grant, err := authorizeOmpLaunch(spec, remote, rawModel)
 	if err != nil {
 		return nil, err
 	}
 	spec.Tools = grant.Tools
-	agent, checkoutID := spec.agentKept()
+	kept := spec.kept()
+	agent := kept.Agent
 	// A first launch carries the definition itself; every later one what the job kept of it.
 	switch {
 	case spec.Sync != nil && spec.Sync.agent != nil:
@@ -1714,9 +1719,6 @@ func startJob(spec jobSpec) (*Job, error) {
 	plan, err := planFallback(rawModel, modelName, thinking, fallback)
 	if err != nil {
 		return nil, err
-	}
-	if agent != nil {
-		plan.Overlay = agentOverlay(plan.Overlay, agent.NoSpawn, spec.Tools)
 	}
 
 	var cwd string
@@ -1795,18 +1797,14 @@ func startJob(spec jobSpec) (*Job, error) {
 	}
 	if spec.Sync != nil && spec.Sync.prior == nil && spec.attach == nil {
 		return startSyncJob(spec, remote, newJob(), limit, modelWanted{
-			Raw: rawModel, Model: modelName, Thinking: thinking, Plan: plan, Rules: modelRules,
+			Raw: rawModel, Model: askedName, Thinking: thinking, Plan: plan, Rules: modelRules,
 			Destination: policyForMachine(spec.Machine, remote),
 		})
 	}
 
-	var access *modelAccess
-	if spec.Sync != nil {
-		access = spec.accessKept()
-	}
-	// The gateway and ssh's port take long, and a continuation is launched under a lock every
-	// continuation waits for.
-	if spec.attach == nil && (access.throughGateway() || agent != nil) {
+	access := kept.Access
+	// A continuation is launched under a lock every continuation waits for.
+	if spec.attach == nil && kept.slowStart() {
 		return continueSyncLater(spec, newJob(), limit)
 	}
 	if access != nil {
@@ -1816,22 +1814,19 @@ func startJob(spec jobSpec) (*Job, error) {
 	var lease *gatewayLease
 	workerStarted := false
 	if access.throughGateway() {
-		if remote == nil {
-			return nil, fmt.Errorf("machine %s is no longer a remote host", spec.Machine)
-		}
 		if lease, err = spec.gatewayLease(jobID, access); err != nil {
 			return nil, err
 		}
 		defer func() {
 			// A lease outlives only a job that still runs.
-			if !workerStarted && (spec.attach == nil || !spec.attach.running()) {
+			if !workerStarted && !spec.attach.running() {
 				hubGateway().Revoke(jobID)
 			}
 		}()
 	}
 
-	if agent != nil && agent.PromptHash != "" && remote != nil {
-		if err := sendAgentPrompt(spec.context(), remote, agent, checkoutID); err != nil {
+	if agent != nil && agent.PromptHash != "" {
+		if err := sendAgentPrompt(spec.ctx, remote, agent, kept.CheckoutID); err != nil {
 			return nil, err
 		}
 	}
@@ -1855,8 +1850,8 @@ func startJob(spec jobSpec) (*Job, error) {
 			"parent_session_id": parentSessionIDForFresh(sessionID, spec.Continue, spec.ParentSessionID),
 			"yolo":              spec.Yolo,
 		}
-		if plan.Overlay != nil {
-			init["config"] = plan.Overlay
+		if config := jobConfig(plan.Overlay, agent, spec.Tools, access); config != nil {
+			init["config"] = config
 		}
 		if len(spec.Tools) > 0 {
 			init["tools"] = strings.Join(spec.Tools, ",")
@@ -1873,11 +1868,6 @@ func startJob(spec jobSpec) (*Job, error) {
 		}
 		if agent != nil && agent.PromptHash != "" {
 			init["agent"] = map[string]any{"prompt_sha256": agent.PromptHash}
-		}
-		if lease != nil {
-			init["config"] = access.overlay(plan.Overlay)
-		} else if access != nil && len(access.Chains) > 0 {
-			init["config"] = access.withChains(plan.Overlay)
 		}
 		launch = init
 	} else {
@@ -1984,7 +1974,7 @@ func startJob(spec jobSpec) (*Job, error) {
 	var wait func() error
 	var port int
 	if lease != nil {
-		port, wait, err = startForward(spec.context(), cmd, stderrFile, spec.Machine, remoteConnectLimit(remote))
+		port, wait, err = startForward(spec.ctx, cmd, stderrFile, spec.Machine, remoteConnectLimit(remote))
 	} else if err = cmd.Start(); err != nil {
 		err = fmt.Errorf("failed to start omp: %w", err)
 	} else {

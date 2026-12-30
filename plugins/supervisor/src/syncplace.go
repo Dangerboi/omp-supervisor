@@ -301,18 +301,12 @@ type placementAsk struct {
 
 func (s *JobStore) placementAsk(ctx context.Context, spec jobSpec, needs []string, repoKey string) placementAsk {
 	ask := placementAsk{
-		spec:     spec,
-		repoKey:  repoKey,
-		agent:    spec.Sync.agent != nil,
-		skipped:  func(string) bool { return false },
-		hubRoles: hubModels(ctx, false).Roles,
-		hubServes: sync.OnceValue(func() map[string]bool {
-			served := map[string]bool{}
-			for _, model := range hubModels(ctx, true).Catalog {
-				served[model.Selector] = true
-			}
-			return served
-		}),
+		spec:      spec,
+		repoKey:   repoKey,
+		agent:     spec.Sync.agent != nil,
+		skipped:   func(string) bool { return false },
+		hubRoles:  hubModels(ctx, false).Roles,
+		hubServes: sync.OnceValue(func() map[string]bool { return hubServed(ctx) }),
 	}
 	if session := sessionKey(spec.Caller, spec.RootSessionID); session != "" && spec.canAnswer() {
 		skips := s.skips()
@@ -518,11 +512,7 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *placedLaunch, err error) {
 // returns what the model check needs.
 func launchRefusal(spec jobSpec, alias string, target *remoteMachine) (modelWanted, error) {
 	spec.Machine = alias
-	raw := strings.TrimSpace(spec.RawModel)
-	model, _, _ := parseModelAndThinking(raw, spec.Thinking)
-	if raw == "" || raw == defaultModelSelector {
-		raw, model = defaultModelSelector, ""
-	}
+	raw, model, _ := askedModel(spec.RawModel, spec.Thinking)
 	want := modelWanted{Raw: raw, Model: model}
 	grant, err := authorizeOmpLaunch(spec, target, raw)
 	if agent := spec.Sync.agent; err == nil && agent != nil {
@@ -568,9 +558,6 @@ func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMach
 	}
 	c.Platform, c.Tools = hello.Platform, hello.Tools
 	want.Destination = policyForMachine(c.Machine, target)
-	if want.Destination != nil && want.Model != "" && !isModelRoleSelector(want.Raw) {
-		want.Model = want.Destination.route(want.Model)
-	}
 	if _, err := checkLaunchPolicy(c.Machine, target, want.Raw, ask.spec.Thinking); err != nil {
 		c.Refused = err.Error()
 		return hello
@@ -599,10 +586,12 @@ func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMach
 	}()
 	go func() {
 		defer calls.Done()
-		access := func(ctx context.Context, target *remoteMachine, models []string) ([]string, error) {
+		access := func(ctx context.Context, models []string) ([]string, error) {
 			return cachedFact(p, ask.cached, "access\x00"+key+"\x00"+strings.Join(models, "\x00"), func() ([]string, error) { return hostModelAccess(ctx, target, models) })
 		}
-		c.NoModel, modelErr = hostModelRefusal(ctx, target, want, ask.hubRoles, ask.hubServes, access)
+		var fit modelFit
+		fit, modelErr = fitModel(ctx, target, want, ask.hubRoles, ask.hubServes, access)
+		c.NoModel = fit.refusalThere()
 	}()
 	calls.Wait()
 	// Our own limit running out on one question says nothing about a host that answered another.
