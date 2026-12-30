@@ -139,7 +139,12 @@ func launchContinuation(tail *Job, spec jobSpec) (*Job, error) {
 	tailID := tail.ID
 	tail.mu.RLock()
 	gone := tail.checkoutGoneLocked()
+	proposal := tail.Sync != nil && tail.Sync.Proposal != nil
 	tail.mu.RUnlock()
+	// Its commands were decided, and a continuation would be an ordinary job that brings work back.
+	if proposal {
+		return nil, fmt.Errorf("job %s proposed the commands of a repository and cannot be continued; start a new run", tailID)
+	}
 	if gone != nil {
 		return nil, gone
 	}

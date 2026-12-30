@@ -1379,9 +1379,6 @@ func (s *JobStore) recoverSync(j *Job) {
 		j.Report = "The Supervisor restarted during setup, so omp never ran. What setup changed is collected; start a new run."
 	}
 	j.Sync.loading = true
-	if p := j.Sync.Proposal; p != nil {
-		p.Unstarted = true
-	}
 	s.recordSyncEndLocked(j, syncEnd{Status: "error", ExitCode: -1})
 	j.Sync.loading = false
 	j.mu.Unlock()

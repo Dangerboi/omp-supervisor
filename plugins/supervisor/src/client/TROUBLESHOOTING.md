@@ -157,13 +157,13 @@ To run on a host regardless, name it as `machine`.
 
 ### No check command was saved
 
-The job named `Propose setup and check commands for <repo>` has the reason in `sync.proposal.reason`. Fix it, or set `check` (and `setup`) in the repo's entry of `repos.json`, or `"check": ""` for none. After a failure the hub does not try again for 7 days unless the config changes.
+The job named `Propose setup and check commands for <repo>` has the reason in `sync.proposal.reason`. Fix it, or set `check` (and `setup`) in the repo's entry of `repos.json`, or `"check": ""` for none. After a `failed` one the hub does not try again for 7 days unless the config changes; after a `dropped` one it tries again at the next landing.
 
 - **`the proposed check ... can only succeed`**: the agent proposed a command that checks nothing.
 - **`the job wrote no omp-supervisor-proposal.json`**: the agent found no way to check the repo, or did not finish. Read its report.
 - **`... on the unchanged code`**: the setup or the check fails without any change; the reason ends with the last output. A missing tool on the host is the usual cause.
 - **`no longer trusted`** in a job's warnings: a saved command now fails on the branch itself. Fix the branch or the command; an edited command is trusted again.
-- **`<file>.lock is held`**: something kept writing `repos.json` for 10 seconds. A lock older than 30 seconds is taken over by itself; else remove the file it names once nothing writes `repos.json`.
+- **`<file>.lock is held`**: something kept writing `repos.json` for 10 seconds. A lock older than 30 seconds is taken over by itself. If it is not, remove `<file>.lock` and `<file>.lock.break` once nothing writes `repos.json`.
 
 ### The job's work is still on the host
 

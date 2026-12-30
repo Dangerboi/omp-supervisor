@@ -213,6 +213,10 @@ func privateEntries(file string) (map[string]json.RawMessage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot read the repo config %s: %w", file, err)
 	}
+	return decodeEntries(data, file)
+}
+
+func decodeEntries(data []byte, file string) (map[string]json.RawMessage, error) {
 	var entries map[string]json.RawMessage
 	if err := json.Unmarshal(data, &entries); err != nil {
 		return nil, fmt.Errorf("the repo config %s is not a JSON object of repository folders: %w", file, err)
@@ -227,6 +231,11 @@ func privateEntry(file, folder string) (*configKeys, error) {
 	if err != nil {
 		return nil, err
 	}
+	return findEntry(entries, file, folder)
+}
+
+// findEntry is what reading the private file accepts, so a writer asks it before it replaces the file.
+func findEntry(entries map[string]json.RawMessage, file, folder string) (*configKeys, error) {
 	wanted := resolvedPath(folder)
 	var found *configKeys
 	var foundKey string

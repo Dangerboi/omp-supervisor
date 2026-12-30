@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -291,11 +291,30 @@ function readJsonObject(file) {
     return parsed;
 }
 
-function writeJsonFile(file, value) {
-    mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
+// A linked file, as from a dotfiles folder, stays a link, and a file keeps its mode unless one is given.
+function writeJsonFile(file, value, mode) {
+    let target = file;
+    try {
+        target = realpathSync(file);
+    } catch {
+        // A link to a file that is not there yet.
+        try {
+            target = path.resolve(path.dirname(file), readlinkSync(file));
+        } catch { }
+    }
+    if (mode === undefined) {
+        try {
+            mode = statSync(target).mode & 0o777;
+        } catch {
+            mode = 0o600;
+        }
+    }
+    mkdirSync(path.dirname(target), { recursive: true });
+    const tmp = `${target}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
-    renameSync(tmp, file);
+    chmodSync(tmp, mode);
+    readJsonObject(tmp);
+    renameSync(tmp, target);
 }
 
 function dataDir() {
@@ -538,7 +557,7 @@ function writeConnectionConfig() {
         machine: typeof existing.machine === "string" && existing.machine.trim() ? existing.machine : os.hostname(),
     };
     if (!merged.token) return false;
-    if (!userEnv("SUPERVISOR_URL") && !userEnv("SUPERVISOR_TOKEN")) writeJsonFile(connectionPath(), merged);
+    if (!userEnv("SUPERVISOR_URL") && !userEnv("SUPERVISOR_TOKEN")) writeJsonFile(connectionPath(), merged, 0o600);
     return true;
 }
 
@@ -2227,6 +2246,21 @@ async function gitPath(dir, ...args) {
     return res.stdout.replace(/\r?\n$/, "");
 }
 
+// Only who holds the .break file removes an old lock, after looking again, as in syncpropose.go.
+function breakStaleLock(lock) {
+    const guard = `${lock}.break`;
+    try {
+        writeFileSync(guard, "", { flag: "wx" });
+    } catch {
+        return;
+    }
+    try {
+        if (Date.now() - statSync(lock).mtimeMs > 30000) rmSync(lock, { force: true });
+    } catch { } finally {
+        rmSync(guard, { force: true });
+    }
+}
+
 // Creating the file is the lock, as in syncpropose.go; one older than half a minute was left behind.
 async function lockFile(lock) {
     mkdirSync(path.dirname(lock), { recursive: true });
@@ -2241,8 +2275,8 @@ async function lockFile(lock) {
             try {
                 age = Date.now() - statSync(lock).mtimeMs;
             } catch { }
-            if (age > 30000) rmSync(lock, { force: true });
-            else if (Date.now() > deadline) throw new Error(`${lock} is held; remove it if nothing is writing the file`);
+            if (age > 30000) breakStaleLock(lock);
+            if (Date.now() > deadline) throw new Error(`${lock} is held; remove it, and ${lock}.break if there is one, if nothing is writing the file`);
         }
     }
 }
@@ -2390,7 +2424,7 @@ async function hubCommand(listenArg) {
     }
     const conn = readConnection();
     if (!userEnv("SUPERVISOR_URL") && !conn.invalid && (!conn.connection.url || trimSlash(conn.connection.url) === previousUrl)) {
-        writeJsonFile(connectionPath(), { ...conn.connection, url: nextUrl });
+        writeJsonFile(connectionPath(), { ...conn.connection, url: nextUrl }, 0o600);
         out.push(`Updated ${connectionPath()} to ${nextUrl}. Restart omp on this host so its MCP connection follows.`);
     }
     if (isLoopbackHost(listenHost)) {

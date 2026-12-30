@@ -181,10 +181,20 @@ func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostL
 	entry, present := listed[key.id]
 	late := false
 	switch {
+	// Nothing in a proposal job's checkout is wanted back, so what still runs there is stopped.
+	case st.Proposal != nil:
+		if st.HostLive || present && entry.Running {
+			ctx, cancel := context.WithTimeout(context.Background(), checkoutHostLimit)
+			err = stopHostAgent(ctx, target, key.id, "")
+			cancel()
+			var none *hostError
+			if errors.As(err, &none) && none.Code == "unknown_checkout" {
+				err = nil
+			}
+		}
 	case present && entry.Running:
 		err = errors.New("something is still running in the checkout on the host")
-	// A proposal job's work is thrown away: fetching it would bring its branch back.
-	case present && st.Proposal == nil:
+	case present:
 		late, err = bringBack(target, newest, st)
 		s.recordCollected(jobs)
 		// A removal that began refuses a collection; the work was fetched before it did.

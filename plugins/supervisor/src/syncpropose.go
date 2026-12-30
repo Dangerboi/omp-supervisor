@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,8 +48,6 @@ type proposalState struct {
 	Platform string `json:"platform"`
 	// Config fingerprints what the repository was configured with when the proposal started.
 	Config string `json:"config"`
-	// Unstarted marks a job a restart ended before its agent ran: that says nothing against the next.
-	Unstarted bool `json:"unstarted,omitempty"`
 	// Read says Setup and Check were taken from the job's result.
 	Read   bool      `json:"read,omitempty"`
 	Setup  string    `json:"setup,omitempty"`
@@ -119,7 +119,16 @@ func (s *JobStore) proposeCommands(j *Job, st jobSync, tip string) {
 	}()
 
 	j.mu.RLock()
+	tools := slices.Clone(j.Tools)
+	j.mu.RUnlock()
+	// The proposal runs under the same limit, and it has to write its answer.
+	if len(tools) > 0 && !slices.ContainsFunc(tools, func(tool string) bool { return tool == "write" || tool == "edit" || tool == "bash" }) {
+		log.Printf("job %s: no commands were proposed: its tools %s cannot write them down", j.ID, strings.Join(tools, ", "))
+		return
+	}
+	j.mu.RLock()
 	spec := jobSpec{
+		Tools:   tools,
 		Machine: j.Machine, CWD: root, Prompt: proposalPrompt(st.Platform),
 		RawModel: firstNonEmpty(j.Model, j.ModelRequested), Thinking: j.ThinkingRequested,
 		MaxCost: proposalCost, MaxTime: proposalTime, Title: "Propose setup and check commands for " + filepath.Base(folder),
@@ -218,14 +227,34 @@ func lockRepos(file string) (func(), error) {
 			return func() { _ = os.Remove(lock) }, nil
 		}
 		// Windows denies the creation while the last holder's file is going.
-		if !errors.Is(err, os.ErrExist) && !errors.Is(err, os.ErrPermission) {
+		if !errors.Is(err, os.ErrExist) && !(runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission)) {
 			return nil, err
 		}
-		if info, statErr := os.Stat(lock); statErr == nil && time.Since(info.ModTime()) > reposLockStale {
-			_ = os.Remove(lock)
-		} else if time.Now().After(deadline) {
-			return nil, fmt.Errorf("%s is held; remove it if nothing is writing the file: %w", lock, err)
+		info, statErr := os.Stat(lock)
+		if statErr == nil && time.Since(info.ModTime()) > reposLockStale {
+			breakStaleLock(lock)
 		}
+		if time.Now().After(deadline) {
+			if statErr != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%s is held; remove it, and %s.break if there is one, if nothing is writing the file: %w", lock, lock, err)
+		}
+	}
+}
+
+// breakStaleLock removes a lock its writer left. Only who holds lock+".break" removes it, after
+// looking again, so two that saw the same old lock cannot remove the one made since.
+func breakStaleLock(lock string) {
+	guard := lock + ".break"
+	held, err := os.OpenFile(guard, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return
+	}
+	_ = held.Close()
+	defer os.Remove(guard)
+	if info, err := os.Stat(lock); err == nil && time.Since(info.ModTime()) > reposLockStale {
+		_ = os.Remove(lock)
 	}
 }
 
@@ -267,6 +296,14 @@ func editRepoEntry(commonDir string, edit func(keys *configKeys, entry map[strin
 	if err != nil {
 		return "", err
 	}
+	// One entry the hub refuses would block sync for every repository.
+	written, err := decodeEntries(data, file)
+	if err == nil {
+		_, err = findEntry(written, file, repoFolder(commonDir))
+	}
+	if err != nil {
+		return "", fmt.Errorf("the new file would be refused: %w", err)
+	}
 	// A linked file, as from a dotfiles folder, stays a link.
 	target := resolvedPath(file)
 	info, err := os.Stat(target)
@@ -290,23 +327,31 @@ func setEntryKey(entry map[string]json.RawMessage, key string, value any) (err e
 	return err
 }
 
-var lastOperator = regexp.MustCompile(`\|\||&&|;|\r?\n`)
+var (
+	lastOperator = regexp.MustCompile(`\|\||&&|;|&|\r?\n`)
+	// A comment runs nothing, and after a trailing && or || or \ a command goes on in the next line.
+	commentLine = regexp.MustCompile(`(?m)^[ \t]*#.*$\r?\n?`)
+	lineGoesOn  = regexp.MustCompile(`(\|\||&&)[ \t]*\r?\n|\\\r?\n`)
+	setsErrexit = regexp.MustCompile(`(?:^|[;&\n])[ \t]*set[ \t]+(?:-[a-zA-Z]*e|-o[ \t]+errexit)`)
+)
 
 // cannotFail reports the one thing the hub can tell of a check without running it on broken code:
-// that its exit status is always 0, as every part of it only prints or succeeds, or because it ends
-// in "|| true". Anything else, such as "test || true; lint", is taken at its word.
+// that its exit status is always 0, since what decides it only prints or succeeds.
 func cannotFail(command string) bool {
+	command = lineGoesOn.ReplaceAllString(commentLine.ReplaceAllString(command, ""), "$1 ")
 	parts := lastOperator.Split(command, -1)
 	operators := lastOperator.FindAllString(command, -1)
 	for len(parts) > 1 && strings.TrimSpace(parts[len(parts)-1]) == "" {
 		parts, operators = parts[:len(parts)-1], operators[:len(operators)-1]
 	}
-	if len(operators) > 0 && operators[len(operators)-1] == "||" && onlySucceeds(parts[len(parts)-1]) {
-		return true
-	}
-	for _, part := range parts {
-		if strings.TrimSpace(part) != "" && !onlySucceeds(part) {
+	errexit := setsErrexit.MatchString(command)
+	// From the end, back to an operator that drops the status of everything before it.
+	for i := len(parts) - 1; i >= 0; i-- {
+		if strings.TrimSpace(parts[i]) != "" && !onlySucceeds(parts[i]) {
 			return false
+		}
+		if i > 0 && operators[i-1] != "&&" && (operators[i-1] == "||" || !errexit) {
+			return true
 		}
 	}
 	return true
@@ -386,11 +431,16 @@ func (s *JobStore) decideProposal(j *Job) {
 	}
 }
 
+// proposalVerdict is what is wrong with the commands themselves. Only that is remembered: anything
+// else kept them from being tried, and the next landing tries again.
+type proposalVerdict struct{ error }
+
 // readProposal takes the commands from the job's result into its record.
 func (s *JobStore) readProposal(ctx context.Context, j *Job) error {
 	j.mu.RLock()
 	root, result, base, read, failed := j.Sync.Root, j.Sync.Result, j.Sync.Base, j.Sync.Proposal.Read, j.Sync.Error
 	status, report := j.Status, j.Report
+	unchanged := j.Sync.Changed != nil && !*j.Sync.Changed
 	j.mu.RUnlock()
 	if read {
 		return nil
@@ -402,31 +452,40 @@ func (s *JobStore) readProposal(ctx context.Context, j *Job) error {
 	if failed != "" {
 		return errors.New(failed)
 	}
-	missing := fmt.Errorf("the job wrote no %s", proposalFile)
+	missing := proposalVerdict{fmt.Errorf("the job wrote no %s", proposalFile)}
 	if result == "" {
-		return missing
+		if unchanged {
+			return missing
+		}
+		// A decision a restart cut off has dropped the work already.
+		return errors.New("the job's work is not there to be read")
 	}
-	blob, err := gitOutput(ctx, root, nil, "rev-parse", "-q", "--verify", result+":"+proposalFile)
-	if err != nil {
-		return missing
+	// <mode> <type> <id> <size> <name>
+	entry := func(commit string) ([]string, error) {
+		listing, err := gitOutput(ctx, root, nil, "ls-tree", "-l", commit, "--", proposalFile)
+		return strings.Fields(listing), err
 	}
-	if before, err := gitOutput(ctx, root, nil, "rev-parse", "-q", "--verify", base+":"+proposalFile); err == nil && before == blob {
-		return missing
-	}
-	size, err := gitOutput(ctx, root, nil, "cat-file", "-s", blob)
+	found, err := entry(result)
 	if err != nil {
 		return err
 	}
-	if bytes, err := strconv.Atoi(size); err != nil || bytes > maxProposalBytes {
-		return fmt.Errorf("%s is larger than %d bytes", proposalFile, maxProposalBytes)
+	before, err := entry(base)
+	if err != nil {
+		return err
+	}
+	if len(found) < 4 || len(before) >= 4 && before[2] == found[2] {
+		return missing
+	}
+	if size, err := strconv.Atoi(found[3]); err != nil || size > maxProposalBytes {
+		return proposalVerdict{fmt.Errorf("%s is larger than %d bytes, or not a file", proposalFile, maxProposalBytes)}
 	}
 	var data bytes.Buffer
-	if err := runGit(ctx, root, nil, nil, &data, "cat-file", "blob", blob); err != nil {
+	if err := runGit(ctx, root, nil, nil, &data, "cat-file", "blob", found[2]); err != nil {
 		return err
 	}
 	setup, check, err := parseProposal(data.Bytes())
 	if err != nil {
-		return err
+		return proposalVerdict{err}
 	}
 	j.mu.Lock()
 	p := j.Sync.Proposal
@@ -439,14 +498,13 @@ func (s *JobStore) readProposal(ctx context.Context, j *Job) error {
 // is told when they were.
 func (s *JobStore) tryProposal(ctx context.Context, j *Job) (state, reason, notice string) {
 	failed := func(err error) (string, string, string) { return proposalFailed, err.Error(), "" }
-	j.mu.RLock()
-	unstarted := j.Sync.Proposal.Unstarted
-	j.mu.RUnlock()
-	if unstarted {
-		return proposalDropped, "the Supervisor restarted before its agent ran", ""
-	}
+	dropped := func(err error) (string, string, string) { return proposalDropped, err.Error(), "" }
 	if err := s.readProposal(ctx, j); err != nil {
-		return failed(err)
+		var verdict proposalVerdict
+		if errors.As(err, &verdict) {
+			return failed(err)
+		}
+		return dropped(err)
 	}
 	// Nothing of the job's work is kept, also while the commands are still being tried.
 	s.dropProposalWork(j)
@@ -460,7 +518,7 @@ func (s *JobStore) tryProposal(ctx context.Context, j *Job) (state, reason, noti
 	}
 	private, committed, fingerprint, err := proposalConfig(ctx, st.Root, st.CommonDir, st.Base)
 	if err != nil {
-		return failed(err)
+		return dropped(err)
 	}
 	if fingerprint != p.Config {
 		return overtaken()
@@ -473,7 +531,7 @@ func (s *JobStore) tryProposal(ctx context.Context, j *Job) (state, reason, noti
 	st.Check = p.Check
 
 	if _, err := gitOutput(ctx, st.Root, nil, "update-ref", syncRefPrefix+landCheckStem+j.ID+"/base", st.Base); err != nil {
-		return failed(err)
+		return dropped(err)
 	}
 	defer func() {
 		if err := dropSnapshot(context.WithoutCancel(ctx), st.Root, landCheckStem+j.ID); err != nil {
@@ -482,20 +540,25 @@ func (s *JobStore) tryProposal(ctx context.Context, j *Job) (state, reason, noti
 	}()
 	target, err := s.sendCheckCommit(ctx, j, &st, st.Root, st.Base)
 	if err != nil {
-		return failed(fmt.Errorf("the commit could not be sent to %s: %w", machine, err))
+		return dropped(fmt.Errorf("the commit could not be sent to %s: %w", machine, err))
 	}
 	release, err := acquireCommandSlot(ctx, machine, target.MaxCommands)
 	if err != nil {
-		return failed(err)
+		return dropped(err)
 	}
 	why, said, err := s.runCheckSteps(ctx, j, &st, target, "proposal")
 	release()
 	if err != nil {
-		return failed(err)
+		return dropped(err)
 	}
 	if why != "" {
 		said, _ = tailCut(said, maxLandOutputInNote)
-		return failed(fmt.Errorf("%s on the unchanged code; last output: %s", why, said))
+		err = fmt.Errorf("%s on the unchanged code; last output: %s", why, said)
+		// The user's own setup is no command of the proposal.
+		if ownSetup && strings.HasPrefix(why, setupStepName) {
+			return dropped(err)
+		}
+		return failed(err)
 	}
 
 	file, stale := reposFile(), false
@@ -527,7 +590,7 @@ func (s *JobStore) tryProposal(ctx context.Context, j *Job) (state, reason, noti
 	case stale && err == nil:
 		return overtaken()
 	case err != nil:
-		return failed(fmt.Errorf("the commands could not be saved in %s: %w", file, err))
+		return dropped(fmt.Errorf("the commands could not be saved in %s: %w", file, err))
 	}
 	setup := "no setup command"
 	if !ownSetup && p.Setup != "" {

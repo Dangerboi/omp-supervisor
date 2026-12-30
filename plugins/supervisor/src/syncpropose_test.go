@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -337,7 +338,6 @@ func TestFailedProposalIsRememberedUntilSomethingChanges(t *testing.T) {
 func TestProposalThatGivesNothingToSave(t *testing.T) {
 	for name, c := range map[string]struct{ script, reason string }{
 		"no file":            {"true", "wrote no " + proposalFile},
-		"the agent failed":   {"exit 7", "ended as error"},
 		"not the object":     {"echo tests > " + proposalFile, "not the JSON object"},
 		"a check of nothing": {`echo '{"check": "true"}' > ` + proposalFile, "can only succeed"},
 		"a masked check":     {`echo '{"check": "test -e x || true"}' > ` + proposalFile, "can only succeed"},
@@ -365,16 +365,19 @@ func TestProposalThatGivesNothingToSave(t *testing.T) {
 func TestProposedCheckThatCannotFailIsToldApart(t *testing.T) {
 	for _, command := range []string{
 		"true", ":", "exit 0", "echo ok", "echo a && true", "make test || true", "make test||:", "make test || exit 0;",
-		"make test || echo failed", "true\necho done\n", "exit /b 0", "@echo off\nrem nothing", "# tests\ntrue", "printf ok",
+		"make test || echo failed", "true\necho done\n", "exit /b 0", "make test; true", "npm test; exit 0", "make; echo done", "make test\ntrue",
+		"make test & exit /b 0", "make || echo x && true", "make || true && true", "@echo off\nrem nothing", "# tests\ntrue", "printf ok",
 	} {
 		if !cannotFail(command) {
 			t.Errorf("accepted %q", command)
 		}
 	}
 	for _, command := range []string{
-		"go test ./...", "true && go test", "echo start && make", "echo x | grep y", "echo $(go test)", "make; echo done",
+		"go test ./...", "true && go test", "echo start && make", "echo x | grep y", "echo $(go test)",
 		"set -e; go vet; echo ok", "go test || exit 1", "exit 1", "test ! -e broken", "npm run true", "echo x > out; diff out want",
 		"make test || true\nmake lint",
+		"set -e; make; true", "set -euo pipefail\nmake\necho ok", "make &&\ntrue", "make ||\nexit 1", "make\n# done", "a || make && true",
+		"make test 2>&1", "make && exit 0",
 	} {
 		if cannotFail(command) {
 			t.Errorf("refused %q", command)
@@ -679,5 +682,183 @@ func TestRepoConfigIsRewrittenUnderTheLockThePluginTakes(t *testing.T) {
 	}
 	if _, err := os.Stat(link + ".lock"); !os.IsNotExist(err) {
 		t.Fatalf("the lock stays: %v", err)
+	}
+}
+
+func TestProposalThatCouldNotBeTriedIsNotRemembered(t *testing.T) {
+	for name, c := range map[string]struct {
+		keys   map[string]any
+		script string
+		// meanwhile runs while the proposal's agent holds its turn.
+		meanwhile func(e *syncEnv, proposal *Job)
+		reason    string
+	}{
+		"the provider failed": {nil, "exit 7", nil, "ended as error"},
+		"the job was canceled": {nil, "exit 9", func(e *syncEnv, proposal *Job) {
+			e.until("the agent's turn", func() bool { return e.lines("proposals-asked") == 1 })
+			globalStore.cancelSyncJob(proposal)
+		}, "ended as canceled"},
+		"the check could not be run": {nil, "exit 9", func(e *syncEnv, proposal *Job) {
+			e.until("the agent's turn", func() bool { return e.lines("proposals-asked") == 1 })
+			e.cut("exec", `{"type":"error","op":"exec","code":"exec_failed","message":"no shell"}`)
+			e.release(proposal)
+		}, "could not run"},
+		"the user's own setup failed": {
+			// Fails once, in the hub's own run.
+			map[string]any{"setup": `echo >> "$HOME/setups"; test $(wc -l < "$HOME/setups") -ne 3`}, "", nil,
+			"setup of the check failed",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newProposeEnv(t)
+			if c.keys != nil {
+				e.silent(c.keys)
+			}
+			e.proposes("", "test ! -e broken", c.script)
+			file := privateFile(t)
+			e.landsUnverified("[write one.txt]")
+			proposal := e.proposed(1)
+			if c.meanwhile != nil {
+				c.meanwhile(e, proposal)
+			}
+			e.decided(proposal, proposalDropped, c.reason)
+			e.uncut("exec")
+			if privateFile(t) != file {
+				t.Fatalf("the file changed: %s", privateFile(t))
+			}
+			// The next landing tries again.
+			e.proposes("", "test ! -e broken")
+			e.unverified("[write two.txt]")
+			e.decided(e.proposed(2), proposalSaved)
+		})
+	}
+}
+
+func TestProposalRunsUnderTheCallersToolLimit(t *testing.T) {
+	for name, c := range map[string]struct {
+		tools    []any
+		proposes bool
+	}{
+		"may run commands": {[]any{"read", "bash"}, true},
+		"may only read":    {[]any{"read", "grep"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newProposeEnv(t)
+			e.proposes("", "test ! -e broken")
+			args := e.args("[write one.txt]")
+			args["tools"] = c.tools
+			res, receipt := callTool(t, handleRun, args)
+			if res.IsError {
+				t.Fatalf("run: %v", receipt)
+			}
+			e.lands(e.job(receipt))
+			e.awaitTasks()
+			if !c.proposes {
+				if n := len(proposalJobs()); n != 0 {
+					t.Fatalf("%d proposals", n)
+				}
+				return
+			}
+			proposal := e.proposed(1)
+			e.decided(proposal, proposalSaved)
+			proposal.mu.RLock()
+			defer proposal.mu.RUnlock()
+			if got := strings.Join(proposal.Tools, ","); got != "read,bash" {
+				t.Fatalf("tools %q", got)
+			}
+		})
+	}
+}
+
+// keptProposal is a decided proposal whose checkout the host still holds.
+func (e *syncEnv) keptProposal() *Job {
+	e.t.Helper()
+	e.proposes("", "test ! -e broken")
+	e.cut("sync_remove", `{"type":"error","op":"sync_remove","code":"busy","message":"the checkout is busy"}`)
+	e.unverified("[write one.txt]")
+	proposal := e.proposed(1)
+	e.decided(proposal, proposalSaved)
+	e.uncut("sync_remove")
+	return proposal
+}
+
+func TestProposalJobCannotBeContinued(t *testing.T) {
+	e := newProposeEnv(t)
+	proposal := e.keptProposal()
+	res, out := callTool(t, handleSteer, map[string]any{"job_id": proposal.ID, "text": "also add a linter"})
+	if !res.IsError || !strings.Contains(fmt.Sprint(out), "cannot be continued") {
+		t.Fatalf("steer: %v", out)
+	}
+}
+
+func TestCleanerStopsWhatAProposalLeftRunning(t *testing.T) {
+	e := newProposeEnv(t)
+	proposal := e.keptProposal()
+	listed, _ := json.Marshal(map[string]any{"type": "sync_list", "checkouts": []map[string]any{{"job_id": proposal.ID, "running": true}}})
+	if err := os.WriteFile(filepath.Join(e.host.Dir, "say-sync_list"), listed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	stops := e.ops("job_stop")
+	globalStore.cleanCheckouts()
+	if _, err := os.Stat(e.hostCheckout(proposal.ID)); !os.IsNotExist(err) || e.ops("job_stop") == stops {
+		t.Fatalf("its checkout stays: %v, %s, %d stops", err, keptReason(proposal), e.ops("job_stop")-stops)
+	}
+}
+
+func TestRepoConfigTheHubWouldRefuseIsNotWritten(t *testing.T) {
+	e := newLandEnv(t)
+	file := privateFile(t)
+	_, err := editRepoEntry(filepath.Join(e.repo, ".git"), func(_ *configKeys, entry map[string]json.RawMessage) (bool, error) {
+		return true, setEntryKey(entry, "check", map[string]string{"": "make"})
+	})
+	if err == nil || !strings.Contains(err.Error(), "unknown platform") || privateFile(t) != file {
+		t.Fatalf("%v, file %s", err, privateFile(t))
+	}
+}
+
+func TestRepoConfigStaleLockIsNotTakenWhileAnotherTakesIt(t *testing.T) {
+	e := newLandEnv(t)
+	lock := reposFile() + ".lock"
+	old := time.Now().Add(-time.Minute)
+	for _, path := range []string{lock, lock + ".break"} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(lock, old, old); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := editRepoEntry(filepath.Join(e.repo, ".git"), func(*configKeys, map[string]json.RawMessage) (bool, error) { return false, nil })
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("the lock was taken beside another breaker: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := os.Remove(lock + ".break"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepoConfigInAReadOnlyFolderIsNotCalledLocked(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes a read-only folder")
+	}
+	e := newLandEnv(t)
+	folder := filepath.Dir(reposFile())
+	if err := os.Chmod(folder, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(folder, 0700) })
+	started := time.Now()
+	_, err := editRepoEntry(filepath.Join(e.repo, ".git"), func(*configKeys, map[string]json.RawMessage) (bool, error) { return false, nil })
+	if !errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "is held") || time.Since(started) > reposLockWait/2 {
+		t.Fatalf("after %s: %v", time.Since(started), err)
 	}
 }

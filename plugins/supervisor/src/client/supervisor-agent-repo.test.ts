@@ -1,5 +1,5 @@
 import { test, expect, beforeEach, afterEach, spyOn } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import supervisorAgent from "./supervisor-agent.extension.js";
@@ -182,4 +182,37 @@ test("on waits while the hub rewrites the file, and takes over a lock a killed w
   await run("repo off");
   expect(readRepos()[repo]).toEqual({ enabled: false });
   expect(existsSync(`${reposFile}.lock`)).toBe(false);
+});
+
+test("a stale lock is left to whoever is already taking it over", async () => {
+  writeRepos({});
+  const { run } = load();
+  writeFileSync(`${reposFile}.lock`, "");
+  writeFileSync(`${reposFile}.lock.break`, "");
+  const old = new Date(Date.now() - 60000);
+  utimesSync(`${reposFile}.lock`, old, old);
+  const pending = run("repo on");
+  await Bun.sleep(200);
+  expect(readRepos()).toEqual({});
+  rmSync(`${reposFile}.lock.break`);
+  expect(await pending).toContain(`sync is on for ${repo}`);
+});
+
+test.skipIf(process.platform === "win32")("a linked file stays a link and keeps its mode when it is rewritten", async () => {
+  const real = join(home, "dotfiles", "repos.json");
+  mkdirSync(join(home, "dotfiles"), { recursive: true });
+  mkdirSync(join(home, ".omp", "supervisor"), { recursive: true });
+  writeFileSync(real, "{}");
+  chmodSync(real, 0o640);
+  symlinkSync(real, reposFile);
+  const { run } = load();
+  await run("repo on");
+  expect(lstatSync(reposFile).isSymbolicLink()).toBe(true);
+  expect(JSON.parse(readFileSync(real, "utf8"))).toEqual({ [repo]: { enabled: true } });
+  expect(statSync(real).mode & 0o777).toBe(0o640);
+  // Also while what it links to is not there yet.
+  rmSync(real);
+  await run("repo on");
+  expect(lstatSync(reposFile).isSymbolicLink()).toBe(true);
+  expect(statSync(real).mode & 0o777).toBe(0o600);
 });
