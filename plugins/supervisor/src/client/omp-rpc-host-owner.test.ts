@@ -1,53 +1,15 @@
 // What keeps a checkout safe on the host: one worker at a time, and nothing lost or left behind when a
 // connection, a removal or a process listing fails.
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { alive, children, cleanup, gitIn, newHost as newJobHost, newSource, until } from "./omp-rpc-host-harness";
 
 // Longer than until() waits, so a failure names what never happened.
 setDefaultTimeout(30_000);
-const HOST = process.env.HOST_UNDER_TEST ?? path.join(import.meta.dir, "omp-rpc-host.mjs");
 const GIT = Bun.which("git")!;
-const dirs: string[] = [];
-const children: ChildProcess[] = [];
-const pidFiles: string[] = [];
-afterEach(() => {
-	for (const child of children.splice(0)) child.kill("SIGKILL");
-	// Only ids this test's fakes wrote.
-	for (const file of pidFiles.splice(0)) {
-		if (!fs.existsSync(file)) continue;
-		for (const pid of fs.readFileSync(file, "utf8").split("\n").map(Number)) if (pid > 1 && alive(pid)) process.kill(pid, "SIGKILL");
-	}
-	for (const dir of dirs.splice(0)) {
-		spawnSync("chmod", ["-R", "u+rwX", dir]);
-		fs.rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-const FAKE_OMP = `#!/usr/bin/env node
-const fs = require("fs"), path = require("path"), cp = require("child_process");
-const home = process.env.HOME;
-if (process.argv.includes("--version")) {
-  setTimeout(() => console.log(process.env.BAD_VERSION ? "nonsense" : "omp/19.9.0"), Number(process.env.VERSION_DELAY_MS) || 0);
-} else {
-  fs.appendFileSync(path.join(home, "omps"), process.pid + "\\n");
-  process.stdout.write('{"type":"ready"}\\n');
-  require("readline").createInterface({ input: process.stdin }).on("line", line => {
-    const command = JSON.parse(line);
-    if (command.type === "flood") {
-      for (let i = 0; i < 64; i++) process.stdout.write(JSON.stringify({ type: "message_update", text: "x".repeat(16384) }) + "\\n");
-      process.stdout.write('{"type":"agent_end","messages":[]}\\n');
-    }
-    if (command.type === "background") {
-      const child = cp.spawn("sleep", ["600"], { detached: true, stdio: "ignore" });
-      child.unref();
-      fs.appendFileSync(path.join(home, "background"), child.pid + "\\n");
-    }
-  }).on("close", () => process.exit(Number(process.env.OMP_EXIT) || 0));
-}
-`;
+afterEach(cleanup);
 
 // The platform the launcher believes it is on, and a rename that fails once as a Windows scanner makes it.
 const PRELOAD = `import fs from "node:fs";
@@ -97,79 +59,19 @@ esac
 exec ${GIT} "$@"
 `;
 
-function alive(pid: number) {
-	try {
-		return !fs.readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
-	} catch {
-		return false;
-	}
-}
-
-// Other processes only leave files behind, so there is no event to await. The fixed waits below are for
-// things that must not happen, which nothing announces.
-async function until<T>(what: string, ready: () => T | undefined | false): Promise<T> {
-	for (let attempt = 0; attempt < 1000; attempt++) {
-		const got = ready();
-		if (got) return got;
-		await Bun.sleep(10);
-	}
-	throw new Error(`timed out waiting for ${what}`);
-}
-
-function gitIn(cwd: string, ...args: string[]) {
-	// spawnSync without a folder would run git in the developer's own repo.
-	if (!cwd) throw new Error(`git ${args.join(" ")}: no folder to run in`);
-	const env = {
-		PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
-		GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid",
-	};
-	const run = spawnSync(GIT, args, { cwd, encoding: "utf8", env });
-	if (run.status !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr}`);
-	return run.stdout.trim();
-}
-
 function newHost(extraEnv: Record<string, string> = {}, tools: Record<string, string> = {}) {
-	const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rpc-host-owner-")));
-	dirs.push(home);
-	pidFiles.push(path.join(home, "omps"), path.join(home, "background"), path.join(home, "gits"));
-	const bin = path.join(home, "bin");
-	fs.mkdirSync(bin);
-	for (const [name, script] of Object.entries({ "fake-omp": FAKE_OMP, ...tools })) fs.writeFileSync(path.join(bin, name), script, { mode: 0o755 });
-	fs.writeFileSync(path.join(home, "preload.mjs"), PRELOAD);
-	const env: Record<string, string> = {
-		PATH: `${bin}:${process.env.PATH}`, HOME: home, USERPROFILE: home, OMP_BIN: path.join(bin, "fake-omp"),
-		...extraEnv.FAKE_PLATFORM ? { NODE_OPTIONS: `--import=${path.join(home, "preload.mjs")}` } : {},
-		...extraEnv,
-	};
-	const root = path.join(home, ".omp", "supervisor-host");
-
-	const source = path.join(home, "source");
-	fs.mkdirSync(source);
-	gitIn(source, "init", "-q", "-b", "main");
-	fs.writeFileSync(path.join(source, "kept.txt"), "kept\n");
-	gitIn(source, "add", "-A");
-	gitIn(source, "commit", "-qm", "base");
-	const base = gitIn(source, "rev-parse", "HEAD");
-	gitIn(source, "update-ref", "refs/test/base", base);
-	gitIn(source, "bundle", "create", path.join(home, "base.bundle"), "refs/test/base");
-	const bundle = fs.readFileSync(path.join(home, "base.bundle"));
-
-	const start = (request: object) => {
-		const child = spawn("node", [HOST], { env });
-		children.push(child);
-		let out = "",
-			err = "";
-		child.stdout.on("data", chunk => (out += chunk));
-		child.stderr.on("data", chunk => (err += chunk));
-		child.stdin.on("error", () => {});
-		child.stdin.write(`${JSON.stringify(request)}\n`);
-		let code: number | null | undefined;
-		const { promise: done, resolve } = Promise.withResolvers<number | null>();
-		child.on("close", status => resolve((code = status)));
-		return { child, done, code: () => code, out: () => out, err: () => err, send: (command: object) => child.stdin.write(`${JSON.stringify(command)}\n`) };
-	};
-	const op = async (request: object, bytes?: Buffer) => {
-		const run = start({ job_id: "job", hub_id: "hub", ...request });
+	const host = newJobHost({ tools, env: extraEnv });
+	const { home, root } = host;
+	if (extraEnv.FAKE_PLATFORM) {
+		fs.writeFileSync(path.join(home, "preload.mjs"), PRELOAD);
+		host.env.NODE_OPTIONS = `--import=${path.join(home, "preload.mjs")}`;
+	}
+	const { dir: source, base, bundle } = newSource();
+	const request = (fields: object) => ({ job_id: "job", hub_id: "hub", ...fields });
+	const start = (fields: object) => host.start(fields);
+	// Unlike the harness's op, one that got no reply is answered with what the launcher said.
+	const op = async (fields: object, bytes?: Buffer) => {
+		const run = host.start(request(fields));
 		run.child.stdin.end(bytes);
 		await run.done;
 		return JSON.parse(run.out().split("\n")[0] || `{"type":"none","stderr":${JSON.stringify(run.err())}}`);
@@ -183,15 +85,10 @@ function newHost(extraEnv: Record<string, string> = {}, tools: Record<string, st
 	const collect = () => op({ op: "sync_collect", repo_key: "repo", base });
 	const launch = (fields: object = {}) => start({ cwd: path.join(root, "checkouts", "job"), max_time: "5m", job_id: "job", hub_id: "hub", ...fields });
 	// A job whose checkout is only the folder and its marker.
-	const bare = () => {
-		fs.mkdirSync(path.join(root, "checkouts", "job"), { recursive: true });
-		fs.mkdirSync(path.join(root, "jobs"), { recursive: true });
-		fs.writeFileSync(path.join(root, "jobs", "job.json"), JSON.stringify({ hub_id: "hub", job_id: "job", repo_key: "repo" }));
-	};
-	const lines = (name: string) => (fs.existsSync(path.join(home, name)) ? fs.readFileSync(path.join(home, name), "utf8").split("\n").filter(Boolean) : []);
-	const omps = () => lines("omps").map(Number);
+	const bare = () => host.addJob("job", { repo_key: "repo" });
+	const omps = () => host.pids("omps");
 	const started = () => until("omp", () => omps().length > 0);
-	const background = () => until("the background process", () => Number(lines("background")[0]));
+	const background = () => until("the background process", () => host.pids("background")[0]);
 	// A transfer that has some of its bundle and waits for the rest.
 	const transferStarted = async () => {
 		const run = start(receiveRequest());
@@ -200,7 +97,7 @@ function newHost(extraEnv: Record<string, string> = {}, tools: Record<string, st
 		await until("the transfer", () => fs.existsSync(tmp) && fs.readdirSync(tmp).length > 0);
 		return { run, tmp };
 	};
-	return { transferStarted, home, root, source, base, bundle, env, start, op, receive, receiveRequest, collect, launch, bare, omps, started, background };
+	return { transferStarted, home, root, source, base, bundle, start, op, receive, receiveRequest, collect, launch, bare, omps, started, background };
 }
 
 test("a removal that fails halfway leaves nothing a collection would take for the job's work", async () => {
@@ -225,11 +122,12 @@ test("output given up ends the launcher as a lost connection once the hub reads 
 	await host.started();
 	run.child.stdout.pause();
 	run.send({ type: "flood" });
-	await Bun.sleep(1000);
+	// The turn ends although nobody reads: the output was given up, not waited for.
+	await until("the finished turn", async () => (await host.op({ op: "job_state" })).state === "finished");
 	run.child.stdout.resume();
 	await until("the launcher to end with its input still open", () => run.code() !== undefined);
 	expect(run.code()).toBe(255);
-	expect(await host.op({ op: "job_state" })).toMatchObject({ state: "finished" });
+	expect(await host.op({ op: "job_state" })).toMatchObject({ state: "finished", report: "after the flood" });
 });
 
 test("a second collection does not run beside the first", async () => {
@@ -320,12 +218,15 @@ test("a launch whose connection dropped while it got ready starts no omp", async
 });
 
 test("the record of a launch is there while it is still getting ready", async () => {
-	const host = newHost({ VERSION_DELAY_MS: "2000" });
+	const host = newHost();
 	host.bare();
+	// omp does not get past its version, which the launcher asks before it starts it, until this file goes.
+	fs.writeFileSync(path.join(host.home, "hold-version"), "");
 	host.launch({ session_id_new: "picked-session" });
-	await Bun.sleep(700);
+	await until("the record", async () => (await host.op({ op: "job_state" })).state === "running");
 	expect(host.omps()).toEqual([]);
-	expect(await host.op({ op: "job_state" })).toMatchObject({ state: "running" });
+	fs.rmSync(path.join(host.home, "hold-version"));
+	await host.started();
 });
 
 test("a version that cannot be read refuses the launch instead of dropping the session id", async () => {
@@ -347,17 +248,6 @@ test("job_stop stops only the launch it names", async () => {
 	expect(alive(host.omps()[0])).toBe(true);
 	expect(await host.op({ op: "job_stop", launch_id: "a".repeat(32) })).toMatchObject({ stopped: true });
 	expect(alive(host.omps()[0])).toBe(false);
-});
-
-test("omp's ready frame waits until the gateway is confirmed", async () => {
-	const host = newHost();
-	host.bare();
-	const run = host.launch({ gateway: { port: 41234, token: "tok", providers: ["anthropic"] } });
-	await host.started();
-	await Bun.sleep(500);
-	expect(run.out()).not.toContain("ready");
-	fs.writeFileSync(path.join(host.root, "tmp", "launch-job", "routed"), "routed");
-	await until("the ready frame", () => run.out().includes('"ready"'));
 });
 
 test("a removal clears what a killed transfer left", async () => {

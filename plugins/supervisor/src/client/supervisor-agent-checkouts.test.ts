@@ -1,68 +1,26 @@
-import { test, expect, beforeEach, afterEach, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os, { tmpdir } from "node:os";
-import { join } from "node:path";
-import supervisorAgent from "./supervisor-agent.extension.js";
+import { test, expect } from "bun:test";
+import { load, rpcError, stubHub, useHome } from "./supervisor-agent-harness";
 
 // A removal deletes a checkout on another machine: it must carry who asked, and a hub that cannot
 // do it must say so instead of looking like it did.
-const originalFetch = globalThis.fetch;
-const envKeys = ["HOME", "USERPROFILE", "SUPERVISOR_BOOTSTRAP", "SUPERVISOR_URL", "SUPERVISOR_TOKEN", "SUPERVISOR_AGENT_FORCE", "SUPERVISOR_MACHINE", "SUPERVISOR_MCP_URL", "SUPERVISOR_CALLER_TOKEN"];
-let oldEnv, home, homedirSpy;
-beforeEach(() => {
-  oldEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
-  home = mkdtempSync(join(tmpdir(), "supervisor-checkouts-"));
-  homedirSpy = spyOn(os, "homedir").mockReturnValue(home);
-  process.env.HOME = home; process.env.USERPROFILE = home;
-  process.env.SUPERVISOR_BOOTSTRAP = "0";
-  for (const key of envKeys.slice(3)) delete process.env[key];
-  mkdirSync(join(home, ".omp", "agent"), { recursive: true });
-  writeFileSync(join(home, ".omp", "agent", "supervisor-connection.json"), "{}");
-});
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-  homedirSpy.mockRestore();
-  for (const key of envKeys) if (oldEnv[key] === undefined) delete process.env[key]; else process.env[key] = oldEnv[key];
-  rmSync(home, { recursive: true, force: true });
-});
+useHome("supervisor-checkouts-", {});
 
 const events = (status, extra = {}) => ({ job_id: "sub_s", status, stream_closed: true, has_more: false, reset: false, from_cursor: 0, next_cursor: 0, events: [], ...extra });
 
 // `hub` answers one tool call: a value is the tool's reply, undefined is a hub without that tool.
 async function harness(hub, { hook = false, agent, native = false } = {}) {
-  const calls = [], hooks = new Map(), tools = {}, jobs = [], messages = [];
-  let command;
-  const pi = {
-    on: (event, fn) => hooks.set(event, fn), getSessionName: () => "checkouts",
-    registerCommand: (_name, spec) => { command = spec; },
-    registerTool: spec => { tools[spec.name] = spec; },
-    typebox: { Type: new Proxy({}, { get: () => (...args) => ({ args }) }) },
-    getAllTools: () => [{ name: native ? "remote" : "read" }],
-    pi: { settings: { getGlobalSettings: () => ({}), getProjectSettings: () => ({}) } },
-    sendUserMessage() {}, sendMessage: message => messages.push(message.content), appendEntry() {},
-  };
-  globalThis.fetch = async (url, options = {}) => {
-    if (!new URL(url).pathname.endsWith("/mcp")) return Response.json({ deliveries: [] });
-    const body = JSON.parse(options.body);
-    const name = body.params?.name;
-    calls.push({ name, args: body.params?.arguments ?? {} });
-    const out = hub(name, body.params?.arguments);
-    if (out === undefined) return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32602, message: `tool '${name}' not found: tool not found` } });
-    return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify(out) }] } });
-  };
-  supervisorAgent(pi);
-  const ctx = {
-    hasUI: true, cwd: "/test", isIdle: () => true,
-    setTimeout: () => 0, setInterval: () => 0, clearTimer() {},
-    sessionManager: { getSessionId: () => "sess-c", getEntries: () => [] },
-    ui: { notify() {}, setWidget() {} },
-    ...(hook ? { asyncJobs: { register: (_label, run) => jobs.push(run) } } : {}),
-    ...(agent ? { startAgent: agent } : {}),
-  };
-  await hooks.get("session_start")?.({}, ctx);
-  const run = params => tools.remote.execute("call", params, undefined, undefined, ctx);
-  const slash = async args => { await command.handler(args, ctx); return messages.at(-1); };
-  return { calls, jobs, run, slash, command: () => command, sent: name => calls.filter(call => call.name === name).map(call => call.args) };
+  const jobs = [];
+  const { calls, sent } = stubHub((name, args) => hub(name, args) ?? rpcError(-32602, `tool '${name}' not found: tool not found`));
+  const omp = load({
+    sessionId: "sess-c",
+    pi: native ? { getAllTools: () => [{ name: "remote" }] } : {},
+    context: {
+      ...(hook ? { asyncJobs: { register: (_label, run) => jobs.push(run) } } : {}),
+      ...(agent ? { startAgent: agent } : {}),
+    },
+  });
+  await omp.start();
+  return { calls, jobs, run: omp.run, slash: omp.slash, command: omp.command, sent };
 }
 
 const listing = {

@@ -1,9 +1,8 @@
-import { test, expect, mock, beforeEach, afterEach, spyOn } from "bun:test";
+import { test, expect, mock, beforeEach, spyOn } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os, { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import supervisorAgent from "./supervisor-agent.extension.js";
+import { connect, home, type Hub, load, stubHub, toolError, useHome } from "./supervisor-agent-harness";
 
 // A spawn that moves to another host must be the only one that moves, and everything that keeps a
 // `task` call on this machine must leave it exactly as the model wrote it.
@@ -39,37 +38,18 @@ mock.module("@oh-my-pi/pi-coding-agent/registry/agent-registry", () => ({
   ] }) },
 }));
 
-const originalFetch = globalThis.fetch;
-const envKeys = ["HOME", "USERPROFILE", "SUPERVISOR_BOOTSTRAP", "SUPERVISOR_URL", "SUPERVISOR_TOKEN", "SUPERVISOR_AGENT_FORCE", "SUPERVISOR_MACHINE", "SUPERVISOR_MCP_URL", "SUPERVISOR_CALLER_TOKEN", "SUPERVISOR_REPOS_FILE", "OMP_SUPERVISOR_CHILD", "SUPERVISOR_REGISTRY_TOKEN"];
-let oldEnv: Record<string, string | undefined>, home: string, repo: string, homedirSpy: { mockRestore(): void };
+useHome("supervisor-offload-");
+let repo: string;
 beforeEach(() => {
-  oldEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
-  home = mkdtempSync(join(tmpdir(), "supervisor-offload-"));
-  homedirSpy = spyOn(os, "homedir").mockReturnValue(home);
-  process.env.HOME = home; process.env.USERPROFILE = home;
-  process.env.SUPERVISOR_BOOTSTRAP = "0";
-  for (const key of envKeys.slice(3)) delete process.env[key];
-  mkdirSync(join(home, ".omp", "agent"), { recursive: true });
   mkdirSync(join(home, ".omp", "supervisor"), { recursive: true });
-  connect({ token: "conn-token" });
   repo = join(home, "repo");
   execFileSync("git", ["init", "-q", repo]);
   configure({ enabled: true });
   approvalMode = "yolo";
 });
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-  homedirSpy.mockRestore();
-  for (const key of envKeys) if (oldEnv[key] === undefined) delete process.env[key]; else process.env[key] = oldEnv[key];
-  rmSync(home, { recursive: true, force: true });
-});
 
-const connect = (settings: object) => writeFileSync(join(home, ".omp", "agent", "supervisor-connection.json"), JSON.stringify(settings));
 const reposFile = () => join(home, ".omp", "supervisor", "repos.json");
 const configure = (entry: object) => writeFileSync(reposFile(), JSON.stringify({ [repo]: entry }));
-
-type Call = { name: string; args: Record<string, any> };
-type Hub = (name: string, args: Record<string, any>, signal: AbortSignal) => unknown;
 
 const here = { machine: "" };
 const there = (n = 1) => ({ machine: "box", slot: `slot-${n}` });
@@ -84,42 +64,33 @@ function hubPlacing(spawns: object[], more: Hub = () => undefined): Hub {
 }
 
 async function harness(hub: Hub, { context = {}, settings = {}, entries = [] as unknown[], api = undefined as undefined | ((path: string, body: any) => object) } = {}) {
-  const registered: any[] = [], calls: Call[] = [], hooks = new Map(), started: { spec: any; run: any; id: string }[] = [], sent: any[] = [];
-  const pi = {
-    on: (event: string, fn: unknown) => hooks.set(event, fn), getSessionName: () => "offload", registerCommand(name: string, spec: any) { hooks.set(`command:${name}`, spec.handler); },
-    registerTool(tool: any) { registered.push(tool); }, typebox: { Type: new Proxy({}, { get: () => (...args: unknown[]) => ({ args }) }) },
-    getAllTools: () => [{ name: "read" }],
-    pi: { VERSION: "19.9.0", Settings: { instance: {} }, settings: { getGlobalSettings: () => settings, getProjectSettings: () => ({}) } },
-    sendUserMessage() {}, sendMessage: (message: unknown) => sent.push(message), appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
-  };
-  globalThis.fetch = (async (url: string, options: RequestInit = {}) => {
-    const { pathname } = new URL(url);
-    if (!pathname.endsWith("/mcp")) return Response.json(api ? api(pathname, options.body ? JSON.parse(String(options.body)) : undefined) : { deliveries: [] });
-    const body = JSON.parse(String(options.body));
-    const name = body.params?.name, args = body.params?.arguments ?? {};
-    calls.push({ name, args });
-    const out: any = await Promise.race([hub(name, args, options.signal!), new Promise((_, reject) => options.signal!.addEventListener("abort", () => reject(options.signal!.reason)))]);
-    if (out?.isError) return Response.json({ jsonrpc: "2.0", id: body.id, result: { isError: true, content: [{ type: "text", text: out.isError }] } });
-    return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify(out) }] } });
-  }) as unknown as typeof fetch;
-  supervisorAgent(pi);
-  const ctx: any = {
-    hasUI: true, cwd: repo, isIdle: () => true, agent: { kind: "main", id: "Main" },
-    models: { current: () => ({ provider: "acme", id: "session" }), resolve: (pattern: string) => ({ provider: pattern.split("/")[0], id: pattern.split("/")[1] }) },
-    setTimeout: () => 0, setInterval: () => 0, clearTimer() {},
-    sessionManager: { getSessionId: () => "sess-offload", getEntries: () => entries, ensureOnDisk: async () => {} },
-    ui: { notify() {}, setWidget() {} },
-    startAgent: async (spec: any, run: any) => { const id = spec.name; started.push({ spec, run, id }); return { id }; },
-    ...context,
-  };
-  await hooks.get("session_start")?.({}, ctx);
+  const started: { spec: any; run: any; id: string }[] = [];
+  const { calls, sent } = stubHub(async (name, args, signal) => {
+    const out: any = await hub(name, args, signal);
+    return out?.isError ? toolError(out.isError) : out;
+  }, api);
+  const omp = load({
+    sessionId: "sess-offload",
+    cwd: repo,
+    entries,
+    pi: { pi: { VERSION: "19.9.0", Settings: { instance: {} }, settings: { getGlobalSettings: () => settings, getProjectSettings: () => ({}) } } },
+    context: {
+      agent: { kind: "main", id: "Main" },
+      models: { current: () => ({ provider: "acme", id: "session" }), resolve: (pattern: string) => ({ provider: pattern.split("/")[0], id: pattern.split("/")[1] }) },
+      sessionManager: { getSessionId: () => "sess-offload", getEntries: () => entries, ensureOnDisk: async () => {} },
+      startAgent: async (spec: any, run: any) => { const id = spec.name; started.push({ spec, run, id }); return { id }; },
+      ...context,
+    },
+  });
+  await omp.start();
+  const { hooks, ctx } = omp;
   let n = 0;
   const task = async (input: any) => {
     const id = `call-${++n}`;
     const answer = await hooks.get("tool_call")({ toolName: "task", toolCallId: id, input }, ctx);
     return { id, answer };
   };
-  return { calls, hooks, started, ctx, entries, task, tool: (name: string) => registered.find(tool => tool.name === name), sent: (name: string) => calls.filter(call => call.name === name).map(call => call.args) };
+  return { calls, hooks, commands: omp.commands, started, ctx, entries, task, tool: (name: string) => omp.tools[name], sent };
 }
 
 const batch = (...items: object[]) => ({ context: "shared background", tasks: items.length ? items : [
@@ -440,7 +411,7 @@ test("repo offload sets the mode, and show says it", async () => {
   const write = spyOn(process.stdout, "write").mockImplementation(((text: string) => { out.push(text); return true; }) as never);
   try {
     for (const args of ["repo offload remote_first", "repo show", "repo offload sometimes"])
-      await h.hooks.get("command:supervisor")(args, { ...h.ctx, hasUI: false });
+      await h.commands.get("supervisor").handler(args, { ...h.ctx, hasUI: false });
   } finally {
     write.mockRestore();
   }

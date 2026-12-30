@@ -1,38 +1,22 @@
-import { test, expect, beforeEach, afterEach, spyOn } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import os, { tmpdir } from "node:os";
+import { test, expect, beforeEach, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import supervisorAgent from "./supervisor-agent.extension.js";
+import { connect, home, load as loadPlugin, stubHub, useHome } from "./supervisor-agent-harness";
 // The shipped copy: only from there does `target add` find the spawn host it installs.
 import shippedAgent from "../../extensions/supervisor-agent.js";
 
 // The hub reads repos.json to decide what may leave the machine, so the command
 // must name the repository the way the hub looks it up and lose nothing in the file.
-const originalFetch = globalThis.fetch;
-const envKeys = ["HOME", "USERPROFILE", "PATH", "SUPERVISOR_BOOTSTRAP", "SUPERVISOR_URL", "SUPERVISOR_TOKEN", "SUPERVISOR_AGENT_FORCE", "SUPERVISOR_MACHINE", "SUPERVISOR_MCP_URL", "SUPERVISOR_CALLER_TOKEN", "SUPERVISOR_REPOS_FILE", "SUPERVISOR_REMOTE_MACHINES_FILE"];
-let oldEnv, home, homedirSpy, repo, reposFile;
+useHome("supervisor-repo-");
+let repo, reposFile;
 beforeEach(() => {
-  oldEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
-  home = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-repo-")));
-  homedirSpy = spyOn(os, "homedir").mockReturnValue(home);
-  process.env.HOME = home; process.env.USERPROFILE = home;
-  process.env.SUPERVISOR_BOOTSTRAP = "0";
-  for (const key of envKeys.slice(4)) delete process.env[key];
-  mkdirSync(join(home, ".omp", "agent"), { recursive: true });
-  connect({ token: "conn-token" });
   repo = join(home, "code", "project");
   mkdirSync(join(repo, "sub"), { recursive: true });
   git(repo, "init", "-q");
   reposFile = join(home, ".omp", "supervisor", "repos.json");
 });
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-  homedirSpy.mockRestore();
-  for (const key of envKeys) if (oldEnv[key] === undefined) delete process.env[key]; else process.env[key] = oldEnv[key];
-  rmSync(home, { recursive: true, force: true });
-});
 
-const connect = settings => writeFileSync(join(home, ".omp", "agent", "supervisor-connection.json"), JSON.stringify(settings));
 const git = (cwd, ...args) => {
   const res = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", ...args], { cwd, env: process.env });
   if (res.exitCode !== 0) throw new Error(res.stderr.toString());
@@ -43,29 +27,38 @@ const writeRepos = value => {
 };
 const readRepos = () => JSON.parse(readFileSync(reposFile, "utf8"));
 
-function load(extension = supervisorAgent) {
-  const tools = {}, hooks = new Map(), sent = [];
-  let command;
-  extension({
-    on: (event, fn) => hooks.set(event, fn), getSessionName: () => "repo",
-    registerCommand: (_name, spec) => { command = spec; },
-    registerTool: spec => { tools[spec.name] = spec; },
-    typebox: { Type: new Proxy({}, { get: (_target, kind) => (...args) => ({ kind, args }) }) },
-    getAllTools: () => [{ name: "read" }],
-    pi: { settings: { getGlobalSettings: () => ({}), getProjectSettings: () => ({}) } },
-    sendUserMessage() {}, sendMessage: message => sent.push(message.content), appendEntry() {},
-  });
-  const ctx = {
-    hasUI: true, cwd: join(repo, "sub"), isIdle: () => true,
-    setTimeout: () => 0, setInterval: () => 0, clearTimer() {},
-    sessionManager: { getSessionId: () => "sess-repo", getEntries: () => [] },
-    ui: { notify() {}, setWidget() {} },
-  };
-  const run = async args => {
-    await command.handler(args, ctx);
-    return sent.at(-1);
-  };
-  return { run, tools, hooks, ctx, command: () => command };
+function load(extension) {
+  const omp = loadPlugin({ extension, sessionId: "sess-repo", cwd: join(repo, "sub") });
+  return { run: omp.slash, tools: omp.tools, hooks: omp.hooks, ctx: omp.ctx, command: omp.command };
+}
+
+// Whether the extension's schema, as the stand-in Type kept it, takes `value`; a key it does not name is refused.
+function accepts({ kind, args }, value) {
+  const record = typeof value === "object" && value !== null && !Array.isArray(value);
+  return {
+    Object: () => record && Object.keys(value).every(key => key in args[0] && accepts(args[0][key], value[key]))
+      && Object.entries(args[0]).every(([key, field]) => key in value || field.kind === "Optional"),
+    Optional: () => accepts(args[0], value),
+    Union: () => args[0].some(option => accepts(option, value)),
+    Array: () => Array.isArray(value) && value.every(item => accepts(args[0], item)),
+    Record: () => record && Object.values(value).every(item => accepts(args[1], item)),
+    Literal: () => value === args[0],
+    String: () => typeof value === "string",
+    Number: () => typeof value === "number",
+    Boolean: () => typeof value === "boolean",
+    Unknown: () => true,
+  }[kind]();
+}
+
+// The plugin looks at a lock it could not take before it tries again, so a second look means it found the
+// lock held and waited.
+async function waitedFor(lock) {
+  const stat = spyOn(fs, "statSync");
+  try {
+    while (stat.mock.calls.filter(([file]) => file === lock).length < 2) await Bun.sleep(5);
+  } finally {
+    stat.mockRestore();
+  }
 }
 
 test("on writes a private entry for the repository of the session's folder, off turns it off", async () => {
@@ -129,21 +122,14 @@ test("a client of a hub on another machine cannot change or show the repo config
 });
 
 test("sync.allow_large is offered by the remote tool and reaches the hub", async () => {
-  const launches = [];
-  globalThis.fetch = async (url, options = {}) => {
-    if (!new URL(url).pathname.endsWith("/mcp")) return Response.json({ deliveries: [] });
-    const body = JSON.parse(options.body);
-    if (body.params.name === "run") launches.push(body.params.arguments);
-    const out = body.params.name === "capabilities" ? { protocolVersion: 1, operations: { run: { allowed: true, ready: true, sync: true } } } : { job_id: "sub_s", status: "running" };
-    return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify(out) }] } });
-  };
+  const { sent } = stubHub(name => name === "capabilities" ? { protocolVersion: 1, operations: { run: { allowed: true, ready: true, sync: true } } } : { job_id: "sub_s", status: "running" });
   const { tools, hooks, ctx } = load();
   await hooks.get("session_start")({}, ctx);
-  // Optional(Union([Boolean(), Object(fields)])): a schema without the field would strip it.
-  const [union] = tools.remote.parameters.args[0].sync.args;
-  expect(union.args[0][1].args[0]).toHaveProperty("allow_large");
-  await tools.remote.execute("call", { op: "spawn", message: "task", sync: { allow_large: true } }, undefined, undefined, ctx);
-  expect(launches.map(args => args.sync)).toEqual([{ allow_large: true }]);
+  // omp strips what the schema does not name before the tool runs.
+  const spawn = { op: "spawn", message: "task", sync: { allow_large: true } };
+  expect(accepts(tools.remote.parameters, spawn)).toBe(true);
+  await tools.remote.execute("call", spawn, undefined, undefined, ctx);
+  expect(sent("run").map(args => args.sync)).toEqual([{ allow_large: true }]);
 });
 
 test("target add refuses the name the hub keeps for choosing a host", async () => {
@@ -174,7 +160,7 @@ test("on waits while the hub rewrites the file, and takes over a lock a killed w
   const { run } = load();
   writeFileSync(`${reposFile}.lock`, "");
   const pending = run("repo on");
-  await Bun.sleep(200);
+  await waitedFor(`${reposFile}.lock`);
   expect(readRepos()).toEqual({ "/elsewhere": { enabled: true } });
   // What the hub wrote while it held the lock survives.
   writeRepos({ "/elsewhere": { enabled: true, check: "make" } });
@@ -199,7 +185,7 @@ test("a stale lock is left to whoever is already taking it over", async () => {
   const old = new Date(Date.now() - 60000);
   utimesSync(`${reposFile}.lock`, old, old);
   const pending = run("repo on");
-  await Bun.sleep(200);
+  await waitedFor(`${reposFile}.lock`);
   expect(readRepos()).toEqual({});
   rmSync(`${reposFile}.lock.break`);
   expect(await pending).toContain(`sync is on for ${repo}`);

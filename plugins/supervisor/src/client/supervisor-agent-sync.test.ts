@@ -1,70 +1,25 @@
-import { test, expect, beforeEach, afterEach, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os, { tmpdir } from "node:os";
+import { test, expect } from "bun:test";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import supervisorAgent from "./supervisor-agent.extension.js";
+import { connect, home, load, stubHub, toolError, useHome } from "./supervisor-agent-harness";
 
 // A synced launch must never reach a hub that would ignore `sync` and run the job
 // in the wrong folder, and its delivered result must say where the work is.
-const originalFetch = globalThis.fetch;
-const envKeys = ["HOME", "USERPROFILE", "SUPERVISOR_BOOTSTRAP", "SUPERVISOR_URL", "SUPERVISOR_TOKEN", "SUPERVISOR_AGENT_FORCE", "SUPERVISOR_MACHINE", "SUPERVISOR_MCP_URL", "SUPERVISOR_CALLER_TOKEN"];
-let oldEnv, home, homedirSpy;
-beforeEach(() => {
-  oldEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
-  home = mkdtempSync(join(tmpdir(), "supervisor-sync-"));
-  homedirSpy = spyOn(os, "homedir").mockReturnValue(home);
-  process.env.HOME = home; process.env.USERPROFILE = home;
-  process.env.SUPERVISOR_BOOTSTRAP = "0";
-  for (const key of envKeys.slice(3)) delete process.env[key];
-  mkdirSync(join(home, ".omp", "agent"), { recursive: true });
-  connect({ token: "conn-token" });
-});
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-  homedirSpy.mockRestore();
-  for (const key of envKeys) if (oldEnv[key] === undefined) delete process.env[key]; else process.env[key] = oldEnv[key];
-  rmSync(home, { recursive: true, force: true });
-});
-
-// Without a url the session is on the hub's own machine.
-const connect = settings => writeFileSync(join(home, ".omp", "agent", "supervisor-connection.json"), JSON.stringify(settings));
+useHome("supervisor-sync-");
 
 const synced = { protocolVersion: 1, operations: { run: { allowed: true, ready: true, sync: true } } };
 const events = (status, extra = {}) => ({ job_id: "sub_s", status, stream_closed: true, has_more: false, reset: false, from_cursor: 0, next_cursor: 0, events: [], ...extra });
 
 async function harness(hub, { hook = false, context = {} } = {}) {
-  const entries = [], session = { id: "sess-sync" };
-  const calls = [], hooks = new Map(), tools = {}, jobs = [];
-  const pi = {
-    on: (event, fn) => hooks.set(event, fn), getSessionName: () => "sync", registerCommand() {},
-    registerTool: spec => { tools[spec.name] = spec; },
-    typebox: { Type: new Proxy({}, { get: () => (...args) => ({ args }) }) },
-    getAllTools: () => [{ name: "read" }],
-    pi: { settings: { getGlobalSettings: () => ({}), getProjectSettings: () => ({}) } },
-    sendUserMessage() {}, sendMessage() {}, appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
-  };
-  globalThis.fetch = async (url, options = {}) => {
-    if (!new URL(url).pathname.endsWith("/mcp")) return Response.json({ deliveries: [] });
-    const body = JSON.parse(options.body);
-    const name = body.params?.name;
-    calls.push({ name, args: body.params?.arguments ?? {} });
-    const out = hub(name);
-    if (out === undefined) return Response.json({ jsonrpc: "2.0", id: body.id, result: { isError: true, content: [{ type: "text", text: `unknown tool ${name}` }] } });
-    return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify(out) }] } });
-  };
-  supervisorAgent(pi);
-  const ctx = {
-    hasUI: true, cwd: "/test", isIdle: () => true,
-    setTimeout: () => 0, setInterval: () => 0, clearTimer() {},
-    sessionManager: { getSessionId: () => session.id, getEntries: () => entries },
-    ui: { notify() {}, setWidget() {} },
-    ...(hook ? { asyncJobs: { register: (_label, run) => jobs.push(run) } } : {}),
-    ...context,
-  };
-  await hooks.get("session_start")?.({}, ctx);
-  const run = params => tools.remote.execute("call", params, undefined, undefined, ctx);
-  const cron = params => tools.cron.execute("call", params, undefined, undefined, ctx);
-  return { calls, jobs, run, cron, entries, session, ctx, sent: name => calls.filter(call => call.name === name).map(call => call.args) };
+  const jobs = [];
+  const { calls, sent } = stubHub(name => hub(name) ?? toolError(`unknown tool ${name}`));
+  const omp = load({
+    sessionId: "sess-sync",
+    context: { ...(hook ? { asyncJobs: { register: (_label, run) => jobs.push(run) } } : {}), ...context },
+  });
+  await omp.start();
+  const cron = params => omp.tools.cron.execute("call", params, undefined, undefined, omp.ctx);
+  return { calls, jobs, run: omp.run, cron, entries: omp.entries, session: omp.session, ctx: omp.ctx, sent };
 }
 
 const hub = name => name === "capabilities" ? synced

@@ -1,68 +1,21 @@
-import { test, expect, beforeEach, afterEach, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os, { tmpdir } from "node:os";
-import { join } from "node:path";
-import supervisorAgent from "./supervisor-agent.extension.js";
+import { test, expect, spyOn } from "bun:test";
+import { load, stubHub, useHome } from "./supervisor-agent-harness";
 
 // A landed job changes the user's branch, so its result must say what happened to it; and a synced
 // spawn can take minutes, which must not be reported as a launch that did not happen.
-const originalFetch = globalThis.fetch;
-const envKeys = ["HOME", "USERPROFILE", "SUPERVISOR_BOOTSTRAP", "SUPERVISOR_URL", "SUPERVISOR_TOKEN", "SUPERVISOR_AGENT_FORCE", "SUPERVISOR_MACHINE", "SUPERVISOR_MCP_URL", "SUPERVISOR_CALLER_TOKEN"];
-let oldEnv, home, homedirSpy;
-beforeEach(() => {
-  oldEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
-  home = mkdtempSync(join(tmpdir(), "supervisor-landing-"));
-  homedirSpy = spyOn(os, "homedir").mockReturnValue(home);
-  process.env.HOME = home; process.env.USERPROFILE = home;
-  process.env.SUPERVISOR_BOOTSTRAP = "0";
-  for (const key of envKeys.slice(3)) delete process.env[key];
-  mkdirSync(join(home, ".omp", "agent"), { recursive: true });
-  writeFileSync(join(home, ".omp", "agent", "supervisor-connection.json"), JSON.stringify({ token: "conn-token" }));
-});
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-  homedirSpy.mockRestore();
-  for (const key of envKeys) if (oldEnv[key] === undefined) delete process.env[key]; else process.env[key] = oldEnv[key];
-  rmSync(home, { recursive: true, force: true });
-});
+useHome("supervisor-landing-");
 
 const synced = { protocolVersion: 1, operations: { run: { allowed: true, ready: true, sync: true } } };
-const reply = (id, out) => Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(out) }] } });
 
 // `hub` answers one tool call; a hung reply lasts until the request is given up.
 async function harness(hub) {
-  const calls = [], hooks = new Map(), tools = {};
-  const pi = {
-    on: (event, fn) => hooks.set(event, fn), getSessionName: () => "landing",
-    registerCommand() {},
-    registerTool: spec => { tools[spec.name] = spec; },
-    typebox: { Type: new Proxy({}, { get: () => (...args) => ({ args }) }) },
-    getAllTools: () => [{ name: "read" }],
-    pi: { settings: { getGlobalSettings: () => ({}), getProjectSettings: () => ({}) } },
-    sendUserMessage() {}, sendMessage() {}, appendEntry() {},
-  };
-  globalThis.fetch = async (url, options = {}) => {
-    if (!new URL(url).pathname.endsWith("/mcp")) return Response.json({ deliveries: [] });
-    const body = JSON.parse(options.body);
-    const name = body.params?.name;
-    calls.push({ name, args: body.params?.arguments ?? {} });
+  const { calls, sent } = stubHub(name => {
     const out = hub(name);
-    if (out === "hang") return new Promise((_, reject) => {
-      if (options.signal.aborted) return reject(options.signal.reason);
-      options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
-    });
-    return reply(body.id, out);
-  };
-  supervisorAgent(pi);
-  const ctx = {
-    hasUI: true, cwd: "/test", isIdle: () => true,
-    setTimeout: () => 0, setInterval: () => 0, clearTimer() {},
-    sessionManager: { getSessionId: () => "sess-landing", getEntries: () => [] },
-    ui: { notify() {}, setWidget() {} },
-  };
-  await hooks.get("session_start")?.({}, ctx);
-  const run = (params, signal, onUpdate) => tools.remote.execute("call", params, signal, onUpdate, ctx);
-  return { calls, run, sent: name => calls.filter(call => call.name === name).map(call => call.args) };
+    return out === "hang" ? new Promise(() => {}) : out;
+  });
+  const omp = load({ sessionId: "sess-landing" });
+  await omp.start();
+  return { calls, run: omp.run, sent };
 }
 
 test("a result says where the landing left the work", async () => {

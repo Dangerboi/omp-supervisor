@@ -1,22 +1,15 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
-import { type ChildProcess, spawn } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { gatewayExtension, redaction } from "./omp-rpc-host.mjs";
+import { cleanup, newHost as newJobHost, until } from "./omp-rpc-host-harness";
 
 // Longer than until() waits, so a failure names what never happened.
 setDefaultTimeout(30_000);
-const HOST = path.join(import.meta.dir, "omp-rpc-host.mjs");
 // Built from pieces so that no scanner reads it as a secret.
 const TOKEN = ["gateway", "token", "of", "the", "test"].join("_");
 const BASE_URL = "http://127.0.0.1:41234";
-const dirs: string[] = [];
-const children: ChildProcess[] = [];
-afterEach(() => {
-	for (const child of children.splice(0)) child.kill("SIGKILL");
-	for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
-});
+afterEach(cleanup);
 
 type Model = { provider: string; id: string; transport?: string; baseUrl?: string };
 
@@ -133,6 +126,7 @@ if (args[0] === "models") {
   process.stdout.write(JSON.stringify({ models: [{ selector: "anthropic/claude-haiku-5-5" }, { provider: "openai", id: "gpt-test" }] }));
   process.exit(0);
 }
+if (process.env.SAY_READY) process.stdout.write('{"type":"ready"}\\n');
 const at = args.indexOf("-e"), extension = at < 0 ? "" : args[at + 1];
 const config = args.find(arg => arg.startsWith("--config="));
 fs.writeFileSync(path.join(home, "launch.json"), JSON.stringify({ pid: process.pid, args, token: process.env.OMP_SUPERVISOR_GATEWAY_TOKEN || "",
@@ -170,40 +164,14 @@ if (extension && !process.env.SKIP_EXTENSION) setTimeout(async () => {
 }, Number(process.env.EXTENSION_DELAY_MS) || 0);
 `;
 
-// The launcher and omp are other processes that only leave files behind, so there is no event to await.
-async function until<T>(what: string, ready: () => T | undefined | false): Promise<T> {
-	for (let attempt = 0; attempt < 1000; attempt++) {
-		const got = ready();
-		if (got) return got;
-		await Bun.sleep(10);
-	}
-	throw new Error(`timed out waiting for ${what}`);
-}
-
 const read = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
 
 function newHost(extraEnv: Record<string, string> = {}) {
-	const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rpc-host-gateway-")));
-	dirs.push(home);
-	const omp = path.join(home, "fake-omp");
-	fs.writeFileSync(omp, FAKE_OMP, { mode: 0o755 });
-	const root = path.join(home, ".omp", "supervisor-host");
-	fs.mkdirSync(path.join(root, "checkouts", "job1"), { recursive: true });
-	fs.mkdirSync(path.join(root, "jobs"));
-	fs.writeFileSync(path.join(root, "jobs", "job1.json"), JSON.stringify({ hub_id: "hub", job_id: "job1" }));
-	const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, OMP_BIN: omp, ...extraEnv };
+	const host = newJobHost({ omp: FAKE_OMP, env: extraEnv });
+	const { home, root, start } = host;
+	host.addJob("job1");
 	const gateway = { port: 41234, token: TOKEN, providers: ["anthropic"] };
-	const start = (header: string) => {
-		const child = spawn("node", [HOST], { env, stdio: ["pipe", "pipe", "pipe"] });
-		children.push(child);
-		const run = { child, out: "", err: "", exit: new Promise<number | null>(resolve => child.on("close", resolve)) };
-		child.stdout.on("data", chunk => (run.out += chunk));
-		child.stderr.on("data", chunk => (run.err += chunk));
-		child.stdin.on("error", () => {});
-		child.stdin.write(`${header}\n`);
-		return run;
-	};
-	const launch = (fields: object = { gateway }) => start(JSON.stringify({ cwd: home, job_id: "job1", hub_id: "hub", ...fields }));
+	const launch = (fields: object = { gateway }) => start({ cwd: home, job_id: "job1", hub_id: "hub", ...fields });
 	const launched = () => until("omp to start", () => read(path.join(home, "launch.json")) && JSON.parse(read(path.join(home, "launch.json"))));
 	const dir = path.join(root, "tmp", "launch-job1");
 	return { home, dir, start, launch, launched, lines: () => read(path.join(home, "lines")) };
@@ -227,10 +195,20 @@ test("the token reaches only omp's environment, and what the launch wrote goes w
 	expect(launch.files["gateway.mjs"]).toContain("http://127.0.0.1:41234");
 	expect(launch.config).toContain("modelRoles");
 	run.child.stdin.end();
-	expect(await run.exit).toBe(0);
+	expect(await run.done).toBe(0);
 	expect(fs.existsSync(host.dir)).toBe(false);
 	expect(filesHolding(host.home, TOKEN)).toEqual([]);
-	expect(run.err + run.out).not.toContain(TOKEN);
+	expect(run.err() + run.out()).not.toContain(TOKEN);
+});
+
+test("omp's ready frame waits until the gateway is confirmed", async () => {
+	const host = newHost({ SAY_READY: "1", EXTENSION_DELAY_MS: "1500" });
+	const run = host.launch();
+	await until("the ready frame", () => run.out().includes('"ready"'));
+	// Only the extension writes this, so it had confirmed by the time omp's first frame passed.
+	expect(fs.existsSync(path.join(host.dir, "routed"))).toBe(true);
+	run.child.stdin.end();
+	await run.done;
 });
 
 test("nothing is passed to omp before the extension has routed the providers, except answers to dialogs", async () => {
@@ -250,8 +228,8 @@ test("an extension that does not load ends the launch with nothing passed to omp
 	run.child.stdin.write('{"type":"prompt","message":"held"}\n');
 	await until("the launch to end or a line to pass", () => host.lines() !== "" || run.child.exitCode !== null);
 	expect(host.lines()).toBe("");
-	expect(await run.exit).toBe(1);
-	expect(run.err).toContain("did not route");
+	expect(await run.done).toBe(1);
+	expect(run.err()).toContain("did not route");
 });
 
 test("what a killed launcher left is cleared by the next launch and by removing the checkout", async () => {
@@ -260,7 +238,7 @@ test("what a killed launcher left is cleared by the next launch and by removing 
 	const launch = await host.launched();
 	await until("the files", () => fs.existsSync(path.join(host.dir, "routed")));
 	first.child.kill("SIGKILL");
-	await first.exit;
+	await first.done;
 	await until("omp to end", () => {
 		try {
 			process.kill(launch.pid, 0);
@@ -276,28 +254,28 @@ test("what a killed launcher left is cleared by the next launch and by removing 
 	await host.launched();
 	expect(fs.existsSync(host.dir)).toBe(false);
 	second.child.stdin.end();
-	await second.exit;
+	await second.done;
 
 	fs.mkdirSync(host.dir, { recursive: true });
-	const removal = host.start(JSON.stringify({ op: "sync_remove", job_id: "job1", hub_id: "hub" }));
-	await removal.exit;
-	expect(removal.out).toContain('"removed":true');
+	const removal = host.start({ op: "sync_remove", job_id: "job1", hub_id: "hub" });
+	await removal.done;
+	expect(removal.out()).toContain('"removed":true');
 	expect(fs.existsSync(host.dir)).toBe(false);
 });
 
 test("a launch line that cannot be read is not quoted back", async () => {
 	const host = newHost();
 	const run = host.start(`{"gateway":{"token":"${TOKEN}"`);
-	expect(await run.exit).toBe(1);
-	expect(run.err).toContain("not valid JSON");
-	expect(run.err).not.toContain(TOKEN.slice(0, 8));
+	expect(await run.done).toBe(1);
+	expect(run.err()).toContain("not valid JSON");
+	expect(run.err()).not.toContain(TOKEN.slice(0, 8));
 });
 
 test("model_access answers which of the asked models the host has a login for", async () => {
 	const host = newHost();
-	const run = host.start(JSON.stringify({ op: "model_access", models: ["anthropic/claude-haiku-5-5", "openai/gpt-test", "nologin/model"] }));
-	expect(await run.exit).toBe(0);
-	expect(JSON.parse(run.out)).toEqual({ type: "model_access", available: ["anthropic/claude-haiku-5-5", "openai/gpt-test"] });
+	const run = host.start({ op: "model_access", models: ["anthropic/claude-haiku-5-5", "openai/gpt-test", "nologin/model"] });
+	expect(await run.done).toBe(0);
+	expect(JSON.parse(run.out())).toEqual({ type: "model_access", available: ["anthropic/claude-haiku-5-5", "openai/gpt-test"] });
 });
 
 const MASK = "[redacted]".padEnd(TOKEN.length, "*");
@@ -339,15 +317,15 @@ test("what omp writes leaves the host without the token, and the run record hold
 	const run = host.launch();
 	await host.launched();
 	run.child.stdin.write("leak\n");
-	await until("the turn", () => run.out.includes('"agent_end"'));
+	await until("the turn", () => run.out().includes('"agent_end"'));
 	run.child.stdin.end();
-	expect(await run.exit).toBe(0);
-	expect(run.out).not.toContain(TOKEN);
-	expect(run.err).not.toContain(TOKEN);
-	expect(run.out).toContain(`"result":"TOKEN=${MASK}"`);
-	expect(run.err).toContain(`err ${MASK} end`);
-	expect(run.err).toEndWith(`last words ${TOKEN.slice(0, 4)}`);
-	const chunks = run.out.split("\n").filter(line => line.startsWith('{"type":"rpc_chunk"')).map(line => Buffer.from(JSON.parse(line).data, "base64"));
+	expect(await run.done).toBe(0);
+	expect(run.out()).not.toContain(TOKEN);
+	expect(run.err()).not.toContain(TOKEN);
+	expect(run.out()).toContain(`"result":"TOKEN=${MASK}"`);
+	expect(run.err()).toContain(`err ${MASK} end`);
+	expect(run.err()).toEndWith(`last words ${TOKEN.slice(0, 4)}`);
+	const chunks = run.out().split("\n").filter(line => line.startsWith('{"type":"rpc_chunk"')).map(line => Buffer.from(JSON.parse(line).data, "base64"));
 	expect(Buffer.concat(chunks).toString()).toContain(MASK);
 	expect(Buffer.concat(chunks).toString()).not.toContain(TOKEN);
 	const record = read(path.join(host.home, ".omp", "supervisor-host", "jobs", "job1.run.json"));
@@ -360,8 +338,8 @@ test("without a gateway omp's output passes byte for byte", async () => {
 	const run = host.launch({});
 	await host.launched();
 	run.child.stdin.write("plain " + TOKEN + "\n");
-	await until("the echo", () => run.out.includes(TOKEN));
+	await until("the echo", () => run.out().includes(TOKEN));
 	run.child.stdin.end();
-	await run.exit;
-	expect(run.out).toBe(`plain ${TOKEN}\n`);
+	await run.done;
+	expect(run.out()).toBe(`plain ${TOKEN}\n`);
 });
