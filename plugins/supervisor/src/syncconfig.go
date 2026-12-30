@@ -44,7 +44,9 @@ type configKeys struct {
 	hostCopies          map[string]string
 	maxNewMB            *int
 	repairTries         *int
-	proposals           map[string]proposedRecord
+	// offload is when this repository's subagents run on another host, private only.
+	offload   string
+	proposals map[string]proposedRecord
 	// name is the key the entry has in the private file.
 	name string
 }
@@ -163,6 +165,14 @@ func parseConfigKeys(raw json.RawMessage, where string, committed bool) (*config
 				err = decodeValue(value, &flag, "true or false")
 			} else {
 				err = decodeValue(value, &keys.proposals, "an object of the proposed commands for each platform")
+			}
+		case "offload":
+			if committed {
+				return nil, fmt.Errorf("%s: %q cannot be set by a committed file; where your subagents run is yours to say in the private %s", where, name, reposFile())
+			}
+			keys.offload, err = parseOffload(value, where)
+			if err != nil {
+				return nil, err
 			}
 		case "needs":
 			err = decodeValue(value, &keys.needs, "a list of strings")

@@ -80,6 +80,9 @@ type Agent struct {
 	LastSeen     time.Time         `json:"last_seen"`
 	Busy         bool              `json:"busy"`
 
+	// Subagents is how many subagents the session last said it runs.
+	Subagents int `json:"subagents,omitempty"`
+
 	BusyReported bool `json:"busy_reported,omitempty"`
 
 	BusySince       time.Time   `json:"busy_since,omitempty"`
@@ -373,6 +376,7 @@ type heartbeat struct {
 	Title      *string       `json:"title"`
 	TTLSeconds int           `json:"ttl_seconds"`
 	Busy       *bool         `json:"busy"`
+	Subagents  *int          `json:"subagents,omitempty"`
 
 	TurnEndedAt *time.Time `json:"turn_ended_at,omitempty"`
 }
@@ -510,6 +514,9 @@ func (r *AgentRegistry) touch(ag *Agent, update *heartbeat) Agent {
 	}
 	if update.TTLSeconds > 0 {
 		ag.TTLSeconds = int(clampTTL(update.TTLSeconds) / time.Second)
+	}
+	if update.Subagents != nil {
+		ag.Subagents = max(*update.Subagents, 0)
 	}
 	if update.Busy != nil {
 		r.observeBusyLocked(ag, *update.Busy, update.TurnEndedAt)

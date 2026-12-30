@@ -61,6 +61,10 @@ type landState struct {
 	Handed bool `json:"handed,omitempty"`
 	// Held says the branch already holds the job's change, so a continuation starts from it.
 	Held bool `json:"held,omitempty"`
+	// Applied says the change is in the folder as uncommitted edits. While it is written there,
+	// Before is the folder's snapshot and Commit what it becomes.
+	Applied bool   `json:"applied,omitempty"`
+	Before  string `json:"before,omitempty"`
 
 	// moving marks the step a cancel cannot stop any more; cancelAsked is one that came then.
 	moving, cancelAsked bool
@@ -78,6 +82,9 @@ type landOutcome struct {
 	unknown bool
 	// distrusted says the check failed by itself and was proposed by the hub, so it is not asked.
 	distrusted bool
+	applied    bool
+	// keep leaves the refs of an apply, which the commands of a half written folder name.
+	keep bool
 }
 
 // cutReason bounds a reason, keeping its start and, above all, its end: the last words of a
@@ -113,6 +120,7 @@ func (s *JobStore) startLandingLocked(j *Job) func() {
 	if st.Landing != nil {
 		// A move a restart cut off, which runLanding takes up first; too late to cancel.
 		next.Commit, next.Worktree, next.moving = st.Landing.Commit, st.Landing.Worktree, st.Landing.Commit != ""
+		next.Before = st.Landing.Before
 		next.Verified, next.HooksChanged = st.Landing.Verified, st.Landing.HooksChanged
 	}
 	st.Landing = next
@@ -146,6 +154,12 @@ func (s *JobStore) runLanding(ctx context.Context, j *Job, wait func(context.Con
 	if ctx.Err() != nil && !outcome.landed {
 		outcome.reason = landCanceledBy
 	}
+	j.mu.RLock()
+	applies := j.Sync.Land == landApply
+	j.mu.RUnlock()
+	if applies && !outcome.keep {
+		dropApplyRefs(j)
+	}
 	if s.finishLanding(j, outcome) {
 		s.publishSync(j)
 	} else {
@@ -165,6 +179,7 @@ func (s *JobStore) finishLanding(j *Job, outcome landOutcome) bool {
 	l.Held, l.Verified, l.Handed = outcome.held || outcome.landed, outcome.verified, outcome.handed
 	if outcome.landed {
 		l.State, l.Commit, l.Reason, l.HooksChanged = landLanded, outcome.commit, "", outcome.hooksChanged
+		l.Applied, l.Before, l.Worktree = outcome.applied, "", ""
 		st.Landed = true
 	} else {
 		l.State, l.Commit, l.Reason, l.Verified = landWaiting, "", outcome.reason, false
@@ -210,7 +225,13 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	}
 	root := st.Root
 	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		if st.Land == landApply {
+			return landWait("the folder %s does not exist any more", root)
+		}
 		root = st.CommonDir
+	}
+	if st.Land == landApply && st.Attached && !sessionThere(ctx, j) {
+		return landWait("the session that started the job ended before its result, so nothing was changed in %s", st.Root)
 	}
 	marked, err := markedFiles(ctx, root, l.FrameBase, l.FrameResult)
 	if err != nil {
@@ -231,16 +252,30 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	}
 
 	verified := false
+	release := func() {}
+	defer func() { release() }()
 	for moves := 0; ; moves++ {
 		if moves > maxLandMoves {
-			return landWait("%s kept moving: it changed %d times while it was being landed", st.Branch, moves)
+			return landWait("%s kept moving: it changed %d times while it was being landed", firstNonEmpty(st.Branch, root), moves)
 		}
 		s.setLanding(j, landMerging)
-		t, err := landTarget(ctx, root, st.Branch)
+		release()
+		var t *target
+		var index []string
+		if st.Land == landApply {
+			var now string
+			var done func()
+			if now, index, done, err = folderNow(ctx, root, j.ID); err == nil {
+				t, release = &target{Root: root, Tip: now, Worktree: root, Branch: applyFolder}, done
+			}
+		} else {
+			release = func() {}
+			t, err = landTarget(ctx, root, st.Branch)
+		}
 		if err != nil {
 			return landWait("%v", err)
 		}
-		if moves == 0 && st.Check == "" {
+		if moves == 0 && st.Check == "" && st.Land != landApply {
 			asked, tip := st, t.Tip
 			goSync(func() { s.proposeCommands(j, asked, tip) })
 		}
@@ -277,9 +312,16 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 			return landWait("%v", err)
 		}
 		if tree == tipTree {
-			out := landWait("%s already holds the job's change", st.Branch)
+			out := landWait("%s already holds the job's change", t.Branch)
 			out.held = true
 			return out
+		}
+		if st.Land == landApply {
+			outcome, again := s.applyTree(ctx, j, t, index, tree)
+			if again {
+				continue
+			}
+			return outcome
 		}
 		changed, err := landChangedPaths(ctx, root, tipTree, tree)
 		if err != nil {
@@ -337,6 +379,15 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 
 // landConflicted tells a conflict the user's own uncommitted edits cause from one the author can solve.
 func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync, tip, tree string, conflicts []landConflict, undecided []string) landOutcome {
+	if st.Land == landApply {
+		// The folder's snapshot, which a repair starts from, has the user's uncommitted edits.
+		f, err := conflictFailure(ctx, root, applyFolder, tip, tree, conflicts, undecided)
+		if err != nil {
+			return landWait("the conflict could not be read: %v", err)
+		}
+		f.folder = true
+		return repairable(f)
+	}
 	paths := make([]string, len(conflicts))
 	for i, c := range conflicts {
 		paths[i] = c.Path
@@ -775,6 +826,9 @@ func (s *JobStore) takeUpMove(j *Job) (landOutcome, bool) {
 	j.mu.RUnlock()
 	if l.Commit == "" {
 		return landOutcome{}, false
+	}
+	if st.Land == landApply {
+		return s.takeUpApply(j, st, l)
 	}
 	root := st.Root
 	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {

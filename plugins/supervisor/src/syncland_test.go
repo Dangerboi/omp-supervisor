@@ -319,7 +319,7 @@ func TestJobsThatNeverLand(t *testing.T) {
 func TestLandSettingIsChecked(t *testing.T) {
 	e := newLandEnv(t)
 	args := e.args("x")
-	args["sync"] = map[string]any{"land": "apply"}
+	args["sync"] = map[string]any{"land": "merge"}
 	if res, out := callTool(t, handleRun, args); !res.IsError || !strings.Contains(out["__error_text"].(string), "sync.land") {
 		t.Fatalf("run: %v", out)
 	}

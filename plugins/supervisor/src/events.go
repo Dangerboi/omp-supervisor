@@ -174,6 +174,8 @@ func handleEvents(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	}
 	store.ensureRecoveredMetadata(job)
 	store.reconcileRecovered(job)
+	gone, _ := args["watcher_gone"].(bool)
+	store.watched(job, getStringArg(args, "watcher_session_id", ""), gone)
 	job.mu.RLock()
 	path, rpc := job.LogPath, job.Steerable
 

@@ -56,8 +56,13 @@ var hubIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
 type syncSpec struct {
 	From       string
 	AllowLarge bool
-	// Land is "branch" when the call asks the work to wait, else empty.
+	// Land is "branch" when the call asks the work to wait, "apply" for the change to reach the
+	// folder as uncommitted edits, else empty.
 	Land string
+	// Attached says the change is applied only while the calling session still reads the job.
+	Attached bool
+	// Slot is the place that place reserved for this launch.
+	Slot string
 	// Needs are what a host chosen for this call must have.
 	Needs []string
 	agent *agentSpec
@@ -129,8 +134,15 @@ type jobSync struct {
 	Agent    *jobAgent `json:"agent,omitempty"`
 	// Access is what the job's models run on; a continuation keeps it.
 	Access *modelAccess `json:"access,omitempty"`
-	// Land is "branch" for work that must wait on its branch.
-	Land string `json:"land,omitempty"`
+	// Land is "branch" for work that must wait on its branch, "apply" for work that is written into
+	// the folder instead.
+	Land     string `json:"land,omitempty"`
+	Attached bool   `json:"attached,omitempty"`
+	// Unstarted says the job ended before omp ran.
+	Unstarted bool `json:"unstarted,omitempty"`
+	// When the calling session last read an attached job, and whether it then said it is ending.
+	seen time.Time
+	gone bool
 	// SetupBase is the commit that holds what setup left, and FrameBase the result an earlier landing
 	// took: a landing merges what came after the newest of them.
 	SetupBase string `json:"setup_base,omitempty"`
@@ -199,12 +211,28 @@ func syncArg(args map[string]any) (*syncSpec, error) {
 		}
 		if key == "land" {
 			land, _ := value.(string)
-			if land != "auto" && land != "branch" {
-				return nil, fmt.Errorf(`sync.land must be "auto" or "branch"`)
+			if land != "auto" && land != "branch" && land != landApply {
+				return nil, fmt.Errorf(`sync.land must be "auto", "branch" or "apply"`)
 			}
-			if land == "branch" {
+			if land != "auto" {
 				spec.Land = land
 			}
+			continue
+		}
+		if key == "attached" {
+			attached, ok := value.(bool)
+			if !ok {
+				return nil, fmt.Errorf("sync.attached must be true or false")
+			}
+			spec.Attached = attached
+			continue
+		}
+		if key == "slot" {
+			slot, ok := value.(string)
+			if !ok {
+				return nil, fmt.Errorf("sync.slot must be a string")
+			}
+			spec.Slot = slot
 			continue
 		}
 		if key == "needs" {
@@ -256,7 +284,7 @@ func (s *jobSync) next() *jobSync {
 		}
 	}
 	return &jobSync{
-		SetupBase: s.SetupBase, FrameBase: frame, Land: s.Land, Repair: repair,
+		SetupBase: s.SetupBase, FrameBase: frame, Land: s.Land, Attached: s.Attached, Repair: repair,
 		From: s.From, Root: s.Root, CommonDir: s.CommonDir, Subdir: s.Subdir, Branch: s.Branch, Head: s.Head,
 		Base: s.Base, RepoKey: s.RepoKey, CheckoutID: s.CheckoutID, Checkout: s.Checkout, Kind: s.Kind, HostCopy: s.HostCopy,
 		Setup: s.Setup, Check: s.Check, Platform: s.Platform, EnvFile: s.EnvFile, Agent: s.Agent, Access: s.Access, PickID: s.PickID,
@@ -324,12 +352,18 @@ func (j *Job) syncViewLocked() map[string]any {
 	if st.Extras > 0 {
 		view["extras"] = st.Extras
 	}
+	if st.Unstarted {
+		view["unstarted"] = true
+	}
 	if j.Status != "running" || st.Landing != nil {
 		view["landed"] = st.Landed
 	}
 	if l := st.Landing; l != nil {
 		landed := map[string]any{"state": l.State, "verified": l.Verified, "branch": st.Branch}
-		if l.State == landLanded {
+		if st.Land == landApply {
+			landed["apply"] = true
+		}
+		if l.State == landLanded && !l.Applied {
 			landed["commit"] = l.Commit
 			if l.HooksChanged {
 				landed["hooks_changed"] = true
@@ -444,6 +478,13 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 			err = fmt.Errorf("the launch did not finish within %s, so nothing was started: %w", syncLaunchLimit, err)
 		}
 	}()
+	reserved := store.takeSlot(spec.Sync.Slot, spec.Machine)
+	defer func() {
+		// Also after a job that was kept: it holds the place from store.add on.
+		if reserved != nil && err != nil {
+			reserved.release()
+		}
+	}()
 	// Only the user's private entry turns a repository on, and nothing is read or asked before it does.
 	var hello *hostHello
 	var held *heldLaunch
@@ -550,6 +591,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		Setup: config.Setup, Check: config.Check, Platform: hello.Platform, EnvFile: config.EnvFile, HostCopy: config.HostCopies[spec.Machine],
 		Proposal: spec.Sync.propose,
 		Land:     land,
+		Attached: spec.Sync.Attached,
 		Warnings: warnings,
 		Agent:    kept,
 		Access:   access,
@@ -583,6 +625,9 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 			placed.slot.attach(job.ID)
 		}
 		spec.placed = nil
+	}
+	if reserved != nil {
+		reserved.attach(job.ID)
 	}
 	store.add(job)
 	job.mu.Lock()
@@ -824,7 +869,7 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 	preparing := st.Phase == syncPreparing || st.Phase == syncWaiting
 	// No omp of this checkout's first job was started, so the id the hub picked names no session.
 	if (preparing || st.Phase == syncSetup) && st.CheckoutID == j.ID {
-		j.SessionID = ""
+		j.SessionID, st.Unstarted = "", true
 	}
 	// Ends a transfer, a setup command, a reconnect, or an omp start waiting for the gateway.
 	if st.cancel != nil {
@@ -1279,9 +1324,13 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 	landingNow := j.Sync.Phase == syncLanding
 	if landingNow && j.Sync.Landing.moving {
 		j.Sync.Landing.cancelAsked = true
+		where := "on " + j.Sync.Branch
+		if j.Sync.Land == landApply {
+			where = "into " + j.Sync.Root
+		}
 		resp := map[string]any{
 			"job_id": j.ID, "id": j.ID, "status": j.Status, "canceled": false, "phase": syncLanding,
-			"reason": fmt.Sprintf("too late to cancel: the work is being put on %s right now. If that fails, it waits on %s.", j.Sync.Branch, j.Sync.ResultBranch),
+			"reason": fmt.Sprintf("too late to cancel: the work is being put %s right now. If that fails, it waits on %s.", where, j.Sync.ResultBranch),
 		}
 		j.mu.Unlock()
 		return resp, true

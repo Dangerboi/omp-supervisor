@@ -1229,8 +1229,8 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithArray("tools", mcp.Description("Allowlist of omp tool names the job may use (omp --tools); the access policy may cap it further, and an omitted list then becomes the cap"), mcp.WithStringItems()),
 		mcp.WithString("max_cost", mcp.Description("USD budget for the job (omp --max-cost); omp hosts only")),
 		mcp.WithObject("sync",
-			mcp.Description("SSH hosts only: run the job in its own checkout, made from a snapshot of the git repository at cwd on the Supervisor host (uncommitted and untracked files included, ignored ones not). The result comes back to that repository as the branch supervisor/<job_id>; taking the snapshot does not change the caller's branch, index or files. from: \"working\" (default) or \"commit\" (HEAD only). land: \"auto\" (default) puts the work of a job that ends done onto the branch it started from as one commit, after a clean merge and the check command of the repo config, without touching uncommitted work; \"branch\" leaves it on supervisor/<job_id> only. agent: the definition of a task agent {name, system_prompt, tools, model, thinking, spawns, source, omp_version}: its prompt is appended to the host omp's, its tools are narrowed by tools and policy, and model and thinking of this call win over its own. The new files are scanned for secrets and measured before anything is sent; allow_large: true passes the size limit, only after the user agreed."),
-			mcp.Properties(map[string]any{"from": map[string]any{"type": "string", "enum": []string{"working", "commit"}}, "land": map[string]any{"type": "string", "enum": []string{"auto", "branch"}}, "allow_large": map[string]any{"type": "boolean"}, "needs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "agent": map[string]any{"type": "object"}}),
+			mcp.Description("SSH hosts only: run the job in its own checkout, made from a snapshot of the git repository at cwd on the Supervisor host (uncommitted and untracked files included, ignored ones not). The result comes back to that repository as the branch supervisor/<job_id>; taking the snapshot does not change the caller's branch, index or files. from: \"working\" (default) or \"commit\" (HEAD only). land: \"auto\" (default) puts the work of a job that ends done onto the branch it started from as one commit, after a clean merge and the check command of the repo config, without touching uncommitted work; \"branch\" leaves it on supervisor/<job_id> only; \"apply\" writes its change into the folder at cwd as uncommitted edits, with no commit, hook or check, and leaves the work on its branch when that would not merge. attached and slot are runtime-owned; do not set them. agent: the definition of a task agent {name, system_prompt, tools, model, thinking, spawns, source, omp_version}: its prompt is appended to the host omp's, its tools are narrowed by tools and policy, and model and thinking of this call win over its own. The new files are scanned for secrets and measured before anything is sent; allow_large: true passes the size limit, only after the user agreed."),
+			mcp.Properties(map[string]any{"from": map[string]any{"type": "string", "enum": []string{"working", "commit"}}, "land": map[string]any{"type": "string", "enum": []string{"auto", "branch", "apply"}}, "attached": map[string]any{"type": "boolean"}, "slot": map[string]any{"type": "string"}, "allow_large": map[string]any{"type": "boolean"}, "needs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "agent": map[string]any{"type": "object"}}),
 			func(schema map[string]any) { schema["additionalProperties"] = false },
 		),
 		mcp.WithString("host_down", mcp.Description("Runtime-owned; do not set. What the caller does with sync when a host does not answer: ask its user (the job is held) or skip the host for root_session_id. Omitted: the launch is refused.")),
@@ -1243,6 +1243,14 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("machine", mcp.Required(), mcp.Description("Exact id from machines")),
 		mcp.WithString("caller_root_session_id", mcp.Description("Runtime-owned; do not set. The session the answer is for")),
 	), handleHosts)
+
+	s.AddTool(mcp.NewTool("place",
+		mcp.WithDescription("For the omp plugin: say for each spawn of a task call whether it stays on this machine or runs on an SSH host, by the repository's offload mode and this machine's load, and reserve the hosts' places for the launches that follow (sync.slot)."),
+		mcp.WithString("cwd", mcp.Required(), mcp.Description("Folder of the asking session, on the Supervisor host")),
+		mcp.WithArray("spawns", mcp.Required(), mcp.Description("One {model, thinking} for each spawn")),
+		mcp.WithNumber("running", mcp.Description("Subagents the asking session runs on this machine")),
+		mcp.WithString("caller_root_session_id", mcp.Description("Runtime-owned; do not set. The asking session")),
+	), handlePlace)
 
 	s.AddTool(mcp.NewTool("capabilities",
 		mcp.WithDescription("Read which durable launch features this Supervisor supports for the calling caller: idempotency_key on run and schedule, and completion notices (notify_on_completion, completion_target). Use machines for launch targets."),
@@ -1268,6 +1276,8 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("job_id", mcp.Required(), mcp.Description("Job ID returned by run")),
 		mcp.WithNumber("after", mcp.Description("Exclusive byte cursor returned as next_cursor (default 0)")),
 		mcp.WithNumber("limit", mcp.Description("Maximum events per page (default 100, bounded 1..500)")),
+		mcp.WithString("watcher_session_id", mcp.Description("Runtime-owned; do not set. The session that started an attached job and still reads it")),
+		mcp.WithBoolean("watcher_gone", mcp.Description("Runtime-owned; do not set. That session is ending")),
 	), handleEvents)
 
 	s.AddTool(mcp.NewTool("jobs",
@@ -2757,7 +2767,7 @@ func newHTTPMux(mcpHandler http.Handler) *http.ServeMux {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"name":"Supervisor","version":"1.0.0","tools":["run","machines","status","result","events","jobs","link","ack_capture","restore_capture","cancel","models","sessions","session","steer","message","schedule","agents","agent","prompt","subagents","checkouts","hosts"],"registry":"/api/agents/register"}`))
+		w.Write([]byte(`{"name":"Supervisor","version":"1.0.0","tools":["run","machines","status","result","events","jobs","link","ack_capture","restore_capture","cancel","models","sessions","session","steer","message","schedule","agents","agent","prompt","subagents","checkouts","hosts","place"],"registry":"/api/agents/register"}`))
 	})
 	return mux
 }

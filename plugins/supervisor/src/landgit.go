@@ -960,6 +960,10 @@ func refreshIndex(ctx context.Context, worktree string) error {
 // moveGit runs a git command of a move in a process group of its own, so that what kills the hub's
 // does not cut it off halfway. Its messages go to a file: a pipe to a dead hub would kill it.
 func moveGit(ctx context.Context, dir string, args ...string) error {
+	return moveGitEnv(ctx, dir, nil, args...)
+}
+
+func moveGitEnv(ctx context.Context, dir string, env []string, args ...string) error {
 	said, err := os.CreateTemp("", "omp-land-git-*")
 	if err != nil {
 		return err
@@ -977,6 +981,7 @@ func moveGit(ctx context.Context, dir string, args ...string) error {
 		}
 	}
 	cmd.Env = append(cmd.Env, "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "SSH_ASKPASS_REQUIRE=never")
+	cmd.Env = append(cmd.Env, env...)
 	cmd.Stderr = said
 	detachFromTerminal(cmd)
 	endGently(cmd)

@@ -13,7 +13,7 @@ import (
 // repairHook makes the stand-in omp run ~/repair.sh in its checkout when it is asked to repair, or
 // resumed. The script's exit code says how the turn ends: 9 never, 8 by the cost limit, 7 by an error.
 const repairHook = `streaming = true;
-  if (text.includes("could not be landed") || text.includes("you have been resumed")) {
+  if (text.includes("could not be landed") || text.includes("could not be applied") || text.includes("you have been resumed")) {
     const run = require("child_process").spawnSync("sh", [path.join(os.homedir(), "repair.sh")], { stdio: "ignore" });
     const report = path.join(os.homedir(), "report.txt");
     const said = fs.existsSync(report) ? fs.readFileSync(report, "utf8") : "";

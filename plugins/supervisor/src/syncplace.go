@@ -42,6 +42,7 @@ type placer struct {
 	hellos   map[string]knownHello
 	sampled  map[string]*remoteMachine
 	busy     map[string]bool
+	offered  map[string]offeredSlot
 	until    time.Time
 	sampling bool
 }
@@ -71,9 +72,13 @@ func (s *JobStore) stopPlacement() {
 // runningAgents counts every job with its running subagents. A job that has ended is listed with
 // none, which ends the reservation that became it.
 func (s *JobStore) runningAgents() runningAgents {
+	reported := reportedSubagents()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	agents := runningAgents{}
+	if len(reported) > 0 {
+		agents[localMachineName()] = reported
+	}
 	for id, j := range s.jobs {
 		j.mu.RLock()
 		machine, n := j.Machine, 0

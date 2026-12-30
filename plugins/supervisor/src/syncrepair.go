@@ -37,6 +37,8 @@ type repairFailure struct {
 	conflicts bool
 	// markerless are conflicted files that hold one side and no markers.
 	markerless []string
+	// folder says tip is a snapshot of the caller's folder, which an apply writes into.
+	folder bool
 }
 
 // undecidedFiles is replaced, never changed, as the record that holds it is.
@@ -241,15 +243,24 @@ func conflictFailure(ctx context.Context, root, branch, tip, tree string, confli
 
 func repairPrompt(branch, check string, f *repairFailure, try, of int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Your work could not be landed on %s: %s\n\n", branch, f.detail)
+	if f.folder {
+		branch = applyFolder
+		fmt.Fprintf(&b, "Your work could not be applied to the folder you were started from: %s\n\n", f.detail)
+	} else {
+		fmt.Fprintf(&b, "Your work could not be landed on %s: %s\n\n", branch, f.detail)
+	}
 	if !f.conflicts && check != "" {
 		fmt.Fprintf(&b, "The check is this command:\n%s\n\n", check)
 	}
-	fmt.Fprintf(&b, "The files in this checkout have changed. It is now on a commit that has the tip of %s, with what was committed there since you started, merged with your change", branch)
+	has, edits := fmt.Sprintf("the tip of %s, with what was committed there since you started,", branch), "Uncommitted edits the user had when you started are not there"
+	if f.folder {
+		has, edits = "the files of the folder you were started from as they are now,", "Uncommitted edits there are included"
+	}
+	fmt.Fprintf(&b, "The files in this checkout have changed. It is now on a commit that has %s merged with your change", has)
 	if f.conflicts {
 		b.WriteString(", conflicts included")
 	}
-	b.WriteString(". Your earlier commits are in its history. Uncommitted edits the user had when you started are not there, and ignored files are as you left them.\n\nFix only your own change, so that it ")
+	fmt.Fprintf(&b, ". Your earlier commits are in its history. %s, and ignored files are as you left them.\n\nFix only your own change, so that it ", edits)
 	if f.conflicts {
 		b.WriteString("merges with these files. Resolve every conflict marker.")
 		if len(f.markerless) > 0 {
