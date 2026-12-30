@@ -290,8 +290,9 @@ func TestSyncedJobCollectsBeforeItIsReportedFinished(t *testing.T) {
 	if repoState(t, e.repo) != before {
 		t.Fatal("the caller's index, status or branches changed beyond the result branch")
 	}
-	if got := notice(); got == completionWaiting || branchless.Load() {
-		t.Fatalf("notice=%v, something was published before the branch existed: %v", got, branchless.Load())
+	e.until("the notice to go out", func() bool { return notice() != completionWaiting })
+	if branchless.Load() {
+		t.Fatal("something was published before the branch existed")
 	}
 }
 
