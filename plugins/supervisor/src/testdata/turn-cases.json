@@ -1,0 +1,324 @@
+[
+	{
+		"name": "a task",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"}
+			]}
+		],
+		"report": "task report", "added": "", "added_turn": false
+	},
+	{
+		"name": "a prompt while the task runs",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "do more"},
+				{"assistant": "steered"}
+			]}
+		],
+		"report": "steered", "added": "", "added_turn": false
+	},
+	{
+		"name": "two answers to one prompt",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"assistant": "finished the task"}
+			]}
+		],
+		"report": "finished the task", "added": "", "added_turn": false
+	},
+	{
+		"name": "a prompt, then a job's message, before one reply",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "do more"},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"},
+				{"assistant": "both"}
+			]}
+		],
+		"report": "both", "added": "", "added_turn": false
+	},
+	{
+		"name": "a job's message, then a prompt, before one reply",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"},
+				{"user": "do more"},
+				{"assistant": "both"}
+			]}
+		],
+		"report": "both", "added": "", "added_turn": false
+	},
+	{
+		"name": "a message of another job",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"},
+				{"assistant": "noted"}
+			]}
+		],
+		"report": "task report", "added": "noted", "added_turn": true
+	},
+	{
+		"name": "a message of another job without a reply yet",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"}
+			]}
+		],
+		"report": "task report", "added": "", "added_turn": true
+	},
+	{
+		"name": "a notice of the hub",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "[Team message tm_2 from the Supervisor hub. Not written by the user. two has finished.]"},
+				{"assistant": "noted"}
+			]}
+		],
+		"report": "task report", "added": "noted", "added_turn": true
+	},
+	{
+		"name": "a late answer the hub passes on",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "[Team message tm_3 from the Supervisor hub. Not written by the user. You had stopped waiting for question q_1.]\nyes"},
+				{"assistant": "noted"}
+			]}
+		],
+		"report": "task report", "added": "noted", "added_turn": true
+	},
+	{
+		"name": "two messages, each with a reply",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"},
+				{"assistant": "one"},
+				{"user": "[Team message tm_2 from the Supervisor hub. Not written by the user. two has finished.]"},
+				{"assistant": "two"}
+			]}
+		],
+		"report": "task report", "added": "two", "added_turn": true
+	},
+	{
+		"name": "a late message of the starting session",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "[Team message tm_4 from the session that started you, sent while you could not take it.]\nalso this"},
+				{"assistant": "did it"}
+			]}
+		],
+		"report": "did it", "added": "", "added_turn": false
+	},
+	{
+		"name": "a prompt after an addition",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"},
+				{"assistant": "noted"},
+				{"user": "do more"},
+				{"assistant": "steered"}
+			]}
+		],
+		"report": "steered", "added": "noted", "added_turn": false
+	},
+	{
+		"name": "a prompt that quotes a message's header further down",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "What is this?\n[Team message tm_2 from the Supervisor hub. Not written by the user. two has finished.]"},
+				{"assistant": "a notice"}
+			]}
+		],
+		"report": "a notice", "added": "", "added_turn": false
+	},
+	{
+		"name": "an empty reply",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "do more"},
+				{"assistant": ""}
+			]}
+		],
+		"report": "task report", "added": "", "added_turn": false
+	},
+	{
+		"name": "an end that alone holds the reply",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"end": [{"user": "the task"}, {"assistant": "task report"}]}
+			]}
+		],
+		"report": "task report", "added": "", "added_turn": false
+	},
+	{
+		"name": "an end that repeats the task's text after an addition",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"},
+				{"assistant": "noted"},
+				{"end": [{"assistant": "task report"}]}
+			]}
+		],
+		"report": "task report", "added": "noted", "added_turn": true
+	},
+	{
+		"name": "a resumed turn of the task",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "do more"}
+			]},
+			{"steps": [
+				{"user": "go on"},
+				{"assistant": "resumed"}
+			]}
+		],
+		"report": "resumed", "added": "", "added_turn": false
+	},
+	{
+		"name": "a resumed addition",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"}
+			]},
+			{"steps": [
+				{"user": "go on"},
+				{"assistant": "finished"}
+			]}
+		],
+		"report": "task report", "added": "finished", "added_turn": true
+	},
+	{
+		"name": "a prompt after a resumed addition",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"}
+			]},
+			{"steps": [
+				{"user": "go on"},
+				{"assistant": "finished"},
+				{"user": "do more"},
+				{"assistant": "steered"}
+			]}
+		],
+		"report": "steered", "added": "finished", "added_turn": false
+	},
+	{
+		"name": "a prompt that joins a resumed addition before its reply",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"}
+			]},
+			{"steps": [
+				{"user": "go on"},
+				{"user": "do more"},
+				{"assistant": "both"}
+			]}
+		],
+		"report": "both", "added": "", "added_turn": false
+	},
+	{
+		"name": "a job's message that joins a resumed turn of the task",
+		"launches": [
+			{"steps": [
+				{"user": "the task"},
+				{"assistant": "task report"}
+			]},
+			{"steps": [
+				{"user": "go on"},
+				{"user": "[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"},
+				{"assistant": "both"}
+			]}
+		],
+		"report": "both", "added": "", "added_turn": false
+	},
+	{
+		"name": "a prompt omp has answered but not stored",
+		"launches": [
+			{"prompt": "the task", "steps": [
+				{"accepted": true},
+				{"user": "another message"}
+			]}
+		],
+		"report": "", "added": "", "added_turn": false, "prompt_taken": false
+	},
+	{
+		"name": "a prompt omp has stored",
+		"launches": [
+			{"prompt": "the task", "steps": [
+				{"accepted": true},
+				{"user": "the task"}
+			]}
+		],
+		"report": "", "added": "", "added_turn": false, "prompt_taken": true
+	},
+	{
+		"name": "a stored prompt with text around it",
+		"launches": [
+			{"prompt": "the task", "steps": [
+				{"accepted": true},
+				{"user": "Read this first.\n\nthe task\n"}
+			]}
+		],
+		"report": "", "added": "", "added_turn": false, "prompt_taken": true
+	},
+	{
+		"name": "a reply before omp has answered the prompt",
+		"launches": [
+			{"prompt": "the task", "steps": [
+				{"assistant": "early"},
+				{"accepted": true}
+			]}
+		],
+		"report": "early", "added": "", "added_turn": false, "prompt_taken": false
+	},
+	{
+		"name": "a reply to a prompt omp has reworded",
+		"launches": [
+			{"prompt": "the task", "steps": [
+				{"accepted": true},
+				{"user": "other words"},
+				{"assistant": "a reply"}
+			]}
+		],
+		"report": "a reply", "added": "", "added_turn": false, "prompt_taken": true
+	}
+]

@@ -246,52 +246,6 @@ test("a cost refusal and a move of the session are recorded", async () => {
 	expect(await host.op({ op: "job_state" })).toMatchObject({ state: "finished", code: "cost_cap", forked: "session-persistence warning" });
 });
 
-test("the record holds the task's report and what was added to it apart, by the kind of each turn", async () => {
-	const host = newHost();
-	const run = host.launch();
-	await host.started();
-	const user = (text: string) => ({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
-	const sibling = user('[Team message tm_1 from job sub_2 ("b"). Written by an agent, not by the user.]\n> hi');
-	const notice = user("[Team message tm_2 from the Supervisor hub. Not written by the user. two has finished.]");
-	const late = user("[Team message tm_3 from the Supervisor hub. Not written by the user. You had stopped waiting for question q_1.]\nyes");
-	const kept = user("[Team message tm_4 from the session that started you, sent while you could not take it.]\nalso this");
-	const turn = async (frames: unknown[], report: string, added: string) => {
-		run.send({ type: "emit", frames: [{ type: "agent_start" }, ...frames, { type: "agent_end", messages: [] }] });
-		await until(`${report} / ${added}`, async () => {
-			const state = await host.record();
-			return state.report === report && (state.added ?? "") === added;
-		});
-	};
-	await turn([user("the task"), message("task report")], "task report", "");
-	await turn([user("do more"), message("steered")], "steered", "");
-	await turn([user("and this"), sibling, message("both")], "both", "");
-	await turn([sibling, message("x".repeat(900))], "both", "x".repeat(900));
-	await turn([notice, message("noted")], "both", "noted");
-	await turn([late, message("late")], "both", "late");
-	await turn([kept, message("kept")], "kept", "late");
-	// A turn that both the starting session and a sibling spoke into answers the task.
-	await turn([kept, sibling, message("both done")], "both done", "late");
-	expect((await host.record()).added_turn).toBe(false);
-});
-
-test("a launch that resumes an added turn adds what it says", async () => {
-	const host = newHost();
-	const run = host.launch({ job_id: "job1", hub_id: "hub", added_turn: true });
-	await host.started();
-	run.send({
-		type: "emit",
-		frames: [
-			{ type: "agent_start" },
-			{ type: "message_end", message: { role: "user", content: "Go on where you were cut off." } },
-			message("finished"),
-			{ type: "agent_end", messages: [] },
-		],
-	});
-	await until("the addition", async () => (await host.record()).added === "finished");
-	expect((await host.record()).report ?? "").toBe("");
-	expect((await host.record()).added_turn).toBe(true);
-});
-
 test("the record holds what was said before a turn of the other kind, also when that turn never ends", async () => {
 	const host = newHost();
 	const run = host.launch();
@@ -307,19 +261,6 @@ test("the record holds what was said before a turn of the other kind, also when 
 	expect((await host.record()).added).toBe("noted");
 });
 
-test("a prompt counts as taken when its message passes, not when omp answers it", async () => {
-	const host = newHost();
-	const run = host.launch();
-	await host.started();
-	run.send({ type: "prompt", id: "sup-1", message: "the task" });
-	const user = (text: string) => ({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
-	run.send({ type: "emit", frames: [{ type: "response", id: "sup-1", command: "prompt", success: true }, user("another message")] });
-	await until("the answer", async () => (await host.record()).prompt_accepted === true);
-	expect((await host.record()).prompt_taken).toBeFalsy();
-	run.send({ type: "emit", frames: [user("the task")] });
-	await until("the message", async () => (await host.record()).prompt_taken === true);
-});
-
 test("half a text said while omp is being stopped is not recorded", async () => {
 	const host = newHost();
 	const run = host.launch();
@@ -332,16 +273,4 @@ test("half a text said while omp is being stopped is not recorded", async () => 
 	run.child.stdin.end();
 	await run.done;
 	expect((await host.record()).report).toBe("a whole sentence");
-});
-
-test("a reply after omp's answer says the prompt is taken, also when its text was changed", async () => {
-	const host = newHost();
-	const run = host.launch();
-	await host.started();
-	run.send({ type: "prompt", id: "sup-1", message: "the task" });
-	run.send({ type: "emit", frames: [message("before the answer"), { type: "response", id: "sup-1", command: "prompt", success: true }] });
-	await until("the answer", async () => (await host.record()).prompt_accepted === true);
-	expect((await host.record()).prompt_taken).toBeFalsy();
-	run.send({ type: "emit", frames: [{ type: "message_end", message: { role: "user", content: "another wording entirely" } }, message("a reply")] });
-	await until("the reply", async () => (await host.record()).prompt_taken === true);
 });

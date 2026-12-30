@@ -475,12 +475,81 @@ func resultOf(t *testing.T, job *Job) map[string]any {
 // below is a report with what was said beside the task under it.
 func below(report, added string) string { return report + "\n\n" + teamAddedLine + "\n" + added }
 
-// The frames omp sends say whose turn each answer belongs to.
+// The launcher keeps the same record for a hub that is away, and client/omp-rpc-host-turns.test.ts runs it on the same
+// cases.
+func TestSharedTurnCases(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "turn-cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type step struct {
+		User, Assistant *string
+		Accepted        bool
+		End             []step
+	}
+	var cases []struct {
+		Name     string
+		Launches []struct {
+			Prompt string
+			Steps  []step
+		}
+		Report, Added string
+		AddedTurn     bool  `json:"added_turn"`
+		PromptTaken   *bool `json:"prompt_taken"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) == 0 {
+		t.Fatal("no cases")
+	}
+	message := func(s step) rpcFrame {
+		if s.User != nil {
+			return teamTestFrame("user", *s.User)
+		}
+		return teamTestFrame("assistant", *s.Assistant)
+	}
+	newTestStores(t)
+	for i, row := range cases {
+		t.Run(row.Name, func(t *testing.T) {
+			job := &Job{ID: fmt.Sprintf("sub_turn_%d", i), Steerable: true, Status: "running", Sync: &jobSync{}}
+			globalStore.add(job)
+			for _, launch := range row.Launches {
+				job.Sync.Unsent = launch.Prompt
+				child := &rpcChild{job: job, resumingAdded: job.TurnAdded, initialPrompt: launch.Prompt, initialPromptID: "p"}
+				for _, next := range launch.Steps {
+					switch {
+					case next.Accepted:
+						yes := true
+						child.handleFrame(rpcFrame{Type: "response", ID: "p", Command: "prompt", Success: &yes})
+					case next.End != nil:
+						end := rpcFrame{Type: "agent_end"}
+						for _, said := range next.End {
+							var m rpcMessage
+							if err := json.Unmarshal(message(said).Message, &m); err != nil {
+								t.Fatal(err)
+							}
+							end.Messages = append(end.Messages, m)
+						}
+						child.handleFrame(end)
+					default:
+						child.handleFrame(message(next))
+					}
+				}
+			}
+			if job.Report != row.Report || job.Added != row.Added || job.TurnAdded != row.AddedTurn {
+				t.Errorf("report = %q, added = %q, added turn = %v", job.Report, job.Added, job.TurnAdded)
+			}
+			if row.PromptTaken != nil && (job.Sync.Unsent == "") != *row.PromptTaken {
+				t.Errorf("unsent = %q", job.Sync.Unsent)
+			}
+		})
+	}
+}
+
+// What the shared cases leave out: the result a caller sees, and turns only the hub knows of.
 func TestTeamEveryKindOfTurnKeepsTheReport(t *testing.T) {
 	sibling := teamHeader + "tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"
-	notice := teamHeader + "tm_2 from the Supervisor hub. Not written by the user. two has finished.]"
-	kept := teamHeader + "tm_5" + teamFromParent + ", sent while you could not take it.]\nalso this"
-	resume := syncPromptPrefix + "\n\n" + syncResumePrompt
 	long := strings.TrimSpace(strings.Repeat("added at length ", 100))
 	type step struct{ role, text string }
 	user := func(text string) step { return step{"user", text} }
@@ -510,18 +579,8 @@ func TestTeamEveryKindOfTurnKeepsTheReport(t *testing.T) {
 		want  string
 		check func(*testing.T, *Job)
 	}{
-		"task":                     {want: "task report"},
-		"steer":                    {steps: []step{user("do more"), said("steered")}, want: "steered"},
-		"joint delivery":           {steps: []step{user("do more"), user(sibling), said("both")}, want: "both"},
-		"sibling, then parent":     {steps: []step{user(sibling), user("do more"), said("both")}, want: "both"},
-		"answer in time":           {steps: []step{said("finished the task")}, want: "finished the task"},
 		"sibling message":          {steps: []step{user(sibling), said(long)}, want: below("task report", long)},
-		"kept parent note":         {steps: []step{user(kept), said("did it")}, want: "did it"},
-		"two added turns":          {steps: []step{user(sibling), said("one"), user(notice), said("two")}, want: below("task report", "two")},
-		"resume of a task turn":    {steps: []step{user("do more"), launch, user(resume), said("resumed")}, want: "resumed"},
-		"resume of an added turn":  {steps: []step{user(sibling), launch, user(resume), said("finished")}, want: below("task report", "finished")},
 		"quota resume of an added": {steps: []step{user(sibling), launch, user(quotaResumePrompt), said("finished")}, want: below("task report", "finished")},
-		"sibling joins a resume":   {steps: []step{user("do more"), said("steered"), launch, user(resume), user(sibling), said("both")}, want: "both"},
 		"quota resume of a task":   {steps: []step{launch, user(quotaResumePrompt), said("finished")}, want: "finished"},
 		"repair after an added":    {steps: []step{user(sibling), said("aside"), user("The work does not apply. Repair it."), said("repaired")}, want: below("repaired", "aside")},
 		"repair cut off early":     {steps: []step{user(sibling), said("aside"), repair, said("KEEP AS GIVEN: a.txt")}, want: below("KEEP AS GIVEN: a.txt", "aside")},
