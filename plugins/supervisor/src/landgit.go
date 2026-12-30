@@ -101,8 +101,7 @@ func (e *landStepError) Error() string {
 
 func (e *landStepError) Unwrap() error { return e.Err }
 
-// mergeFrame applies what changed from frameBase to result onto tip. With
-// conflicts the returned tree holds the conflict markers.
+// With conflicts the returned tree holds the conflict markers.
 func mergeFrame(ctx context.Context, root, frameBase, tip, result string) (string, []landConflict, error) {
 	var out strings.Builder
 	err := runGit(ctx, root, nil, nil, &out, "merge-tree", "--write-tree", "-z", "--name-only", "--merge-base="+frameBase, tip, result)
@@ -242,8 +241,7 @@ func sameFile(a, b string) bool {
 	return errX == nil && errY == nil && os.SameFile(x, y)
 }
 
-// refuseRebasing looks in every worktree's git dir: a rebase detaches HEAD, so
-// no worktree lists the branch it will overwrite when it ends.
+// A rebase detaches HEAD, so no worktree lists the branch it will overwrite when it ends.
 func refuseRebasing(common, ref string) error {
 	dirs := []string{common}
 	entries, err := os.ReadDir(filepath.Join(common, "worktrees"))
@@ -298,8 +296,7 @@ func splitNUL(s string) []string {
 	return strings.Split(s, "\x00")
 }
 
-// dirtyOverlap returns the changedPaths that the landing could not write in the
-// branch's worktree without losing something git has no commit of.
+// A landing must not write over anything git has no commit of.
 func dirtyOverlap(ctx context.Context, t *target, changedPaths []string) ([]string, error) {
 	if t.Worktree == "" || len(changedPaths) == 0 {
 		return nil, nil
@@ -342,7 +339,7 @@ func dirtyOverlap(ctx context.Context, t *target, changedPaths []string) ([]stri
 	return slices.Compact(overlap), nil
 }
 
-// untrackedInTheWay finds what status leaves out: ignored files.
+// status leaves out ignored files.
 func untrackedInTheWay(worktree, path string, tracked map[string]bool, fold func(string) string) (bool, error) {
 	full := func(p string) string { return filepath.Join(worktree, filepath.FromSlash(p)) }
 	for i := range len(path) {
@@ -393,8 +390,7 @@ func untrackedInTheWay(worktree, path string, tracked map[string]bool, fold func
 	return found, err
 }
 
-// commitLanding makes the landing's commit in a worktree of its own, so that the
-// user's hooks see the change as staged. No branch moves.
+// The commit is made in a worktree of its own, so that the user's hooks see the change as staged.
 func commitLanding(ctx context.Context, o landOptions) (string, error) {
 	parentTree, err := gitOutput(ctx, o.Root, nil, "rev-parse", o.Parent+"^{tree}")
 	if err != nil {
@@ -544,9 +540,7 @@ func runLandHooks(ctx context.Context, o landOptions, tree, gitDir, msgFile stri
 	return nil
 }
 
-// landHooksFolder answers two questions. Do the merged files hold the hooks folder? Then that is
-// used, which the job must not have changed. Else it is the folder git takes for a commit of the
-// user's in the job's worktree, or in the main one once that is gone.
+// Hooks inside the merged files are used as merged, and the job must not have changed them.
 func landHooksFolder(ctx context.Context, o landOptions, tree string) (string, error) {
 	top, err := gitOutput(ctx, o.Root, nil, "rev-parse", "--show-toplevel")
 	gone := err != nil
@@ -600,8 +594,6 @@ func isDir(path string) bool {
 	return err == nil && info.IsDir()
 }
 
-// inWorktree returns path relative to the worktree of the repository it is in, or "" when it is in
-// none or in the git dir.
 func inWorktree(ctx context.Context, root, path string) (string, error) {
 	list, err := gitOutput(ctx, root, nil, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
@@ -642,8 +634,6 @@ func inWorktree(ctx context.Context, root, path string) (string, error) {
 	return found, nil
 }
 
-// changedHook returns a changed path that is part of the hooks folder, or of what a hook in it
-// links to inside the repository.
 func changedHook(tree, hooks string, changed []string) string {
 	var parts []string
 	for _, name := range []string{"", "pre-commit", "prepare-commit-msg", "commit-msg"} {
@@ -664,7 +654,6 @@ func changedHook(tree, hooks string, changed []string) string {
 	return ""
 }
 
-// linkedPaths lists the symlinks on the way to rel and where it ends, as far as that is inside tree.
 func linkedPaths(tree, rel string) []string {
 	var paths []string
 	todo := strings.Split(rel, "/")
@@ -707,8 +696,6 @@ func landFailure(parent, limited context.Context, step string, limit time.Durati
 	return failure
 }
 
-// runUserGit runs git as the user would, hooks and signing program included,
-// but with no terminal. The whole process group ends with ctx.
 func runUserGit(ctx context.Context, dir string, drop, env []string, stdout, stderr io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
@@ -735,15 +722,12 @@ func gitOutputUser(ctx context.Context, dir string, args ...string) (string, err
 // landStep is where a test stands, or dies, between the steps of a move.
 var landStep = func(string) {}
 
-// landTakenError says a commit made during the move took the landing's files in.
 type landTakenError struct{ commit string }
 
 func (e *landTakenError) Error() string {
 	return "the commit " + e.commit + " took the landing in"
 }
 
-// tookIn returns the branch's tip when it moved on from tip to a commit that holds each of paths as
-// commit does, else "".
 func tookIn(ctx context.Context, root, branch, tip, commit string, paths []string) (string, error) {
 	now, err := gitCommit(ctx, root, "refs/heads/"+branch)
 	if err != nil || now == "" || now == tip {
@@ -768,8 +752,7 @@ func tookIn(ctx context.Context, root, branch, tip, commit string, paths []strin
 
 var errLandHeadMoved = errors.New("the branch was checked out or switched away from during the landing")
 
-// landPartialError is a move that left files of the landing in a worktree. It is never tried again,
-// and its message ends with the commands that finish and undo it.
+// A partial landing is never tried again.
 type landPartialError struct{ message string }
 
 func (e *landPartialError) Error() string { return e.message }
@@ -830,9 +813,6 @@ func onBranch(ctx context.Context, worktree, branch string) (bool, error) {
 	return head == "refs/heads/"+branch, nil
 }
 
-// moveCheckedOut takes the worktree's files from the tip to the commit as `git merge --ff-only`
-// does, then moves the ref. Where HEAD changed in between, or the ref cannot move, it takes the
-// files back.
 func moveCheckedOut(ctx context.Context, t *target, commit string) error {
 	wt := t.Worktree
 	if on, err := onBranch(ctx, wt, t.Branch); err != nil {
@@ -873,7 +853,6 @@ func moveCheckedOut(ctx context.Context, t *target, commit string) error {
 	if err == nil {
 		return nil
 	}
-	// Also after a move that ran out of time.
 	back, cancel := context.WithTimeout(context.WithoutCancel(ctx), landMoveLimit)
 	defer cancel()
 	// Back to what HEAD is by now, not to the old tip: a two-way merge keeps the files that a commit
@@ -939,7 +918,6 @@ func indexLock(ctx context.Context, worktree string) (string, error) {
 	return gitOutput(ctx, worktree, nil, "rev-parse", "--path-format=absolute", "--git-path", "index.lock")
 }
 
-// partialMove says what is left in the worktree and how to finish or undo it by hand.
 func partialMove(ctx context.Context, t *target, commit string, paths []string, cause error) error {
 	wt := quoteShell(t.Worktree)
 	var b strings.Builder
@@ -966,7 +944,6 @@ func partialMove(ctx context.Context, t *target, commit string, paths []string, 
 	return &landPartialError{b.String()}
 }
 
-// indexHolds reports whether the worktree's index has each of paths as commit does.
 func indexHolds(ctx context.Context, worktree string, env []string, commit string, paths []string) (bool, error) {
 	out, err := gitOutput(ctx, worktree, env, "diff-index", "--cached", "--name-only", "-z", "--no-renames", commit)
 	if err != nil {
@@ -979,8 +956,7 @@ func indexHolds(ctx context.Context, worktree string, env []string, commit strin
 	return !slices.ContainsFunc(paths, func(p string) bool { return differs[p] }), nil
 }
 
-// finishMove takes up a move of the branch to commit that a restart cut off in worktree. moved says
-// the branch holds the commit. Otherwise, without an error, nothing was written and the landing can
+// moved says the branch holds the commit. Otherwise, without an error, nothing was written and the landing can
 // start again.
 func finishMove(ctx context.Context, root, branch, commit, worktree string) (moved bool, err error) {
 	if moved, err = landedOn(root, branch, commit); moved || err != nil || worktree == "" {
@@ -1053,8 +1029,7 @@ type landMarker struct {
 	Repo string `json:"repo"` // git common dir
 }
 
-// cleanLandingWorktrees removes what an interrupted landing left in dir. Only
-// folders with a marker are touched, and no landing may be running.
+// Only folders with a marker are touched. No landing may be running.
 func cleanLandingWorktrees(ctx context.Context, dir string) error {
 	dir, err := filepath.EvalSymlinks(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1116,21 +1091,17 @@ func removeLandFolder(ctx context.Context, common, folder string) error {
 	return os.RemoveAll(folder)
 }
 
-// The waits of a write into a folder.
 const (
-	// landRetryDelay is the pause between two tries of a move.
-	landRetryDelay = 200 * time.Millisecond
-	// landRecoverWait is how long a restart waits for the git of a move to let go of the index.
+	landRetryDelay  = 200 * time.Millisecond
 	landRecoverWait = 2 * time.Minute
 )
 
 var (
-	// landMoveLimit only ends a move that hangs; a cancel does not interrupt it.
+	// Only ends a move that hangs; a cancel does not interrupt it.
 	landMoveLimit = 30 * time.Minute
 )
 
-// awaitGit waits for the git of a write that a restart cut off, which outlives the hub and holds
-// lock while it writes. running says whether it still does.
+// The git of a write that a restart cut off outlives the hub and holds lock while it writes.
 func awaitGit(lock string) (running func() bool) {
 	running = func() bool { _, err := os.Lstat(lock); return err == nil }
 	for deadline := time.Now().Add(landRecoverWait); running() && time.Now().Before(deadline); {
@@ -1139,24 +1110,19 @@ func awaitGit(lock string) (running func() bool) {
 	return running
 }
 
-// readTree takes the index env names, and the folder's files, from one commit to another.
 func readTree(ctx context.Context, folder string, env []string, from, to string) error {
 	return moveGit(ctx, folder, env, "read-tree", "-m", "-u", "--no-recurse-submodules", from, to)
 }
 
-// failedWrite looks at what a readTree from before to after that failed with cause left. A refusal
-// comes before git writes anything; another failure may not. partial says something may have been
-// written, and err then holds why it could not be told too.
+// A refusal comes before git writes anything; another failure may not.
 func failedWrite(ctx context.Context, folder, before, after string, paths []string, cause error) (written []string, partial bool, err error) {
 	written, _, readErr := sortWritten(ctx, folder, before, after, paths, gitKilled(cause))
 	return written, readErr != nil || len(written) > 0, errors.Join(cause, readErr)
 }
 
-// gitKilled reports whether git was cut off, which may leave a file half written. A refusal is an
-// exit of its own.
+// git refuses with exit 128; a git that was cut off may leave a file half written.
 func gitKilled(err error) bool { return gitExitCode(err) != 128 }
 
-// folderDiffers returns those of paths that the folder does not hold as rev has them.
 func folderDiffers(ctx context.Context, root, rev string, paths []string) ([]string, error) {
 	tmp, err := os.MkdirTemp("", "omp-apply-index-")
 	if err != nil {
@@ -1220,10 +1186,8 @@ func fileAt(root, path string) fs.FileInfo {
 	return info
 }
 
-// sortWritten sorts the paths that a write from before to after was to change: each is as before, as
-// after, or neither. written are those a write reached: as after, or removed on the way to it, since
-// git unlinks a file before it writes it. After a git that was killed, every path that is not as
-// before counts. Anything else is the user's. behind are those not yet as after.
+// git unlinks a file before it writes it, so a removed file counts as reached. After a killed git every path that
+// is not as before counts. Anything else is the user's.
 func sortWritten(ctx context.Context, root, before, after string, paths []string, killed bool) (written, behind []string, err error) {
 	old, err := folderDiffers(ctx, root, before, paths)
 	if err != nil {
@@ -1249,8 +1213,6 @@ func sortWritten(ctx context.Context, root, before, after string, paths []string
 	return written, behind, nil
 }
 
-// quoteShell quotes a word for the shell of the hub's machine, where the commands of a half written
-// folder are run.
 func quoteShell(word string) string {
 	if runtime.GOOS == "windows" {
 		return `"` + word + `"`
@@ -1258,8 +1220,6 @@ func quoteShell(word string) string {
 	return shellQuote(word)
 }
 
-// ignoredInTheWay returns those of paths where the folder has something the index that env names
-// does not hold.
 func ignoredInTheWay(ctx context.Context, root string, env, paths []string) ([]string, error) {
 	listing, err := gitOutput(ctx, root, env, "ls-files", "-s", "-z")
 	if err != nil {
@@ -1292,7 +1252,6 @@ func ignoredInTheWay(ctx context.Context, root string, env, paths []string) ([]s
 	return found, nil
 }
 
-// landedOn reports whether the branch holds commit, with time of its own.
 func landedOn(root, branch, commit string) (on bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), landCleanupLimit)
 	defer cancel()

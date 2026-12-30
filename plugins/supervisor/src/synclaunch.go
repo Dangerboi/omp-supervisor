@@ -106,22 +106,19 @@ type preparedLaunch struct {
 	snap           *repoSnapshot
 	machine        string
 	hello          *hostHello
-	// placement is how "auto" chose the host, and slot the place it reserved there.
-	placement *placement
-	slot      *reservation
-	// down lists the hosts that did not answer, and held is set when the job waits for one.
-	down          []hostDownInfo
-	held          *heldLaunch
-	access        *modelAccess
-	lease         *gatewayLease
-	modelWarnings []string
+	placement      *placement
+	slot           *reservation
+	down           []hostDownInfo
+	held           *heldLaunch
+	access         *modelAccess
+	lease          *gatewayLease
+	modelWarnings  []string
 	// started says that the job exists, or a held one has been taken up: the launch limit is over,
 	// and the lease is the job's.
 	started bool
 }
 
-// openLaunch is the start of every synced launch: the folder, the limit, and the repository, which
-// only the user's private entry turns on. Nothing is read or asked before it does.
+// Only the user's private entry turns a repository on. Nothing is read or asked before that is checked.
 func openLaunch(spec jobSpec, jobID string) (_ *preparedLaunch, err error) {
 	release := spec.release
 	// A held job takes every step here again, with the snapshot the job has.
@@ -157,7 +154,6 @@ func openLaunch(spec jobSpec, jobID string) (_ *preparedLaunch, err error) {
 	return l, nil
 }
 
-// late says of a launch's error that the limit ran out, if that happened before the job existed.
 func (l *preparedLaunch) late(err error) error {
 	if err != nil && !l.started && l.ctx.Err() != nil {
 		return fmt.Errorf("the launch did not finish within %s, so nothing was started: %w", syncLaunchLimit, err)
@@ -165,7 +161,6 @@ func (l *preparedLaunch) late(err error) error {
 	return err
 }
 
-// done frees what the launch still holds. A job it started is counted by now.
 func (l *preparedLaunch) done() {
 	if l.slot != nil {
 		l.slot.release()
@@ -179,7 +174,7 @@ func (l *preparedLaunch) done() {
 	l.cancel()
 }
 
-// probeNamed asks a named host before anything of the repository is read.
+// Before anything of the repository is read.
 func (s *JobStore) probeNamed(l *preparedLaunch, spec jobSpec, remote *remoteMachine) (err error) {
 	if spec.canAnswer() && s.skips().has(sessionKey(spec.Caller, spec.RootSessionID), spec.Machine) {
 		if spec.release != nil {
@@ -199,8 +194,6 @@ func (s *JobStore) probeNamed(l *preparedLaunch, spec jobSpec, remote *remoteMac
 	return nil
 }
 
-// noteHostDown takes down that a host did not answer this launch, and skips it for the session when
-// the caller skips such hosts.
 func (s *JobStore) noteHostDown(ctx context.Context, spec jobSpec, machine, reason string, target *remoteMachine) hostDownInfo {
 	info := hostDownInfo{Machine: machine, Reason: reason, Via: hostVia(ctx, target)}
 	if spec.HostDown == hostDownSkip {
@@ -212,9 +205,6 @@ func (s *JobStore) noteHostDown(ctx context.Context, spec jobSpec, machine, reas
 	return info
 }
 
-// heldOrRefused is how a launch ends that no host takes now: the job is held for the hosts that could
-// still take it, if the caller asks its user, and else refused, naming what is skipped from now on.
-// auto says that the hub chose among the hosts.
 func heldOrRefused(spec jobSpec, auto bool, could []string, down []hostDownInfo, refusal error) (*heldLaunch, error) {
 	if spec.HostDown == hostDownAsk && len(could) > 0 {
 		return &heldLaunch{Auto: auto, Hosts: could, Down: down}, nil
@@ -234,8 +224,7 @@ func heldOrRefused(spec jobSpec, auto bool, could []string, down []hostDownInfo,
 	return nil, fmt.Errorf("%w. %s is skipped for this session from now on", refusal, skipped[0])
 }
 
-// prepareLaunch completes a launch once its host is known: the model and the snapshot. A named host is
-// asked for the model before the snapshot is taken; "auto" needed the snapshot to choose.
+// A named host is asked for the model before the snapshot is taken; "auto" needed the snapshot to choose.
 func (s *JobStore) prepareLaunch(spec jobSpec, remote *remoteMachine, jobID string, want modelWanted) (_ *preparedLaunch, err error) {
 	l := spec.prepared
 	if l == nil {
@@ -274,13 +263,11 @@ func (s *JobStore) prepareLaunch(spec jobSpec, remote *remoteMachine, jobID stri
 	return l, nil
 }
 
-// startSyncJob takes the snapshot while the caller waits, so it holds the files as they were, records
-// the job and leaves the transfer to a goroutine. decide writes on a job what this launch says of it.
+// The snapshot is taken while the caller waits, so it holds the files as they were; the transfer runs afterwards.
 func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Job), limit time.Duration, want modelWanted) (_ *Job, err error) {
 	store := globalStore
 	reserved := store.takeSlot(spec.Sync.Slot, spec.Machine, job.ID)
 	defer func() {
-		// Also after a job that was kept: it holds the place from store.add on.
 		if reserved != nil && err != nil {
 			reserved.release()
 		}
@@ -414,7 +401,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Jo
 	return job, nil
 }
 
-// reportAccessModel makes a job name the model this machine resolved for it, until omp names its own.
+// Until omp names its own model.
 func (j *Job) reportAccessModel(access *modelAccess) {
 	if access != nil {
 		j.Model = modelBase(access.Model)
@@ -422,8 +409,6 @@ func (j *Job) reportAccessModel(access *modelAccess) {
 	}
 }
 
-// continueSyncLater answers for a continuation at once and starts its omp afterwards. The checkout
-// is already on the host, so the job is preparing until omp gets its launch line.
 func continueSyncLater(spec jobSpec, job *Job, limit time.Duration) (*Job, error) {
 	store := globalStore
 	logFile, err := os.OpenFile(job.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
@@ -454,8 +439,7 @@ func continueSyncLater(spec jobSpec, job *Job, limit time.Duration) (*Job, error
 	return job, nil
 }
 
-// beginLaunch records, right before a launch line is written to an omp of an existing job, what a
-// restart needs to know of it. For a first start it also ends the preparing.
+// Called right before a launch line is written, to record what a restart needs to know of it.
 func (s *JobStore) beginLaunch(attach *workerAttach, launchID, prompt string) error {
 	j := attach.job
 	j.mu.Lock()
@@ -479,7 +463,6 @@ func (s *JobStore) prepareSync(ctx context.Context, j *Job, spec jobSpec, remote
 	s.settlePrepare(j, s.sendAndStart(ctx, j, spec, remote))
 }
 
-// settlePrepare ends a job whose start failed, and drops what one that ended early left behind.
 func (s *JobStore) settlePrepare(j *Job, err error) {
 	j.mu.Lock()
 	// A start that fails as the hub stops, say for its closed gateway, is no failure of the job: the next
@@ -576,8 +559,7 @@ func (s *JobStore) noteSending(j *Job) error {
 	return s.save(j)
 }
 
-// startPrepared starts the first omp of a job, again when the host was away or busy for a moment:
-// the checkout is there and setup has run.
+// The checkout is there and setup has run, so a host that was away or busy is only asked for omp again.
 func (s *JobStore) startPrepared(ctx context.Context, j *Job, spec jobSpec) error {
 	delay := syncRetryDelay
 	for retries := 0; ; retries++ {

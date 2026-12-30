@@ -26,8 +26,7 @@ type rpcChild struct {
 	seq             int
 	initialPromptID string
 	initialPrompt   string
-	// promptAccepted says omp answered the launch's prompt with success.
-	promptAccepted bool
+	promptAccepted  bool
 	// prompted is closed once the initial prompt is on omp's stdin.
 	prompted                          chan struct{}
 	sends                             int
@@ -56,7 +55,6 @@ type rpcChild struct {
 	// terminalSeen is true from a finished turn until the next one starts.
 	terminalSeen bool
 
-	// teamOpened says team messages may be sent; calls are the open host tool calls.
 	teamOpened bool
 	calls      map[string]context.CancelFunc
 	// taskAsked says a prompt that was not a team message of others has had no reply yet.
@@ -187,7 +185,6 @@ type rpcFrame struct {
 	FinalError     string   `json:"finalError"`
 	QuotaResetAtMs *float64 `json:"quotaResetAtMs"`
 
-	// A notice's sender and weight.
 	Source json.RawMessage `json:"source"`
 	Level  json.RawMessage `json:"level"`
 	// ErrorCode is the error.code of a failed prompt_result.
@@ -341,7 +338,6 @@ var (
 	rpcPollInterval = 500 * time.Millisecond
 )
 
-// errAckTimeout marks a command that was written and not answered in time.
 var errAckTimeout = errors.New("timed out waiting for")
 
 func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.ReadCloser, logFile *os.File, prompt string) *rpcChild {
@@ -350,24 +346,22 @@ func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.Re
 	}
 	synced := job.Sync != nil
 	if synced {
-		// The session this omp was asked for; none when omp picks its own.
 		job.Sync.Resume = job.SessionID
 	}
 	c := &rpcChild{
-		stdin:        stdin,
-		pending:      make(map[string]chan rpcFrame),
-		ready:        make(chan struct{}),
-		prompted:     make(chan struct{}),
-		terminal:     make(chan struct{}, 8),
-		job:          job,
-		store:        store,
-		logFile:      logFile,
-		replies:      make(chan []byte, 64),
-		stateRefresh: make(chan struct{}, 1),
-		done:         make(chan struct{}),
-		readDone:     make(chan struct{}),
-		lastActivity: time.Now(),
-		// The launch has decided it: a launch that starts a turn of the task has it false.
+		stdin:         stdin,
+		pending:       make(map[string]chan rpcFrame),
+		ready:         make(chan struct{}),
+		prompted:      make(chan struct{}),
+		terminal:      make(chan struct{}, 8),
+		job:           job,
+		store:         store,
+		logFile:       logFile,
+		replies:       make(chan []byte, 64),
+		stateRefresh:  make(chan struct{}, 1),
+		done:          make(chan struct{}),
+		readDone:      make(chan struct{}),
+		lastActivity:  time.Now(),
 		resumingAdded: job.TurnAdded,
 	}
 	go c.readLoop(stdout)
@@ -1185,8 +1179,7 @@ func (c *rpcChild) forceFinish() {
 	c.close()
 }
 
-// stalled ends the job of an omp that no longer answers. A synced one did not finish its turn, so it
-// is never reported as done.
+// A synced job did not finish its turn, so it is never reported as done.
 func (c *rpcChild) stalled() {
 	c.job.mu.Lock()
 	if c.job.Sync == nil || c.job.agentOverLocked() {
@@ -1624,7 +1617,6 @@ func steerJob(jobID, mode, text string, source *PromptSource, caller callerIdent
 		"session_id": sessionID,
 		"ack":        ack.Command,
 	}
-	// Only extra information, so it gets what is left.
 	if st, err := child.stateWithin(max(time.Until(until), time.Second)); err == nil {
 		resp["streaming"] = st.IsStreaming
 		resp["queued_messages"] = st.QueuedMessageCount

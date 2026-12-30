@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// hostLoad is one measurement of a host, in the shape the launcher answers host_load with.
+// The launcher answers host_load in this shape.
 type hostLoad struct {
 	MemAvailableMB int     `json:"mem_available_mb"`
 	MemTotalMB     int     `json:"mem_total_mb"`
@@ -110,15 +110,12 @@ func (h loadHistory) latest(now time.Time) (hostLoad, bool) {
 	return h[len(h)-1].load, true
 }
 
-// hostLoadFresh is how old a measurement may be and still stand for the machine now.
 const hostLoadFresh = 20 * time.Second
 
 func (h loadHistory) fresh(now time.Time) bool {
 	return len(h) > 0 && now.Sub(h[len(h)-1].at) < hostLoadFresh
 }
 
-// full says why the host's load leaves no room, or "". CPU counts only when it was above the limit
-// for all of the last cpuWindow, with no stretch of that time left unmeasured.
 func (h loadHistory) full(limits hostLimits, now time.Time) string {
 	load, ok := h.latest(now)
 	if !ok {
@@ -141,7 +138,6 @@ func (h loadHistory) full(limits hostLimits, now time.Time) string {
 	return ""
 }
 
-// loadHistories holds the history of every sampled host.
 type loadHistories struct {
 	mu    sync.Mutex
 	now   func() time.Time

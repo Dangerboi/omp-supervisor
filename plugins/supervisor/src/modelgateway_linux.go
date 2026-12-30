@@ -15,10 +15,8 @@ var gatewaySpawner struct {
 	start chan func()
 }
 
-// startGatewayServer starts cmd so that it is signalled when the hub dies.
-// Pdeathsig fires when the starting thread exits, not the process, and Go ends
-// threads of its own accord: every server is started from one locked thread
-// that is never given back.
+// Pdeathsig fires when the starting thread exits, not the process, and Go ends threads of its own accord: every
+// server is started from one locked thread that is never given back.
 func startGatewayServer(cmd *exec.Cmd) error {
 	gatewaySpawner.once.Do(func() {
 		gatewaySpawner.start = make(chan func())

@@ -19,7 +19,6 @@ const (
 	maxSetupRetries    = 3
 	setupTailBytes     = 32 << 10
 
-	// execReplyGrace bounds how much longer than the command's own limit the host may take to answer.
 	execReplyGrace = 2 * time.Minute
 )
 
@@ -27,7 +26,7 @@ var (
 	syncSetupLimit = 30 * time.Minute
 )
 
-// commandQueue counts the setup and check commands of one host; the rest wait in arrival order.
+// The commands over the limit wait in arrival order.
 type commandQueue struct {
 	running, limit int
 	waiting        []chan struct{}
@@ -46,13 +45,10 @@ func (q *commandQueue) grantLocked() {
 	}
 }
 
-// acquireCommandSlot waits for one of the host's command slots. A wait that ctx ends gives its
-// place up.
 func acquireCommandSlot(ctx context.Context, host string, limit int) (release func(), err error) {
 	return reserveCommandSlot(host, limit)(ctx)
 }
 
-// tryCommandSlot takes the one place of a queue when nothing runs or waits in it.
 func tryCommandSlot(host string) (release func(), free bool) {
 	commandQueues.Lock()
 	defer commandQueues.Unlock()
@@ -244,8 +240,7 @@ func runHostCommand(ctx context.Context, jobID string, target *remoteMachine, co
 	}
 }
 
-// runSetup prepares a new checkout before omp starts. A failure ends the job here; an error is
-// returned only for what stopped it from being tried. ctx ends with the job, its deadline included.
+// A failure of the command ends the job here; an error is returned only for what stopped it from being tried.
 func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, hub string) error {
 	j.mu.RLock()
 	machine, logPath := j.Machine, j.LogPath+".stderr"
@@ -287,7 +282,6 @@ func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, 
 	}
 	var why string
 	var unreachable *hostUnreachable
-	// A held job waits for its host again instead of ending.
 	if j.Sync.Held != nil && errors.As(err, &unreachable) {
 		return err
 	}
@@ -311,8 +305,7 @@ func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, 
 	return nil
 }
 
-// setupReport keeps the end of the output, and the whole report within what a result shows by
-// default, which cuts from the end.
+// A result cuts from the end, so the whole report has to fit what a result shows by default.
 func setupReport(head, output string) string {
 	const label = "\n\nLast output:\n"
 	head, _ = headCut(head, defaultMaxChars/2)
@@ -344,8 +337,7 @@ func (spec jobSpec) kept() jobSync {
 // others wait for may be held meanwhile.
 func (st *jobSync) slowStart() bool { return st.Access.throughGateway() || st.Agent != nil }
 
-// addSyncLaunchFields names the checkout on the launch line of a synced job, so the host can keep a
-// record of the run, and hands it the env file.
+// The launcher keeps a record of the run for the named checkout.
 func addSyncLaunchFields(init map[string]any, spec jobSpec) error {
 	hub, err := hubID()
 	if err != nil {

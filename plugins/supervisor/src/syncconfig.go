@@ -22,7 +22,6 @@ const (
 	defaultMaxNewMB     = 100
 )
 
-// repoConfig is what one launch of a turned-on repository does, its commands chosen for the host.
 type repoConfig struct {
 	Setup, Check, EnvFile string
 	// Land is "branch" for a repository whose work always waits on its branch.
@@ -33,7 +32,6 @@ type repoConfig struct {
 	MaxNewMB   int
 }
 
-// The land modes of a job and of a repository's configuration.
 const (
 	landAuto   = "auto"
 	landBranch = "branch"
@@ -112,7 +110,6 @@ func checkConfigText(value string) error {
 	return nil
 }
 
-// parseConfigKeys reads one entry. Every error names where it is and the key.
 func parseConfigKeys(raw json.RawMessage, where string, committed bool) (*configKeys, error) {
 	var fields map[string]json.RawMessage
 	if err := decodeValue(raw, &fields, "a JSON object"); err != nil {
@@ -211,7 +208,7 @@ func parseConfigKeys(raw json.RawMessage, where string, committed bool) (*config
 	return keys, nil
 }
 
-// repoFolder names a repository in the private file, so its linked worktrees share one entry.
+// Linked worktrees of a repository share one entry of the private file.
 func repoFolder(commonDir string) string {
 	commonDir = filepath.Clean(commonDir)
 	if filepath.Base(commonDir) == ".git" {
@@ -227,7 +224,6 @@ func resolvedPath(path string) string {
 	return path
 }
 
-// privateEntries reads the private file, which may not exist.
 func privateEntries(file string) (map[string]json.RawMessage, error) {
 	data, err := os.ReadFile(file)
 	if errors.Is(err, os.ErrNotExist) {
@@ -247,8 +243,7 @@ func decodeEntries(data []byte, file string) (map[string]json.RawMessage, error)
 	return entries, nil
 }
 
-// privateEntry returns the entry of folder, or nil when the private file has none. Every entry is
-// checked, so a mistake does not wait for the launch of its own repository.
+// Every entry is checked, so a mistake does not wait for the launch of its own repository.
 func privateEntry(file, folder string) (*configKeys, error) {
 	entries, err := privateEntries(file)
 	if err != nil {
@@ -258,7 +253,7 @@ func privateEntry(file, folder string) (*configKeys, error) {
 	return entry, unreadable(err)
 }
 
-// findEntry is what reading the private file accepts, so a writer asks it before it replaces the file.
+// A writer asks this before it replaces the file, so it writes nothing a reader refuses.
 func findEntry(entries map[string]json.RawMessage, file, folder string) (*configKeys, error) {
 	wanted := resolvedPath(folder)
 	var found *configKeys
@@ -292,7 +287,7 @@ func findEntry(entries map[string]json.RawMessage, file, folder string) (*config
 	return found, nil
 }
 
-// committedEntry reads the file from the snapshot commit, never from the disk.
+// Read from the snapshot commit, never from the disk.
 func committedEntry(ctx context.Context, snap *repoSnapshot) (*configKeys, error) {
 	where := committedConfigName + " (as committed to the snapshot)"
 	listing, err := gitOutput(ctx, snap.Root, snap.env, "ls-tree", "-l", snap.Base, "--", committedConfigName)
@@ -317,11 +312,9 @@ func committedEntry(ctx context.Context, snap *repoSnapshot) (*configKeys, error
 	return parseConfigKeys(data.Bytes(), where, true)
 }
 
-// keepsFromLanding reports that the private entry says "land": "branch", which may have changed
-// since a job was launched.
+// The private entry may have changed since the job was launched.
 func (k *configKeys) keepsFromLanding() bool { return k.land != nil && *k.land == landBranch }
 
-// enabledEntry returns the private entry of a repository the user has turned on.
 func enabledEntry(commonDir string) (*configKeys, error) {
 	file, folder := reposFile(), repoFolder(commonDir)
 	private, err := privateEntry(file, folder)
@@ -335,14 +328,13 @@ func enabledEntry(commonDir string) (*configKeys, error) {
 	return private, nil
 }
 
-// repoEnabled refuses a repository the user has not turned on, before anything of it is read.
+// Asked before anything of the repository is read.
 func repoEnabled(commonDir string) error {
 	_, err := enabledEntry(commonDir)
 	return err
 }
 
-// loadRepoSettings reads what of a repository's configuration does not depend on a platform: Setup
-// and Check stay empty.
+// Setup and Check stay empty.
 func loadRepoSettings(ctx context.Context, snap *repoSnapshot) (*repoConfig, error) {
 	cfg, err := loadRepoConfig(ctx, snap, "")
 	if err != nil {
@@ -352,8 +344,7 @@ func loadRepoSettings(ctx context.Context, snap *repoSnapshot) (*repoConfig, err
 	return cfg, nil
 }
 
-// loadRepoConfig reads what configures a repository for a host of platform. It refuses one the user
-// has not turned on. A key of the private entry replaces the committed one.
+// A key of the private entry replaces the committed one.
 func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*repoConfig, error) {
 	private, err := enabledEntry(snap.CommonDir)
 	if err != nil {
@@ -403,7 +394,6 @@ func platformCommand(commands map[string]string, platform string) string {
 	return strings.TrimSpace(commands["default"])
 }
 
-// reposEntry reads the private file and the entry that is written as name.
 func reposEntry(file, name string) (entries, entry map[string]json.RawMessage, err error) {
 	data, err := os.ReadFile(file)
 	if err == nil {
@@ -469,8 +459,7 @@ func encodeConfig(value any) (json.RawMessage, error) {
 	return out.Bytes(), err
 }
 
-// editRepoEntry rewrites the private entry of a repository under the lock. Every key edit does not
-// touch is kept, as is the file's mode; edit writes nothing when it returns false.
+// Every key edit does not touch is kept, as is the file's mode. Nothing is written when edit returns false.
 func editRepoEntry(commonDir string, edit func(keys *configKeys, entry map[string]json.RawMessage) (bool, error)) (name string, err error) {
 	file := reposFile()
 	unlock, err := lockRepos(file)

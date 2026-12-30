@@ -18,7 +18,6 @@ import (
 
 const defaultCheckoutDays = 7
 
-// checkoutHostLimit bounds one sync_list or sync_remove.
 const checkoutHostLimit = 2 * time.Minute
 
 func checkoutKeep() time.Duration {
@@ -32,7 +31,7 @@ func checkoutKeep() time.Duration {
 // checkoutKey names one checkout on one host; a job and its continuations share it.
 type checkoutKey struct{ machine, id string }
 
-// checkoutJobs groups the synced jobs by their checkout, the newest first.
+// The jobs of a checkout are ordered newest first.
 func (s *JobStore) checkoutJobs() map[checkoutKey][]*Job {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -53,7 +52,6 @@ func (s *JobStore) checkoutJobs() map[checkoutKey][]*Job {
 	return groups
 }
 
-// removalLocked says when the checkout of its newest job may go, or why it may not.
 func (j *Job) removalLocked() (due time.Time, stays string) {
 	st := j.Sync
 	switch {
@@ -77,7 +75,7 @@ func (j *Job) removalLocked() (due time.Time, stays string) {
 	return used.Add(checkoutKeep()), ""
 }
 
-// claimCheckout holds the checkout for one removal. Until release, no job can be continued in it.
+// Until release, no job can be continued in the checkout.
 func (s *JobStore) claimCheckout(key checkoutKey, anyAge bool) (jobs []*Job, st jobSync, release func(), err error) {
 	continuationMu.Lock()
 	defer continuationMu.Unlock()
@@ -110,7 +108,6 @@ func (s *JobStore) claimCheckout(key checkoutKey, anyAge bool) (jobs []*Job, st 
 	return jobs, st, func() { mark(false) }, nil
 }
 
-// checkoutGoneLocked refuses a continuation that would start in a checkout that is gone or going.
 func (j *Job) checkoutGoneLocked() error {
 	st := j.Sync
 	switch {
@@ -133,8 +130,7 @@ func (j *Job) checkoutGoneLocked() error {
 		j.ID, j.Machine, gone, work)
 }
 
-// removeCheckout removes one checkout once everything in it is in the source repository. listed is
-// what the host holds for this hub.
+// A checkout goes only once everything in it is in the source repository.
 func (s *JobStore) removeCheckout(target *remoteMachine, listed map[string]hostListed, key checkoutKey, anyAge bool) error {
 	jobs, st, release, err := s.claimCheckout(key, anyAge)
 	if err != nil {
@@ -222,8 +218,7 @@ func (s *JobStore) setRemoving(jobs []*Job, at time.Time) {
 	}
 }
 
-// bringBack collects the checkout once more and returns nil only when the source repository holds, under
-// a ref, everything the host has.
+// Returns nil only when the source repository holds, under a ref, everything the host has.
 func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 	ctx, cancel := context.WithTimeout(context.Background(), syncCollectLimit)
 	defer cancel()
@@ -252,7 +247,6 @@ func bringBack(target *remoteMachine, j *Job, st jobSync) (late bool, _ error) {
 	return late, onlyHere
 }
 
-// listCheckouts asks one host for this hub's checkouts, by job id.
 func listCheckouts(machine string, sizes bool) (*remoteMachine, map[string]hostListed, error) {
 	target, err := syncTarget(machine)
 	if err != nil {
@@ -271,8 +265,7 @@ func listCheckouts(machine string, sizes bool) (*remoteMachine, map[string]hostL
 	return target, listed, nil
 }
 
-// cleanCheckouts fetches the work of finished jobs whose collection failed, and removes every checkout
-// that is due, one host at a time. A host with nothing to do is not contacted.
+// A host with nothing to do is not contacted.
 func (s *JobStore) cleanCheckouts() {
 	s.cleanLandCheckouts()
 	s.collectLate()
@@ -311,7 +304,6 @@ func (s *JobStore) cleanCheckouts() {
 	}
 }
 
-// collectLate collects once more what could not be collected when its job ended.
 func (s *JobStore) collectLate() {
 	away := map[string]bool{}
 	for key, jobs := range s.checkoutJobs() {
@@ -334,7 +326,6 @@ func (s *JobStore) collectLate() {
 }
 
 func (s *JobStore) collectLateOne(key checkoutKey) error {
-	// The claim keeps a continuation from starting in the checkout meanwhile.
 	jobs, st, release, err := s.claimCheckout(key, true)
 	if err != nil {
 		return err
@@ -380,8 +371,7 @@ func (s *JobStore) recordCollected(jobs []*Job) {
 	}
 }
 
-// collectedLateLocked marks work that came back after the job's end was reported. It never lands by
-// itself, and a job that would have landed says why it waits.
+// Work that came back after the job's end was reported never lands by itself.
 func (j *Job) collectedLateLocked() {
 	st := j.Sync
 	st.CollectedLate = true
@@ -395,7 +385,6 @@ func (j *Job) collectedLateLocked() {
 	st.Landing = &landState{State: landWaiting, Reason: hostNote{j.Machine, reason}}
 }
 
-// lateNoteLocked tells a reader of the job's end where work that arrived after it is.
 func (j *Job) lateNoteLocked() string {
 	st := j.Sync
 	if st == nil || !st.CollectedLate || st.ResultBranch == "" {
@@ -404,8 +393,6 @@ func (j *Job) lateNoteLocked() string {
 	return fmt.Sprintf("Its work was collected late: it is on branch %s in %s and did not land by itself.", st.ResultBranch, st.Root)
 }
 
-// noticeLateWork tells whoever launched the job that its branch arrived. A parent that is not
-// registered finds it in the job's result.
 func (s *JobStore) noticeLateWork(j *Job) {
 	j.mu.RLock()
 	note := j.lateNoteLocked()
@@ -415,7 +402,6 @@ func (s *JobStore) noticeLateWork(j *Job) {
 	}
 }
 
-// cleanLandCheckouts removes the checkouts of checks that a landing could not remove itself.
 func (s *JobStore) cleanLandCheckouts() {
 	s.mu.RLock()
 	var left []*Job
@@ -480,7 +466,7 @@ func handleCheckouts(ctx context.Context, request mcp.CallToolRequest) (*mcp.Cal
 	return jsonToolResult(ctx, map[string]any{"checkouts": rows, "count": len(rows)})
 }
 
-// hostCheckoutRows lists one host's checkouts. jobs is nil for a host no job of this hub names.
+// jobs is nil for a host no job of this hub names.
 func hostCheckoutRows(ctx context.Context, machine string, jobs map[string][]*Job) []map[string]any {
 	failed := func(err error) []map[string]any {
 		return []map[string]any{{"host": machine, "error": hostNote{machine, sanitizeSecretString(err.Error())}}}

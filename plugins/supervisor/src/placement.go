@@ -9,7 +9,6 @@ import (
 	"time"
 )
 
-// hostLimits is what makes a host full.
 type hostLimits struct {
 	Agents, MinFreeMB int
 	MaxCPUPercent     float64
@@ -17,8 +16,6 @@ type hostLimits struct {
 
 var defaultHostLimits = hostLimits{Agents: 32, MinFreeMB: 4096, MaxCPUPercent: 80}
 
-// agentGroups is the shared agent limits, and the group of every configured machine, also of one
-// that is no candidate.
 type agentGroups struct {
 	limits map[string]int
 	of     map[string]string
@@ -31,8 +28,6 @@ type placementRequest struct {
 	Needs []string
 }
 
-// hostCandidate is what is known about one host at the time of a choice. The reasons are "" or
-// false when nothing speaks against it.
 type hostCandidate struct {
 	Machine, Platform string
 	Tags, Tools       []string
@@ -47,7 +42,6 @@ type hostCandidate struct {
 	History  loadHistory
 }
 
-// leftKind sorts why a host is left out, for the launches that wait or fail by it.
 type leftKind int
 
 const (
@@ -63,14 +57,13 @@ type leftOutHost struct {
 	kind leftKind
 }
 
-// placement is the outcome of one choice; Machine is "" when no host fits.
+// Machine is "" when no host fits.
 type placement struct {
 	Machine string        `json:"machine"`
 	Reason  string        `json:"reason"`
 	LeftOut []leftOutHost `json:"left_out"`
 }
 
-// meets reports whether the host meets a need: its operating system, or else a tag or a tool.
 func (c *hostCandidate) meets(need string) bool {
 	if slices.Contains(osNeeds, need) {
 		return need == c.Platform
@@ -78,7 +71,6 @@ func (c *hostCandidate) meets(need string) bool {
 	return slices.Contains(c.Tags, need) || slices.Contains(c.Tools, need)
 }
 
-// full says why the host has no room now, or "".
 func (c *hostCandidate) full(used map[string]int, groups agentGroups, now time.Time) string {
 	if reason := c.History.full(c.Limits, now); reason != "" {
 		return reason
@@ -102,7 +94,6 @@ func (c *hostCandidate) full(used map[string]int, groups agentGroups, now time.T
 	return ""
 }
 
-// leftOut says why the host cannot take the job, or "" when it can.
 func (c *hostCandidate) leftOut(req placementRequest, used map[string]int, groups agentGroups, now time.Time) (string, leftKind) {
 	if c.Unreachable != "" {
 		return "unreachable: " + c.Unreachable, leftUnreachable
@@ -129,14 +120,10 @@ func (c *hostCandidate) leftOut(req placementRequest, used map[string]int, group
 	return "", leftOther
 }
 
-// leftFor reports whether a host was left out for a reason of that kind.
 func (p placement) leftFor(kind leftKind) bool {
 	return slices.ContainsFunc(p.LeftOut, func(host leftOutHost) bool { return host.kind == kind })
 }
 
-// choosePlacement takes the agents already on each machine. Among the hosts that can take the job
-// it prefers one holding the repository, then the lowest share of the agent limit in use, then the
-// most free memory, then the earlier candidate.
 func choosePlacement(req placementRequest, candidates []hostCandidate, used map[string]int, groups agentGroups, now time.Time) placement {
 	result := placement{LeftOut: []leftOutHost{}}
 	var best *hostCandidate
@@ -178,8 +165,6 @@ func choosePlacement(req placementRequest, candidates []hostCandidate, used map[
 // or a session with those it reports.
 type runningAgents map[string]map[string]int
 
-// counts is the number of agents on each machine. A choice of hosts adds the reserved places to it,
-// so as not to overbook; this machine's own room and the host table go by the running agents alone.
 func (a runningAgents) counts() map[string]int {
 	counts := map[string]int{}
 	for machine, holders := range a {
@@ -203,9 +188,8 @@ type reservation struct {
 	machine, job string
 }
 
-// reserve counts and chooses under one lock, so launches at once cannot overbook. running is called
-// under that lock and must not call back into the reservations. The reservation is nil when no host
-// fits; it ends with release, with ctx while no job is attached, or when its job is counted.
+// running is called under the lock and must not call back into the reservations. The reservation is nil when no
+// host fits; it ends with release, with ctx while no job is attached, or when its job is counted.
 func (s *reservations) reserve(ctx context.Context, req placementRequest, candidates []hostCandidate, groups agentGroups, running func() runningAgents, now time.Time) (placement, *reservation) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -232,8 +216,7 @@ func (s *reservations) reserve(ctx context.Context, req placementRequest, candid
 	return chosen, r
 }
 
-// attach binds the place to a job, which the context no longer ends. The place counts until
-// running reports the job, so it may be attached before the job is saved.
+// The place counts until running reports the job, so it may be attached before the job is saved.
 func (r *reservation) attach(jobID string) {
 	r.set.mu.Lock()
 	defer r.set.mu.Unlock()
@@ -241,7 +224,6 @@ func (r *reservation) attach(jobID string) {
 	r.set.held[r] = struct{}{}
 }
 
-// release frees the place. A job that ends calls it too, in case it was never counted.
 func (r *reservation) release() {
 	r.set.mu.Lock()
 	defer r.set.mu.Unlock()

@@ -283,8 +283,7 @@ type machineView struct {
 	Default      bool                `json:"default,omitempty"`
 	Capabilities machineCapabilities `json:"capabilities"`
 	Placement    *hostState          `json:"placement,omitempty"`
-	// Error says why the entry cannot be used.
-	Error string `json:"error,omitempty"`
+	Error        string              `json:"error,omitempty"`
 }
 
 func listMachineViews(caller callerIdentity) ([]machineView, error) {

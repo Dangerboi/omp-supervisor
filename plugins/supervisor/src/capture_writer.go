@@ -179,8 +179,6 @@ func (w *captureWriter) frameLocked(line []byte, now time.Time) {
 	}
 }
 
-// withoutSystemPrompt returns a get_state answer without its system prompt, or nothing when it cannot
-// be read.
 func withoutSystemPrompt(line []byte) []byte {
 	var frame, data map[string]json.RawMessage
 	if json.Unmarshal(line, &frame) != nil || json.Unmarshal(frame["data"], &data) != nil {

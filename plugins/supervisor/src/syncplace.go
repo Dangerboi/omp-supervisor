@@ -14,14 +14,11 @@ import (
 	"time"
 )
 
-// autoMachine asks the hub to choose the SSH host of a synced job.
 const autoMachine = "auto"
 
 const hostToolsTTL = 10 * time.Minute
 
 var (
-	// placementProbeLimit bounds all a choice asks of one host; a host behind a proxy gets its
-	// connect time on top.
 	placementProbeLimit  = 30 * time.Second
 	placementSampleEvery = 10 * time.Second
 	placementSampleFor   = 10 * time.Minute
@@ -30,7 +27,6 @@ var (
 // toolName is a need the host can be asked to look up on its PATH.
 var toolName = regexp.MustCompile(`^[A-Za-z0-9_+][A-Za-z0-9_.+-]{0,63}$`)
 
-// placer is what choosing hosts keeps in memory.
 type placer struct {
 	slots reservations
 	loads *loadHistories
@@ -98,13 +94,11 @@ func (s *JobStore) runningAgents() runningAgents {
 	return agents
 }
 
-// placeableHost reports a configured machine that a synced job could run on.
 func placeableHost(alias string, target remoteMachine) bool {
 	return alias != localMachineName() && alias != autoMachine && (target.Kind == "" || target.Kind == "omp")
 }
 
-// addHostAnswers adds how the job's host was chosen, or which hosts it waits for, without the hosts
-// that caller may not see.
+// Hosts the caller may not see are left out.
 func (j *Job) addHostAnswers(out map[string]any, view *hostView) {
 	j.mu.RLock()
 	var chosen *placement
@@ -141,7 +135,6 @@ func (j *Job) addHostAnswers(out map[string]any, view *hostView) {
 	out["placement"] = shown
 }
 
-// addHostDown adds the hosts that did not answer this launch.
 func (j *Job) addHostDown(out map[string]any, view *hostView) {
 	j.mu.RLock()
 	down := j.hostDown
@@ -177,10 +170,8 @@ func (j *Job) addHostDown(out map[string]any, view *hostView) {
 	out["host_down"] = shown
 }
 
-// hostPool is what a choice of a host starts from.
 type hostPool struct {
-	// all has every SSH omp host, which the hub goes on measuring, also those the caller does not
-	// see; hosts has those it may use, which aliases names in order.
+	// all also has the hosts the caller does not see, which the hub goes on measuring.
 	all, hosts map[string]*remoteMachine
 	aliases    []string
 	config     placementConfig
@@ -213,14 +204,13 @@ func loadHostPool(caller callerIdentity) (hostPool, error) {
 	return pool, nil
 }
 
-// placementAsk is what every candidate is asked about.
 type placementAsk struct {
 	spec      jobSpec
 	tools     []string
 	repoKey   string
 	hubRoles  map[string]string
 	hubServes func() map[string]bool
-	// agent says that the job runs as an agent, which the launcher must support.
+	// agent says that the launcher must support agents.
 	agent bool
 	// cached takes what a host said a while ago, for an asker that cannot wait; a launch asks.
 	cached  bool
@@ -249,7 +239,6 @@ func (s *JobStore) placementAsk(ctx context.Context, spec jobSpec, needs []strin
 	return ask
 }
 
-// probeAll asks the hosts at once, and answers in the order of pool.aliases.
 func (p *placer) probeAll(ctx context.Context, ask placementAsk, pool hostPool) ([]hostCandidate, []*hostHello, error) {
 	candidates := make([]hostCandidate, len(pool.aliases))
 	errs := make([]error, len(pool.aliases))
@@ -269,7 +258,6 @@ func (p *placer) probeAll(ctx context.Context, ask placementAsk, pool hostPool) 
 	return candidates, hellos, cmp.Or(errs...)
 }
 
-// couldMeet reports that nothing known of a host that does not answer rules it out.
 func (p *placer) couldMeet(c hostCandidate, target *remoteMachine, needs []string) bool {
 	p.mu.Lock()
 	known := p.hellos[helloKey(c.Machine, target)]
@@ -291,7 +279,6 @@ func (p *placer) couldMeet(c hostCandidate, target *remoteMachine, needs []strin
 	return true
 }
 
-// placeSyncJob chooses the host of a synced job and reserves its place there.
 func (s *JobStore) placeSyncJob(spec jobSpec) (_ *preparedLaunch, err error) {
 	release := spec.release
 	switch {
@@ -396,7 +383,6 @@ func launchPolicy(spec jobSpec, target *remoteMachine) (want modelWanted, thinki
 	return
 }
 
-// probe fills in what c cannot know without the host, and returns the host's hello.
 func (p *placer) probe(ctx context.Context, ask placementAsk, target *remoteMachine, c *hostCandidate) (*hostHello, error) {
 	if err := validateRemoteCommand(target); err != nil || target.Home == "" {
 		c.Unusable = "its entry in machines.json is not usable"
@@ -488,7 +474,6 @@ type hostFact struct {
 	at    time.Time
 }
 
-// cachedFact asks a host, or with use takes what it answered within hostToolsTTL.
 func cachedFact[T any](p *placer, use bool, key string, ask func() (T, error)) (T, error) {
 	p.mu.Lock()
 	known, ok := p.facts[key]
@@ -508,13 +493,11 @@ func cachedFact[T any](p *placer, use bool, key string, ask func() (T, error)) (
 	return value, err
 }
 
-// hostAway reports that no answer came from the host, unlike an answer that was an error.
 func hostAway(err error) bool {
 	var unreachable *hostUnreachable
 	return errors.As(err, &unreachable)
 }
 
-// probeLimit adds to the limit of a host what connecting to it takes over connecting directly.
 func probeLimit(target *remoteMachine) time.Duration {
 	return placementProbeLimit + remoteConnectLimit(target) - remoteConnectLimit(&remoteMachine{})
 }
@@ -552,8 +535,7 @@ func hostLoadOf(ctx context.Context, target *remoteMachine) (hostLoad, error) {
 	return load, err
 }
 
-// sample goes on measuring the hosts and this machine for placementSampleFor, so that a busy CPU
-// shows as more than one reading.
+// A busy CPU only shows in more than one reading, so measuring goes on for placementSampleFor.
 func (p *placer) sample(hosts map[string]*remoteMachine) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -590,7 +572,6 @@ func (p *placer) sampleLoop() {
 	}
 }
 
-// sampleOneLocked measures one machine, unless its last measurement is still running.
 func (p *placer) sampleOneLocked(machine string, limit time.Duration, measure func(context.Context) (hostLoad, error)) {
 	if p.busy[machine] {
 		return
@@ -610,20 +591,17 @@ func (p *placer) sampleOneLocked(machine string, limit time.Duration, measure fu
 	}()
 }
 
-// hostState is one row of the host table of the machines list.
 type hostState struct {
-	Agents     int      `json:"agents"`
-	AgentLimit int      `json:"agent_limit"`
-	Group      string   `json:"group,omitempty"`
-	GroupLimit int      `json:"group_limit,omitempty"`
-	Tags       []string `json:"tags,omitempty"`
-	// The last measurement, while the hub is measuring.
+	Agents         int      `json:"agents"`
+	AgentLimit     int      `json:"agent_limit"`
+	Group          string   `json:"group,omitempty"`
+	GroupLimit     int      `json:"group_limit,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
 	MemAvailableMB *int     `json:"mem_available_mb,omitempty"`
 	CPUPercent     *float64 `json:"cpu_percent,omitempty"`
 	Full           string   `json:"full,omitempty"`
 }
 
-// describeHosts adds the host table, once placing is configured or has been used.
 func (s *JobStore) describeHosts(views []machineView) error {
 	targets, err := loadRemoteMachines()
 	if err != nil {

@@ -23,17 +23,14 @@ const (
 // checkFailure is the step of a check that failed and what to say of it. Zero means both passed.
 type checkFailure struct{ step, why string }
 
-// dropCheckRef removes the ref that held the commit a job's check was sent.
 func dropCheckRef(ctx context.Context, root, jobID string) {
 	if err := dropSnapshot(context.WithoutCancel(ctx), root, landCheckStem+jobID); err != nil {
 		log.Printf("job %s: the ref of the checked commit could not be removed: %v", jobID, err)
 	}
 }
 
-// checkLanding runs setup and check in a checkout of the combined commit on the job's host. nil
-// means both passed. A failure is the author's to fix only when the branch tip passes by itself.
-// distrusted says instead that a command the hub proposed failed by itself: st no longer runs it,
-// and the change has to be merged anew.
+// A failure is the author's to fix only when the branch tip passes by itself. distrusted says instead that a
+// command the hub proposed failed by itself: st no longer runs it, and the change has to be merged anew.
 func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, tip, tree, combined string) (failed *landOutcome, distrusted bool) {
 	fail := func(format string, args ...any) (*landOutcome, bool) {
 		out := landWait(format, args...)
@@ -96,7 +93,7 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 	return &out, false
 }
 
-// sendCheckCommit puts commit into a new checkout on the job's host. dropCheckRef is the caller's.
+// The caller drops the ref with dropCheckRef.
 func (s *JobStore) sendCheckCommit(ctx context.Context, j *Job, st *jobSync, root, commit string) (target *remoteMachine, err error) {
 	j.mu.RLock()
 	machine := j.Machine
@@ -106,7 +103,6 @@ func (s *JobStore) sendCheckCommit(ctx context.Context, j *Job, st *jobSync, roo
 	if _, err := gitOutput(ctx, root, nil, "update-ref", jobRef(id, "base"), commit); err != nil {
 		return nil, err
 	}
-	// The same rule as for collecting: what can change is tried again within the limit.
 	sendCtx, sent := context.WithTimeout(ctx, syncCollectLimit)
 	defer sent()
 	err = retryHost(sendCtx, j.ID, "sending the commit to check", func() (err error) {
@@ -137,7 +133,6 @@ func (s *JobStore) sendCheckCommit(ctx context.Context, j *Job, st *jobSync, roo
 	return target, err
 }
 
-// runCheckSteps runs setup and then the check in the check checkout, until one fails.
 func (s *JobStore) runCheckSteps(ctx context.Context, j *Job, st *jobSync, target *remoteMachine, label string) (failed checkFailure, said string, err error) {
 	j.mu.RLock()
 	machine, logPath := j.Machine, j.LogPath+".stderr"
@@ -187,8 +182,7 @@ func (s *JobStore) runCheckSteps(ctx context.Context, j *Job, st *jobSync, targe
 	return failed, "", nil
 }
 
-// removeLandCheckout removes the checkout the check ran in, if one may be on the host. The mark
-// stays when that fails, so the cleaner tries again.
+// The mark stays when the removal fails, so that the cleaner tries again.
 func (s *JobStore) removeLandCheckout(ctx context.Context, j *Job) error {
 	j.mu.RLock()
 	id, machine, held := j.ID, j.Machine, j.Sync.LandCheckout
@@ -221,7 +215,7 @@ var (
 	tipCheckCount atomic.Int32
 )
 
-// keepTipCheck drops what it holds once that is much: an answer costs one more run of the check.
+// Dropping an answer only costs one more run of the check.
 func keepTipCheck(key string, onTip checkFailure) {
 	if tipCheckCount.Add(1) > maxTipChecks {
 		tipChecks.Clear()

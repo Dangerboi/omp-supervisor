@@ -9,7 +9,6 @@ import (
 	"slices"
 )
 
-// syncResult is what one collection of a checkout brought back.
 type syncResult struct {
 	commit, branch, setup string
 	changed, aside, built bool
@@ -19,7 +18,6 @@ type syncResult struct {
 	warnings, unfinished []string
 }
 
-// collectSync collects a job's work at its end, and then lands it or publishes the job.
 func (s *JobStore) collectSync(j *Job) {
 	ctx, cancel := context.WithTimeout(context.Background(), syncCollectLimit)
 	defer cancel()
@@ -84,7 +82,6 @@ func (s *JobStore) collectSync(j *Job) {
 	s.publishSync(j)
 }
 
-// stopLeftAgent stops the omp that may still run in the job's checkout.
 func stopLeftAgent(ctx context.Context, j *Job, target *remoteMachine, st *jobSync) error {
 	if !st.HostLive {
 		return nil
@@ -99,9 +96,8 @@ func stopLeftAgent(ctx context.Context, j *Job, target *remoteMachine, st *jobSy
 	return nil
 }
 
-// collectOnce brings what the checkout holds into the source repository. late is a collection after
-// the job's end, which may follow one that got part of the work: it fetches only what is missing,
-// and succeeds only when a ref of the repository holds every commit.
+// late is a collection after the job's end, which may follow one that got part of the work: it fetches only what
+// is missing, and succeeds only when a ref of the repository holds every commit.
 func collectOnce(ctx context.Context, j *Job, target *remoteMachine, st *jobSync, late bool) (syncResult, error) {
 	var result syncResult
 	aside := st.setsAside(j.ID)
@@ -182,8 +178,6 @@ func collectOnce(ctx context.Context, j *Job, target *remoteMachine, st *jobSync
 	return syncResult{built: built, aside: aside, commit: collected.Commit, branch: branch, setup: collected.SetupBase, changed: collected.Changed, onlyHere: collected.OnlyHere, extras: len(collected.Extras), warnings: collected.Warnings, unfinished: collected.Unfinished}, nil
 }
 
-// recordResultLocked puts what a collection brought back on the job, and reports whether that closed
-// a repair.
 func (j *Job) recordResultLocked(result syncResult) (closed bool) {
 	closed = j.closeRepairLocked(result.built)
 	changed := result.changed || result.aside
@@ -199,7 +193,6 @@ func (j *Job) recordResultLocked(result syncResult) (closed bool) {
 	return closed
 }
 
-// readCollected fetches what a collection's bundle holds, and returns the branch it made for the result.
 func readCollected(ctx context.Context, root, jobID string, found hostCollected, bundle io.Reader) (string, error) {
 	commit := ""
 	if found.Changed {
@@ -242,8 +235,7 @@ func readCollected(ctx context.Context, root, jobID string, found hostCollected,
 	return fetchResult(ctx, root, jobID, commit, found.Extras, bundle)
 }
 
-// forgetUnsavedSession drops the id of a first job that did not end well when its omp saved no
-// session under it, so nobody is offered to continue one.
+// Nobody is offered to continue a session that omp never saved.
 func forgetUnsavedSession(ctx context.Context, j *Job, target *remoteMachine, st *jobSync) {
 	j.mu.RLock()
 	sessionID, first := j.SessionID, st.CheckoutID == j.ID

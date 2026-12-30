@@ -23,8 +23,7 @@ const (
 	idempotencyLaunching     = "launching"
 	idempotencyLaunched      = "launched"
 	idempotencyIndeterminate = "indeterminate"
-	// The caller gave the launch up: it starts nothing any more, and what it started is canceled.
-	idempotencyRevoked = "revoked"
+	idempotencyRevoked       = "revoked"
 )
 
 var idempotencyInflightWait = 30 * time.Second
@@ -212,7 +211,6 @@ func (s *IdempotencyStore) begin(ctx context.Context, kind idempotencyKind, scop
 	}
 }
 
-// finish records what the key launched. revoked says that the caller gave it up meanwhile.
 func (s *IdempotencyStore) finish(kind idempotencyKind, scope, key, resultID string) (revoked bool) {
 	id := idempotencyRecordID(kind, scope, key)
 	s.mu.Lock()
@@ -256,8 +254,6 @@ func (s *IdempotencyStore) abort(kind idempotencyKind, scope, key string) {
 	}
 }
 
-// prune forgets the keys of one kind that begin with prefix and were last touched before before.
-// A launch still under way keeps its record.
 func (s *IdempotencyStore) prune(kind idempotencyKind, prefix string, before time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -273,7 +269,7 @@ func (s *IdempotencyStore) prune(kind idempotencyKind, prefix string, before tim
 	}
 }
 
-// revoke gives a launch up, also one that has not arrived yet, and returns what it has launched.
+// A key whose launch has not arrived yet is revoked too.
 func (s *IdempotencyStore) revoke(kind idempotencyKind, scope, key string) (string, error) {
 	id := idempotencyRecordID(kind, scope, key)
 	launched := s.lookup(kind, scope, key)
@@ -364,9 +360,8 @@ func runFingerprint(args map[string]any) string {
 	return fingerprintFields(fields)
 }
 
-// canonicalSync writes equal sync options alike: without the defaults, and without what the plugin
-// takes from the caller's session and omp for an agent, which may change between two tries. A thinking
-// level the call itself names is its own field of the fingerprint.
+// Left out are the defaults, and what the plugin takes from the caller's session and omp for an agent, which may
+// change between two tries. A thinking level the call names is a field of the fingerprint of its own.
 func canonicalSync(raw any) any {
 	options, ok := raw.(map[string]any)
 	if !ok {

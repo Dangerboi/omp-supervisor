@@ -21,7 +21,6 @@ const (
 
 	hostReplyLimit   = 1 << 20
 	hostMessageLimit = 2000
-	// hostExitGrace bounds how long ssh may linger once its answer has been read.
 	hostExitGrace    = 5 * time.Second
 	hostHelloTimeout = 30 * time.Second
 )
@@ -56,7 +55,6 @@ const launcherBusyExit = 75
 
 var errMachineGone = errors.New("is no longer configured as a remote host")
 
-// syncTarget resolves the machine of a job that already runs there.
 func syncTarget(machine string) (*remoteMachine, error) {
 	targets, err := loadRemoteMachines()
 	if err != nil {
@@ -68,7 +66,6 @@ func syncTarget(machine string) (*remoteMachine, error) {
 	return resolveRemoteMachine(machine)
 }
 
-// permanentHostError reports an answer of the host that asking again cannot change.
 func permanentHostError(err error) bool {
 	var refused *hostError
 	return errors.As(err, &refused) && refused.Final
@@ -79,13 +76,11 @@ func hostBusy(err error) bool {
 	return errors.As(err, &refused) && refused.Code == "busy"
 }
 
-// hostMayAnswerLater reports a host that was away or busy, or a launch line ssh never read.
 func hostMayAnswerLater(err error) bool {
 	var unreachable *hostUnreachable
 	return errors.As(err, &unreachable) || errors.Is(err, syscall.EPIPE) || hostBusy(err)
 }
 
-// retryWhile runs call until it succeeds, fails with an error again refuses, or ctx ends.
 func retryWhile(ctx context.Context, what string, again func(error) bool, call func() error) error {
 	for delay := syncRetryDelay; ; delay = min(delay*2, syncRetryDelayMax) {
 		err := call()
@@ -101,15 +96,14 @@ func retryWhile(ctx context.Context, what string, again func(error) bool, call f
 	}
 }
 
-// retryHost tries every error again until ctx ends, except those that cannot change: the hub's own
-// files, gateway and git locks fail for a moment as the host does.
+// The hub's own files, gateway and git locks fail for a moment as the host does, so every error is tried again
+// except those that cannot change.
 func retryHost(ctx context.Context, jobID, what string, call func() error) error {
 	return retryWhile(ctx, jobID+": "+what, func(err error) bool {
 		return !permanentHostError(err) && !errors.As(err, new(sendRefused))
 	}, call)
 }
 
-// waitWhileBusy tries a call again while the checkout is taken, for at most limit.
 func waitWhileBusy(ctx context.Context, limit time.Duration, call func() error) error {
 	deadline := time.Now().Add(limit)
 	return retryWhile(ctx, "on the host: a busy checkout", func(err error) bool { return hostBusy(err) && time.Now().Before(deadline) }, call)
@@ -156,7 +150,6 @@ type hostCollected struct {
 	OnlyHere bool `json:"only_here"`
 }
 
-// hostInput tells a failed write to the host apart from a failure to produce what is written.
 type hostInput struct {
 	w      io.Writer
 	failed bool
@@ -170,7 +163,6 @@ func (in *hostInput) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// exactReader reads the announced number of bytes and reports a stream that ends early.
 type exactReader struct {
 	r    io.Reader
 	left int64
@@ -210,18 +202,15 @@ func hostText(s string) string {
 	return s
 }
 
-// hostProcess is the ssh process of one request to the host's launcher.
 type hostProcess struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	out    *bufio.Reader
-	stderr *tailBuffer
-	// kill ends the process group and closes the pipes.
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	out     *bufio.Reader
+	stderr  *tailBuffer
 	kill    context.CancelFunc
 	release func() bool
 }
 
-// startHost starts the launcher for op. The end of ctx kills it.
 func startHost(ctx context.Context, target *remoteMachine, op string) (_ *hostProcess, err error) {
 	callCtx, kill := context.WithCancel(ctx)
 	defer func() {
@@ -266,13 +255,11 @@ func (p *hostProcess) close() {
 	p.kill()
 }
 
-// wait reads what the host still says and reaps the process.
 func (p *hostProcess) wait() error {
 	_, _ = io.Copy(io.Discard, p.out)
 	return p.cmd.Wait()
 }
 
-// lost is the error of a request whose reply did not arrive.
 func (p *hostProcess) lost(op string, readErr, waitErr error) error {
 	if errors.Is(readErr, io.EOF) {
 		readErr = errors.New("the connection closed without a reply")
@@ -286,7 +273,6 @@ func (p *hostProcess) lost(op string, readErr, waitErr error) error {
 	return &hostUnreachable{Op: op, Err: readErr}
 }
 
-// hostAnswer is what every reply line of the launcher has of these.
 type hostAnswer struct {
 	Type    string `json:"type"`
 	Data    string `json:"data"`
@@ -410,7 +396,6 @@ func oldLauncher(alias string, target *remoteMachine) error {
 	return &hostError{Op: "hello", Code: "old_launcher", Message: message}
 }
 
-// remoteConnectLimit is how long ssh gets to connect and set up a forward.
 func remoteConnectLimit(target *remoteMachine) time.Duration {
 	connect := 10 * time.Second
 	if target.ProxyCommand != "" || target.FactoryComputer != "" {
@@ -490,7 +475,6 @@ type syncSet struct {
 	Subdir string `json:"subdir"`
 }
 
-// hostSyncSet puts a job's checkout on a commit of the hub's, for its author to work on.
 func hostSyncSet(ctx context.Context, target *remoteMachine, req syncSet, bundle func(io.Writer) error) error {
 	const op = "sync_set"
 	hub, err := hubID()
@@ -555,7 +539,6 @@ func hostSyncCollect(ctx context.Context, target *remoteMachine, repoKey, jobID,
 	return collected, err
 }
 
-// hostModelAccess returns the models of the asked ones that the host's omp has a login for.
 func hostModelAccess(ctx context.Context, target *remoteMachine, models []string) ([]string, error) {
 	const op = "model_access"
 	request := struct {
@@ -589,13 +572,11 @@ type hostRun struct {
 	Code   string `json:"code"`
 	Forked string `json:"forked"`
 	// Saved says whether the host has a file of the asked session, and Held that another omp owns it.
-	Saved *bool `json:"saved"`
-	Held  bool  `json:"held"`
-	// LaunchID is the launch_id of the launch line the record is of.
+	Saved    *bool  `json:"saved"`
+	Held     bool   `json:"held"`
 	LaunchID string `json:"launch_id"`
 }
 
-// hostRunCall sends an op that names one job's run.
 func hostRunCall(ctx context.Context, target *remoteMachine, op, jobID, sessionID, launchID string, answer func(line []byte, rest io.Reader) error) error {
 	hub, err := hubID()
 	if err != nil {
@@ -634,8 +615,7 @@ func hostJobStop(ctx context.Context, target *remoteMachine, jobID, launchID str
 	return err == nil && *reply.Stopped, err
 }
 
-// hostSyncRemove removes a job's checkout. keepRepo leaves the managed copy of its repository for a
-// job that is about to get its checkout from it.
+// keepRepo leaves the managed copy of the repository for a job that is about to get its checkout from it.
 func hostSyncRemove(ctx context.Context, target *remoteMachine, jobID string, keepRepo bool) error {
 	const op = "sync_remove"
 	hub, err := hubID()
@@ -651,7 +631,6 @@ func hostSyncRemove(ctx context.Context, target *remoteMachine, jobID string, ke
 	return hostCall(ctx, target, op, request, nil, nil)
 }
 
-// hostListed is one checkout a host holds for this hub.
 type hostListed struct {
 	JobID   string `json:"job_id"`
 	Created string `json:"created"`

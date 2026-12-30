@@ -23,10 +23,9 @@ const (
 	maxLandReason       = 1500
 	// maxKnownCommits bounds a command line; a commit left out is only scanned once more.
 	maxKnownCommits = 500
-	// landLine marks the command queues that hold one landing per repository.
-	landLine       = "land\x00"
-	landCheckStem  = "land-"
-	landCanceledBy = "the job was canceled during the landing"
+	landLine        = "land\x00"
+	landCheckStem   = "land-"
+	landCanceledBy  = "the job was canceled during the landing"
 
 	// landLockWait is how long a move that fails, as under a git lock, is tried again.
 	landLockWait = 20 * time.Second
@@ -42,14 +41,12 @@ type landState struct {
 	State       string `json:"state"`
 	FrameBase   string `json:"frame_base,omitempty"`
 	FrameResult string `json:"frame_result,omitempty"`
-	// Commit is what landed on the branch.
-	Commit string `json:"commit,omitempty"`
+	Commit      string `json:"commit,omitempty"`
 	// Unknown is the commit of a move after which the branch could not be read: it may hold it.
-	Unknown  string   `json:"unknown_commit,omitempty"`
-	Reason   hostNote `json:"reason"`
-	Verified bool     `json:"verified,omitempty"`
-	// HooksChanged says the hooks changed files after the check.
-	HooksChanged bool `json:"hooks_changed,omitempty"`
+	Unknown      string   `json:"unknown_commit,omitempty"`
+	Reason       hostNote `json:"reason"`
+	Verified     bool     `json:"verified,omitempty"`
+	HooksChanged bool     `json:"hooks_changed,omitempty"`
 	// Handed says the parent session has to take the work from here.
 	Handed bool `json:"handed,omitempty"`
 	// Held says the branch already holds the job's change, so a continuation starts from it.
@@ -79,19 +76,15 @@ type landMove struct {
 }
 
 type landOutcome struct {
-	reason string
-	// landed says the change is where it was to go; commit is the branch's, with what the check says of it.
+	reason           string
 	landed, verified bool
 	commit           string
-	// hooksChanged says the commit's files are not the ones the check ran on.
-	hooksChanged bool
+	hooksChanged     bool
 	// unknown says whether it was written could not be read; commit is then what may have been.
 	unknown      bool
 	held, handed bool
-	// partial says what a write that stopped halfway left, with the commands to finish and undo it.
-	partial string
-	// repair is what the job's author is asked to fix before the outcome is settled.
-	repair *repairFailure
+	partial      string
+	repair       *repairFailure
 }
 
 // cutReason bounds a reason, keeping its start and, above all, its end: the last words of a
@@ -113,14 +106,13 @@ func landWait(format string, args ...any) landOutcome {
 
 func landDir() string { return filepath.Join(syncDataDir(), "landing") }
 
-// landKey names a repository's landing line: whoever holds its one slot has the folder to itself.
+// Whoever holds the one slot of a repository's landing line has the folder to itself.
 func landKey(commonDir string) string { return landLine + commonDir }
 
 func landLineOf(commonDir string) func(context.Context) (func(), error) {
 	return reserveCommandSlot(landKey(commonDir), 1)
 }
 
-// startLandingLocked takes a collected job into landing. The returned func lands it and ends the job.
 func (s *JobStore) startLandingLocked(j *Job) func() {
 	ctx, cancel := context.WithCancel(context.Background())
 	st := j.Sync
@@ -181,8 +173,7 @@ func (s *JobStore) runLanding(ctx context.Context, j *Job, wait func(context.Con
 	s.removeLandCheckout(context.Background(), j)
 }
 
-// finishLanding settles the landing and reports whether that ended the job, which the caller then
-// publishes. A second cancel may have ended it already.
+// True means this ended the job and the caller publishes it. A second cancel may have ended it already.
 func (s *JobStore) finishLanding(j *Job, outcome landOutcome) bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -210,8 +201,7 @@ func (s *JobStore) finishLanding(j *Job, outcome landOutcome) bool {
 	return true
 }
 
-// land merges the job's change onto the branch it started from, checks the result on the job's host
-// and commits it. The caller holds the repository's place in line.
+// The caller holds the repository's place in line.
 func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	j.mu.RLock()
 	st := *j.Sync
@@ -240,7 +230,6 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	}
 	root := st.gitRoot()
 	if st.Land == landApply {
-		// Writing into the folder needs the folder itself.
 		if root != st.Root {
 			return landWait("the folder %s does not exist any more", st.Root)
 		}
@@ -258,7 +247,6 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	}
 
 	st.Setup, st.Check = private.trusted(st.Platform, st.Setup, st.Check)
-	// What no one decided about, of an earlier repair's markerless conflicts.
 	untouched, err := s.pruneUndecided(ctx, j, root, l.FrameResult)
 	if err != nil {
 		return landWait("the repaired result could not be read: %v", err)
@@ -341,7 +329,6 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		if !again {
 			return outcome
 		}
-		// What to say should it go on moving.
 		stuck = outcome
 	}
 }
@@ -398,7 +385,6 @@ func (s *JobStore) landOnBranch(ctx context.Context, j *Job, st *jobSync, t *tar
 	return s.moveLanding(ctx, j, t, commit, verified, verified && landed != tree)
 }
 
-// landConflicted tells a conflict the user's own uncommitted edits cause from one the author can solve.
 func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync, tip, tree string, conflicts []landConflict, undecided []string) landOutcome {
 	if st.Land == landApply {
 		// The folder's snapshot, which a repair starts from, has the user's uncommitted edits.
@@ -518,7 +504,6 @@ type landUnknownError struct{ err error }
 
 func (e *landUnknownError) Error() string { return e.err.Error() }
 
-// retryMove runs call while it says it may succeed later, for at most landLockWait.
 func retryMove(ctx context.Context, call func() (again bool, err error)) error {
 	for deadline := time.Now().Add(landLockWait); ; {
 		again, err := call()
@@ -533,8 +518,6 @@ func retryMove(ctx context.Context, call func() (again bool, err error)) error {
 	}
 }
 
-// warnUnclean says which files of a landed commit the branch's worktree does not hold as
-// committed.
 func (s *JobStore) warnUnclean(ctx context.Context, j *Job, t *target, commit string) {
 	now, err := landTarget(ctx, t.Root, t.Branch)
 	if err != nil || now.Worktree == "" {
@@ -558,9 +541,8 @@ func (s *JobStore) addWarning(j *Job, warning string) {
 	j.mu.Unlock()
 }
 
-// checkSendSafe runs the checks of a launch over what a commit brings to the job's host that it
-// does not have yet: the repository's scan and size limit, without the launch's way past the
-// limit. Whatever is sent to a host goes through here.
+// Whatever is sent to a host goes through here: the scan and size limit of a launch, without its way past the
+// limit.
 func checkSendSafe(ctx context.Context, root string, st *jobSync, commit string, have []string) error {
 	cfg, err := loadRepoSettings(ctx, &repoSnapshot{Root: root, CommonDir: st.CommonDir, Base: st.Base})
 	if err != nil {
@@ -575,8 +557,7 @@ func checkSendSafe(ctx context.Context, root string, st *jobSync, commit string,
 	return checkSnapshotSafe(ctx, snap, cfg, false)
 }
 
-// recoverLanding takes up a landing a restart cut off. It takes its place in line at once, and
-// what became of a move is looked at there, so the hub's start waits for nothing.
+// It takes its place in line at once and looks at a move there, so the hub's start waits for nothing.
 func (s *JobStore) recoverLanding(j *Job) {
 	j.mu.Lock()
 	if j.Sync.Pending.Status != "done" && (j.Sync.Landing == nil || j.Sync.Landing.Move == nil) {
@@ -670,8 +651,7 @@ func (s *JobStore) takeUpBranch(ctx context.Context, j *Job, root, branch string
 	return &out
 }
 
-// markedFiles names the files to which the change adds a whole conflict: a single marker line, such
-// as the underline of a heading, is not one.
+// A single marker line, such as the underline of a heading, is not a conflict.
 func markedFiles(ctx context.Context, root, from, to string) ([]string, error) {
 	var out strings.Builder
 	err := runGit(ctx, root, nil, nil, &out, "diff", "--check", "--no-ext-diff", from, to)

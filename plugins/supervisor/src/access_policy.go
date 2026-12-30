@@ -367,7 +367,6 @@ func (r *callerRule) listsOp(tool string) bool {
 	return false
 }
 
-// checkRunAllowed refuses a held job's launch to a caller that may not launch any more.
 func checkRunAllowed(caller callerIdentity) error {
 	policy, err := loadAccessPolicy()
 	if err != nil || policy == nil {
@@ -466,7 +465,6 @@ func machineAccessError(policy *accessPolicy, caller callerIdentity, machine str
 	return nil
 }
 
-// machineCheck answers, for one caller, why policy keeps it off a machine with that entry, or nil.
 func machineCheck(caller callerIdentity) (func(machine string, mpol *machinePolicy) error, error) {
 	policy, err := loadAccessPolicy()
 	if err != nil {
@@ -490,8 +488,7 @@ func checkMachineVisible(ctx context.Context, machine string) error {
 	return check(machine, mpol)
 }
 
-// seenBy returns which of the configured machines the caller may use. Placing answers as if the
-// others were not configured.
+// Placing answers as if the machines a caller may not use were not configured.
 func seenBy(caller callerIdentity, targets map[string]remoteMachine) (func(string) bool, error) {
 	check, err := machineCheck(caller)
 	if err != nil {
@@ -503,7 +500,6 @@ func seenBy(caller callerIdentity, targets map[string]remoteMachine) (func(strin
 	}, nil
 }
 
-// configError is a file of the user's that cannot be read or does not parse.
 type configError struct{ error }
 
 func (e configError) Unwrap() error { return e.error }
@@ -735,8 +731,7 @@ type launchGrant struct {
 	Reports []string
 }
 
-// policyRefusal is a launch the access or model policy says no to, which asking again cannot change.
-// A policy that cannot be read is not one.
+// A policy that cannot be read is not a refusal: asking again may work.
 type policyRefusal struct{ error }
 
 func (r policyRefusal) Unwrap() error { return r.error }

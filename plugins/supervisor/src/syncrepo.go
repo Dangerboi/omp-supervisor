@@ -90,7 +90,6 @@ func gitExitCode(err error) int {
 	return -1
 }
 
-// gitEnv is this process's environment without what would point git elsewhere, and without drop.
 func gitEnv(drop ...string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
@@ -136,7 +135,6 @@ func gitOutput(ctx context.Context, dir string, env []string, args ...string) (s
 	return strings.TrimSuffix(out.String(), "\n"), err
 }
 
-// gitCommit resolves rev to a commit id, or "" when it names none.
 func gitCommit(ctx context.Context, root, rev string) (string, error) {
 	id, err := gitOutput(ctx, root, nil, "rev-parse", "-q", "--verify", rev+"^{commit}")
 	if gitExitCode(err) == 1 {
@@ -145,7 +143,6 @@ func gitCommit(ctx context.Context, root, rev string) (string, error) {
 	return id, err
 }
 
-// unheldCommit returns the first of ids that no ref of the repository reaches.
 func unheldCommit(ctx context.Context, root string, ids []string) (string, error) {
 	for _, id := range ids {
 		if !isObjectID(id) {
@@ -169,8 +166,6 @@ func unheldCommit(ctx context.Context, root string, ids []string) (string, error
 	return "", nil
 }
 
-// repoCommonDir returns the git common dir of the checkout cwd is in, and refuses a folder a
-// snapshot cannot be taken of.
 func repoCommonDir(ctx context.Context, cwd string) (string, error) {
 	if info, err := os.Stat(cwd); err != nil {
 		return "", fmt.Errorf("cannot sync from %q: %w", cwd, err)
@@ -192,8 +187,7 @@ func repoCommonDir(ctx context.Context, cwd string) (string, error) {
 	return gitOutput(ctx, cwd, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
 }
 
-// takeSnapshot commits the files of the checkout cwd is in without changing the repository: new
-// objects go to a temporary folder until keep, and no ref is written before it.
+// The repository is not changed: new objects go to a temporary folder until keep, and no ref is written before it.
 func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (_ *repoSnapshot, err error) {
 	commonDir, err := repoCommonDir(ctx, cwd)
 	if err != nil {
@@ -284,8 +278,7 @@ const (
 	snapshotOwnerFile     = "hub.pid"
 )
 
-// openObjects makes the snapshot's object folder inside the repository's own, so that moving an
-// object in is a rename, and removes what hubs that were killed left there.
+// Inside the repository's own object folder, so that moving an object in is a rename.
 func (s *repoSnapshot) openObjects(ctx context.Context) error {
 	objects, err := gitOutput(ctx, s.Root, nil, "rev-parse", "--path-format=absolute", "--git-path", "objects")
 	if err != nil {
@@ -327,7 +320,6 @@ func dropLeftObjects(objects string) {
 	}
 }
 
-// keep moves the snapshot's objects into the repository and then writes the ref that names them.
 func (s *repoSnapshot) keep(ctx context.Context) error {
 	if s.objects != "" {
 		if err := moveObjects(s.objects, filepath.Dir(s.objects)); err != nil {
@@ -340,7 +332,6 @@ func (s *repoSnapshot) keep(ctx context.Context) error {
 	return err
 }
 
-// discard removes the objects that were not kept.
 func (s *repoSnapshot) discard() {
 	if s.objects != "" {
 		_ = os.RemoveAll(s.objects)
@@ -425,8 +416,6 @@ func refuseUnfinished(ctx context.Context, root string) error {
 	return errors.New("cannot snapshot: " + state + `; finish or abort it, or sync with from: "commit"`)
 }
 
-// unfinished says what is left half done in a worktree: the operation that is under way, "" for
-// none, and whether the index has conflicts.
 func unfinished(ctx context.Context, worktree string) (operation string, unmerged bool, err error) {
 	gitDir, err := gitOutput(ctx, worktree, nil, "rev-parse", "--path-format=absolute", "--git-dir")
 	if err != nil {
@@ -508,7 +497,6 @@ func commitWorktree(ctx context.Context, root, jobID, head string, indexEnv []st
 // "merged", "result", "delivered" or "extra/N"; "" is the prefix of them all.
 func jobRef(jobID, name string) string { return syncRefPrefix + jobID + "/" + name }
 
-// hubCommit commits tree in the hub's own name and points ref at it, where ref is not "".
 func hubCommit(ctx context.Context, root, ref, message, tree string, env []string, parents ...string) (string, error) {
 	args := []string{"commit-tree", "--no-gpg-sign", "-m", message}
 	for _, parent := range parents {
@@ -577,7 +565,6 @@ func isObjectID(s string) bool {
 	return strings.Trim(s, "0123456789abcdef") == ""
 }
 
-// localCommits returns the ids in have that name commits of this repository.
 func localCommits(ctx context.Context, root string, have []string) ([]string, error) {
 	var in strings.Builder
 	for _, id := range have {
@@ -728,7 +715,6 @@ func fetchResult(ctx context.Context, root, jobID, commit string, extras []strin
 	return pointResultBranch(ctx, root, jobID, commit)
 }
 
-// pruneExtras removes the extra refs an earlier collection of the job left past the first keep.
 func pruneExtras(ctx context.Context, root, jobID string, keep int) error {
 	prefix := jobRef(jobID, "extra/")
 	refs, err := gitOutput(ctx, root, nil, "for-each-ref", "--format=%(refname)", prefix)
@@ -840,7 +826,6 @@ func isAncestor(ctx context.Context, root, ancestor, commit string) (bool, error
 	return err == nil, err
 }
 
-// hasAncestor reports whether the repository has ancestor and commit descends from it.
 func hasAncestor(ctx context.Context, root, ancestor, commit string) (bool, error) {
 	have, err := gitCommit(ctx, root, ancestor)
 	if err != nil || have == "" {
@@ -857,7 +842,6 @@ func dropSnapshot(ctx context.Context, root, jobID string) error {
 	return runGit(ctx, root, nil, strings.NewReader(refs+"\n"), nil, "update-ref", "--stdin")
 }
 
-// pathsIn returns those of paths that tree holds.
 func pathsIn(ctx context.Context, root, tree string, paths []string) ([]string, error) {
 	if len(paths) == 0 {
 		return nil, nil

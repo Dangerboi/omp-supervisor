@@ -31,11 +31,10 @@ const (
 	maxProposalBytes   = 16 << 10
 	maxProposedCommand = 4 << 10
 
-	// proposalRetryAfter is how long a proposal that did not work out is not tried again.
 	proposalRetryAfter = 7 * 24 * time.Hour
 )
 
-// proposalState marks a job that works out a repository's commands. It is guarded by the job's mu.
+// Guarded by the job's mu.
 type proposalState struct {
 	// For is the job whose landing asked, which is told what was saved.
 	For      string `json:"for"`
@@ -52,15 +51,13 @@ type proposalState struct {
 	At     time.Time `json:"at,omitempty"`
 }
 
-// proposedRecord is what the hub wrote for one platform, so that a command the user edited since is
-// told apart from its own.
+// So that a command the user edited since is told apart from the hub's own.
 type proposedRecord struct {
 	Setup   string `json:"setup,omitempty"`
 	Check   string `json:"check,omitempty"`
 	Trusted *bool  `json:"trusted,omitempty"`
 }
 
-// wrote reports that the entry still holds command for step as the hub proposed it.
 func (k *configKeys) wrote(platform, step, command string) bool {
 	record, ok := k.proposals[platform]
 	proposed, own := record.Check, k.check
@@ -70,14 +67,12 @@ func (k *configKeys) wrote(platform, step, command string) bool {
 	return ok && command != "" && proposed == command && own != nil && platformCommand(own, platform) == command
 }
 
-// untrusted reports a command the hub proposed that later failed on the unchanged branch.
 func (k *configKeys) untrusted(platform, step, command string) bool {
 	trusted := k.proposals[platform].Trusted
 	return trusted != nil && !*trusted && k.wrote(platform, step, command)
 }
 
-// trusted returns the setup and check to run. A proposal that failed on the unchanged branch is run
-// no more, the other half of it neither; what the user wrote stays.
+// A proposal that failed on the unchanged branch is run no more, neither half of it; what the user wrote stays.
 func (k *configKeys) trusted(platform, setup, check string) (string, string) {
 	if k.untrusted(platform, "check", check) {
 		check = ""
@@ -99,8 +94,7 @@ var proposing sync.Mutex
 // proposalLaunching holds the repositories whose proposal has no job record yet.
 var proposalLaunching = map[string]bool{}
 
-// proposeCommands starts the one job that works out how to check a repository that says nothing
-// about it, at the commit the landing merges onto. The landing does not wait for it.
+// The landing does not wait for it.
 func (s *JobStore) proposeCommands(j *Job, st jobSync, tip string) {
 	ctx, cancel := context.WithTimeout(context.Background(), landCleanupLimit)
 	defer cancel()
@@ -169,8 +163,6 @@ Both run at the top of a fresh checkout of the current commit, through %s on %s,
 		proposalFile, shell, platform)
 }
 
-// proposalBlocked reports a proposal that runs for folder, or one that failed for this platform and
-// configuration not long ago.
 func (s *JobStore) proposalBlocked(folder, platform, fingerprint string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -192,7 +184,6 @@ func (s *JobStore) proposalBlocked(folder, platform, fingerprint string) bool {
 	return false
 }
 
-// proposalConfig reads what configures a repository at commit, and fingerprints it.
 func proposalConfig(ctx context.Context, root, commonDir, commit string) (private, committed *configKeys, fingerprint string, err error) {
 	if private, err = enabledEntry(commonDir); err != nil {
 		return nil, nil, "", err
@@ -223,8 +214,7 @@ var (
 	setsErrexit = regexp.MustCompile(`(?:^|[;&\n])[ \t]*set[ \t]+(?:-[a-zA-Z]*e|-o[ \t]+errexit)`)
 )
 
-// cannotFail reports the one thing the hub can tell of a check without running it on broken code:
-// that its exit status is always 0, since what decides it only prints or succeeds.
+// Without running a check on broken code, the hub can only tell that its exit status is always 0.
 func cannotFail(command string) bool {
 	command = lineGoesOn.ReplaceAllString(commentLine.ReplaceAllString(command, ""), "$1 ")
 	parts := lastOperator.Split(command, -1)
@@ -245,7 +235,6 @@ func cannotFail(command string) bool {
 	return true
 }
 
-// onlySucceeds reports a simple command that runs nothing of the repository and exits 0.
 func onlySucceeds(part string) bool {
 	// Anything that can run another command or redirect makes it more than it looks.
 	if strings.ContainsAny(part, "|&<>$`()") {
@@ -286,7 +275,6 @@ func parseProposal(data []byte) (setup, check string, err error) {
 	return setup, check, nil
 }
 
-// proposalLocked reports a job that fixes a repository's commands instead of doing work of its own.
 func (j *Job) proposalLocked() bool {
 	return j.Sync != nil && j.Sync.Proposal != nil
 }
@@ -295,8 +283,7 @@ func (j *Job) proposalPendingLocked() bool {
 	return j.proposalLocked() && j.Sync.Proposal.State == "" && j.Status != "running"
 }
 
-// decideProposal runs once a proposal job has ended: the hub, not the agent, says whether its
-// commands work. A restart runs it again from what is saved.
+// The hub, not the agent, says whether the commands work. A restart runs this again from what is saved.
 func (s *JobStore) decideProposal(j *Job) {
 	state, reason, saved := s.tryProposal(context.Background(), j)
 	s.dropProposalWork(j)
@@ -328,7 +315,6 @@ func (s *JobStore) decideProposal(j *Job) {
 // else kept them from being tried, and the next landing tries again.
 type proposalVerdict struct{ error }
 
-// readProposal takes the commands from the job's result into its record.
 func (s *JobStore) readProposal(ctx context.Context, j *Job) error {
 	j.mu.RLock()
 	root, result, base, read, failed := j.Sync.Root, j.Sync.Result, j.Sync.Base, j.Sync.Proposal.Read, j.Sync.Error.Text
@@ -387,8 +373,6 @@ func (s *JobStore) readProposal(ctx context.Context, j *Job) error {
 	return s.save(j)
 }
 
-// tryProposal verifies the commands on the unchanged commit and saves them. notice is what the user
-// is told when they were.
 func (s *JobStore) tryProposal(ctx context.Context, j *Job) (state, reason, notice string) {
 	failed := func(err error) (string, string, string) { return proposalFailed, err.Error(), "" }
 	dropped := func(err error) (string, string, string) { return proposalDropped, err.Error(), "" }
@@ -493,8 +477,7 @@ func (s *JobStore) tryProposal(ctx context.Context, j *Job) (state, reason, noti
 		p.Folder, j.ID, st.Base, p.Platform, name, file, p.Check, setup))
 }
 
-// dropProposalWork removes the branch and refs a proposal job's work came back on: only its file
-// was wanted, and that is in the job's record.
+// Only its file was wanted, and that is in the job's record.
 func (s *JobStore) dropProposalWork(j *Job) {
 	j.mu.RLock()
 	root, branch, result := j.Sync.Root, j.Sync.ResultBranch, j.Sync.Result
@@ -553,7 +536,6 @@ func (s *JobStore) distrust(j *Job, st *jobSync, step string) bool {
 	return untrusted
 }
 
-// tellParent keeps a note with the job and tells whoever launched it.
 func (s *JobStore) tellParent(j *Job, note, event string) {
 	j.mu.Lock()
 	j.Sync.Notice = hostNote{j.Machine, strings.TrimSpace(j.Sync.Notice.Text + "\n" + note)}

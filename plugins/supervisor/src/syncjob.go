@@ -56,8 +56,7 @@ type syncSpec struct {
 	// Attached says the change is applied only while the calling session still reads the job.
 	Attached bool
 	// Slot is the place that place reserved for this launch.
-	Slot string
-	// Needs are what a host chosen for this call must have.
+	Slot  string
 	Needs []string
 	agent *agentSpec
 	// prior is set by a continuation, which reuses the finished job's checkout.
@@ -77,9 +76,8 @@ type syncEnd struct {
 type jobSync struct {
 	Phase string `json:"phase,omitempty"`
 	// Pending is how the agent's run ended, until the work is back and the job's status says so.
-	Pending *syncEnd `json:"pending,omitempty"`
-	// Held is set on a job that had to wait for a host.
-	Held *heldLaunch `json:"held,omitempty"`
+	Pending *syncEnd    `json:"pending,omitempty"`
+	Held    *heldLaunch `json:"held,omitempty"`
 	// Placement is how the host was chosen; a continuation makes no choice and has none.
 	Placement *placement `json:"placement,omitempty"`
 	syncPlan
@@ -107,13 +105,12 @@ type syncPlan struct {
 	Kind       string `json:"kind,omitempty"`
 	HostCopy   string `json:"host_copy,omitempty"`
 	// The commands and env file the launch chose, which a later check runs too.
-	Setup    string    `json:"setup,omitempty"`
-	Check    string    `json:"check,omitempty"`
-	Platform string    `json:"platform,omitempty"`
-	EnvFile  string    `json:"env_file,omitempty"`
-	Agent    *jobAgent `json:"agent,omitempty"`
-	// Access is what the job's models run on.
-	Access *modelAccess `json:"access,omitempty"`
+	Setup    string       `json:"setup,omitempty"`
+	Check    string       `json:"check,omitempty"`
+	Platform string       `json:"platform,omitempty"`
+	EnvFile  string       `json:"env_file,omitempty"`
+	Agent    *jobAgent    `json:"agent,omitempty"`
+	Access   *modelAccess `json:"access,omitempty"`
 	// PickID marks a host whose omp takes a session id the hub picks, as its hello said.
 	PickID bool `json:"pick_id,omitempty"`
 	// Land is "branch" for work that must wait on its branch, "apply" for work that is written into
@@ -121,7 +118,6 @@ type syncPlan struct {
 	Land string `json:"land,omitempty"`
 }
 
-// syncRun is the current launch and the background step that works for the job.
 type syncRun struct {
 	// LaunchID names the last launch line written for the job.
 	LaunchID string `json:"launch_id,omitempty"`
@@ -130,10 +126,9 @@ type syncRun struct {
 	// Resume is the session the current omp was asked for; another id in its state means it forked.
 	Resume string `json:"resume,omitempty"`
 	// Resumes counts the resumes since the agent last finished a tool step.
-	Resumes  int `json:"resumes,omitempty"`
-	cancel   context.CancelFunc
-	launched chan struct{}
-	// dropCause says why the hub itself ended the connection to the running omp.
+	Resumes   int `json:"resumes,omitempty"`
+	cancel    context.CancelFunc
+	launched  chan struct{}
 	dropCause string
 	// busySince is the first of the launches the host has refused as busy since the last one it took.
 	busySince time.Time
@@ -142,13 +137,11 @@ type syncRun struct {
 // syncLink is what is known of the connection to the host's omp. A new run replaces it whole.
 type syncLink struct {
 	// HostLive marks that the host may still run this job's omp or command: it is stopped before collecting.
-	HostLive bool `json:"host_live,omitempty"`
-	// Attempts and LastError describe the current reconnect.
+	HostLive  bool     `json:"host_live,omitempty"`
 	Attempts  int      `json:"attempts,omitempty"`
 	LastError hostNote `json:"last_error"`
 }
 
-// syncOutcome is what came back from the run.
 type syncOutcome struct {
 	Result       string     `json:"result,omitempty"`
 	ResultBranch string     `json:"result_branch,omitempty"`
@@ -189,7 +182,6 @@ type syncMerge struct {
 	gone bool
 }
 
-// syncMail is the job's side of the messages between agents.
 type syncMail struct {
 	// Mail holds the job's messages for a parent session that is not registered.
 	Mail []string `json:"team_mail,omitempty"`
@@ -200,11 +192,9 @@ type syncMail struct {
 	NoTeam bool `json:"no_team,omitempty"`
 }
 
-// syncDisposal is the removal of what the job left behind.
 type syncDisposal struct {
 	// Discard marks a job that never ran and still has a snapshot or host checkout to remove.
-	Discard bool `json:"discard,omitempty"`
-	// Removed is when the host's checkout was deleted.
+	Discard bool      `json:"discard,omitempty"`
 	Removed time.Time `json:"removed,omitempty"`
 	// Removing is when a removal of the host's checkout began that is not known to have left it whole.
 	Removing time.Time `json:"removing,omitempty"`
@@ -213,8 +203,7 @@ type syncDisposal struct {
 	removing bool
 }
 
-// gitRoot is where to run git for the job's repository: a linked worktree can be removed while its
-// job runs, and the common dir keeps the refs.
+// A linked worktree can be removed while its job runs; the common dir keeps the refs.
 func (st *jobSync) gitRoot() string {
 	if _, err := os.Stat(st.Root); errors.Is(err, os.ErrNotExist) {
 		return st.CommonDir
@@ -222,7 +211,6 @@ func (st *jobSync) gitRoot() string {
 	return st.Root
 }
 
-// frame is the commit a landing of the job merges from.
 func (st *jobSync) frame() string {
 	return firstNonEmpty(st.FrameBase, st.SetupBase, st.Base)
 }
@@ -254,7 +242,6 @@ func (s *jobSync) next() *jobSync {
 	}
 }
 
-// copyLocked is a copy that reading does not share with the job's own.
 func (s *jobSync) copyLocked() jobSync {
 	st := *s
 	if st.Pending != nil {
@@ -268,7 +255,6 @@ func (s *jobSync) copyLocked() jobSync {
 	return st
 }
 
-// repairingLocked reports the author at work on a repair, or about to be resumed for one.
 func (s *jobSync) repairingLocked() bool {
 	return s.underRepair() &&
 		(s.Phase == syncWorking || s.Phase == syncReconnecting && s.LastError.Text == "")
@@ -281,12 +267,10 @@ func (j *Job) phaseLocked() string {
 	return j.Sync.Phase
 }
 
-// agentOverLocked reports a job whose agent has stopped for good: it is final, or its work is on the way back.
 func (j *Job) agentOverLocked() bool {
 	return j.Status != "running" || j.endingLocked()
 }
 
-// endingLocked reports a synced job whose agent is over and whose work is not back yet.
 func (j *Job) endingLocked() bool {
 	return j.Sync != nil && j.Sync.Pending != nil
 }
@@ -356,7 +340,6 @@ func (j *Job) syncViewLocked() map[string]any {
 			landed["tries"] = tries
 		}
 		if l.Handed {
-			// The frame of what the job's branch holds.
 			landed["handed"], landed["since"] = true, st.frame()
 		}
 		view["landing"] = landed
@@ -385,9 +368,8 @@ func syncDataDir() string {
 	return filepath.Join(homeDir(), ".omp", "supervisor")
 }
 
-// recordSyncEndLocked is the only way a synced job stops being running. The first end wins, except
-// that a cancel replaces one that is not final yet. It reports whether this was the first; a job
-// still preparing is final at once, since nothing ran.
+// The first end wins, except that a cancel replaces one that is not final yet. It reports whether this was the
+// first. A job still preparing is final at once, since nothing ran.
 func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 	st := j.Sync
 	if j.Status != "running" {
@@ -412,7 +394,6 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 	if (preparing || st.Phase == syncSetup) && st.CheckoutID == j.ID {
 		j.SessionID, st.Unstarted = "", true
 	}
-	// Ends a transfer, a setup command, a reconnect, or an omp start waiting for the gateway.
 	if st.cancel != nil {
 		st.cancel()
 	}
@@ -423,14 +404,13 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 	// The first end is that of the author's turn: a later cancel does not undo a finished repair.
 	if r := st.Repair; r != nil {
 		turn, good := *r, end.Status == "done"
-		// What the turn said answers the repair and is read now, once: a follow-up's too, and also
-		// when the repair was collected before or never reached the checkout.
+		// What the turn said answers the repair and is read now, once: also for a follow-up, and when the repair
+		// was collected before or never reached the checkout.
 		if good {
 			turn.confirm(turn.keptAsGiven(j.saidLocked().shown()))
 		}
 		if turn.Open {
 			turn.Done = good
-			// What the job said before its repair comes back where nothing replaced it.
 			if good && turn.Job == j.ID {
 				j.setSaidLocked(j.saidLocked().or(turn.Said))
 			}
@@ -457,7 +437,7 @@ func (j *Job) setEndLocked(end syncEnd) {
 	}
 }
 
-// endJobLocked records how a job's run ended. A synced one is final only once its work is back.
+// A synced job is final only once its work is back.
 func (s *JobStore) endJobLocked(j *Job, end syncEnd) {
 	if j.Sync != nil {
 		s.endSyncLocked(j, end)
@@ -466,7 +446,6 @@ func (s *JobStore) endJobLocked(j *Job, end syncEnd) {
 	j.setEndLocked(end)
 }
 
-// failSyncLocked ends a synced job for a reason of the hub's, which stays its report.
 func (s *JobStore) failSyncLocked(j *Job, report string, exitCode int) {
 	j.pinHostReportLocked(report)
 	s.endSyncLocked(j, syncEnd{Status: "error", ExitCode: exitCode})
@@ -483,8 +462,7 @@ func (s *JobStore) endSyncLocked(j *Job, end syncEnd) {
 	}
 }
 
-// syncExitedLocked takes over a synced job whose ssh process exited. A lost connection is
-// reconnected; any other exit without a finished turn is never a success.
+// A lost connection is reconnected; any other exit without a finished turn is never a success.
 func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string) {
 	if j.Status != "running" {
 		return
@@ -544,8 +522,7 @@ func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string
 	s.endSyncLocked(j, end)
 }
 
-// gatewayMoved ends the connection of a job whose ssh forwards to a gateway port that was given up.
-// The reconnect that follows gets a lease on the new one.
+// The job's ssh forwards to a gateway port that was given up; the reconnect gets a lease on the new one.
 func (s *JobStore) gatewayMoved(jobID string) {
 	j := s.get(jobID)
 	if j == nil {
@@ -589,8 +566,8 @@ func (s *JobStore) publishSync(j *Job) {
 	compressCaptureLogged(s, j)
 }
 
-// beginStartLocked opens a background step that works for the job: the job's end cancels ctx, and what
-// stops the agent waits until done is called. The job's mu is held, or nothing else has the job yet.
+// The job's end cancels ctx, and what stops the agent waits until done is called. The job's mu is held, or nothing
+// else has the job yet.
 func (st *jobSync) beginStartLocked() (ctx context.Context, done func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	launched := make(chan struct{})
@@ -674,7 +651,6 @@ func (s *JobStore) discardSync(j *Job) {
 	defer cancel()
 	j.mu.RLock()
 	id, machine, root := j.ID, j.Machine, j.Sync.Root
-	// A held job never sent anything to a host.
 	sent := j.Sync.Held == nil || j.Sync.Held.Sent
 	hasAgent := j.Sync.Agent != nil
 	j.mu.RUnlock()
@@ -795,7 +771,6 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 	return resp, true
 }
 
-// recoverSync marks, while the store loads, what of a saved job cannot be trusted.
 func (s *JobStore) recoverSync(j *Job) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -810,7 +785,6 @@ func (s *JobStore) recoverSync(j *Job) {
 	}
 }
 
-// settleUnstarted takes up a job that a restart caught before its omp started.
 func (s *JobStore) settleUnstarted(j *Job) {
 	j.mu.Lock()
 	phase := j.Sync.Phase
@@ -818,7 +792,6 @@ func (s *JobStore) settleUnstarted(j *Job) {
 		j.mu.Unlock()
 		return
 	}
-	// A held job whose omp never ran waits again.
 	if j.Sync.Held != nil {
 		j.mu.Unlock()
 		s.waitAgain(j)

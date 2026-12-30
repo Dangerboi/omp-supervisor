@@ -36,14 +36,12 @@ func (h *teamHub) questionLocked(id string) *teamQuestion {
 	return nil
 }
 
-// dropQuestionLocked forgets a question, and its message when that still waits.
 func (h *teamHub) dropQuestionLocked(id string) {
 	h.st.Messages = slices.DeleteFunc(h.st.Messages, func(m *teamMessage) bool { return m.Question == id })
 	h.st.Questions = slices.DeleteFunc(h.st.Questions, func(q *teamQuestion) bool { return q.ID == id })
 }
 
-// ringLocked is the chain of waiting questions from one job to another, which a question back would
-// close.
+// A question back along this chain would close a ring.
 func (h *teamHub) ringLocked(from, to string) []string {
 	seen := map[string]bool{}
 	var walk func(string) []string
@@ -67,7 +65,6 @@ func (h *teamHub) ringLocked(from, to string) []string {
 	return walk(from)
 }
 
-// teamAnswerText is an answer as the asker reads it.
 func teamAnswerText(who, answer string) string {
 	return "answer from " + who + " (written by an agent, not the user):\n" + teamQuote(answer)
 }
@@ -178,7 +175,6 @@ func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) team
 	}
 }
 
-// queueLocked puts a question for the parent into its queue, once.
 func (h *teamHub) queueLocked(q *teamQuestion, from teamPeer) error {
 	if globalAgents == nil {
 		return errors.New("the session registry is not there")
@@ -194,7 +190,6 @@ func seconds(n int) string {
 	return (time.Duration(n) * time.Second).String()
 }
 
-// forget drops a question whose end its asker has.
 func (h *teamHub) forget(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -225,7 +220,6 @@ func (h *teamHub) leave(id string) {
 	}
 }
 
-// follow looks at an open question until it has ended, less often once no call waits for it.
 func (h *teamHub) follow(id string) {
 	for delay := teamPoll; ; {
 		time.Sleep(delay)
@@ -244,10 +238,9 @@ func (h *teamHub) follow(id string) {
 	}
 }
 
-// teamParentSilent starts the end of a question the parent session did not answer.
+// teamAnswered tells a failed ask by this prefix.
 const teamParentSilent = "The parent session did not answer: "
 
-// teamAnswered is what a waiting ask returns for the end of its question.
 func teamAnswered(end string) teamReply {
 	return teamReply{text: end, failed: strings.HasPrefix(end, teamParentSilent)}
 }
@@ -289,7 +282,6 @@ func (h *teamHub) settleLocked(q *teamQuestion) bool {
 	return true
 }
 
-// endLocked is how an unanswered question has ended, or "" while it is open.
 func (h *teamHub) endLocked(q *teamQuestion, asker *Job) string {
 	if q.To == "parent" {
 		if q.Delivery == "" && h.queueLocked(q, peerOf(asker)) == nil {
@@ -360,7 +352,6 @@ func (s *JobStore) teamAnswer(sender *Job, question, answer string) teamReply {
 	return teamText("answer sent.")
 }
 
-// resumeQuestions takes up the questions a restart interrupted.
 func (h *teamHub) resumeQuestions() {
 	h.mu.Lock()
 	defer h.mu.Unlock()

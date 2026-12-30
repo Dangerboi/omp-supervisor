@@ -9,5 +9,5 @@ func detachFromTerminal(cmd *exec.Cmd) {
 	configureChildProcess(cmd)
 }
 
-// endGently has no gentler way here than the one detachFromTerminal set.
+// Windows has no gentler way than the one detachFromTerminal set.
 func endGently(*exec.Cmd) {}

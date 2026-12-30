@@ -12,10 +12,9 @@ import (
 )
 
 const (
-	landRepairing      = "repairing"
-	defaultRepairTries = 2
-	maxRepairTries     = 10
-	// repairStem marks the ref of the commit that a repair's checkout is set to.
+	landRepairing         = "repairing"
+	defaultRepairTries    = 2
+	maxRepairTries        = 10
 	repairStem            = "repair-"
 	maxRepairOutput       = 8000
 	maxRepairEndedMessage = 300
@@ -23,7 +22,6 @@ const (
 	keepAsGiven = "KEEP AS GIVEN: "
 )
 
-// repairFailure is a conflict or a failed check that the job's author can be asked to fix.
 type repairFailure struct {
 	// reason is for the result, detail for the author. failed and failedDetail are those of the
 	// conflict or check that a later failure of the repair itself goes back to; empty means these.
@@ -87,8 +85,7 @@ func (s *jobSync) setsAside(jobID string) bool {
 	return r != nil && r.Open && !r.Done && r.Job == jobID
 }
 
-// buildsOn reports whether the collected commit descends from the open repair's, which means the
-// checkout was really set to it.
+// Only a commit that descends from the repair's shows that the checkout was really set to it.
 func (r *repairRecord) buildsOn(ctx context.Context, root, commit string) (bool, error) {
 	if r == nil || !r.Open || commit == "" {
 		return false, nil
@@ -96,7 +93,6 @@ func (r *repairRecord) buildsOn(ctx context.Context, root, commit string) (bool,
 	return hasAncestor(ctx, root, r.Commit, commit)
 }
 
-// keptAsGiven are the files the repair asked about that said decides to leave as they are.
 func (r *repairRecord) keptAsGiven(text string) []string {
 	var kept []string
 	for _, line := range strings.Split(text, "\n") {
@@ -108,7 +104,6 @@ func (r *repairRecord) keptAsGiven(text string) []string {
 	return kept
 }
 
-// confirm takes the files the author keeps as given off the undecided ones.
 func (r *repairRecord) confirm(kept []string) {
 	if len(kept) == 0 {
 		return
@@ -121,8 +116,7 @@ func (r *repairRecord) confirm(kept []string) {
 	}
 }
 
-// closeRepairLocked is the one place a repair stops being open: a turn that ended well was
-// collected. built says its work builds on the repair's commit.
+// The one place a repair stops being open. built says its work builds on the repair's commit.
 func (j *Job) closeRepairLocked(built bool) bool {
 	r := j.Sync.Repair
 	if r == nil || !r.Open || !r.Done {
@@ -139,7 +133,6 @@ func (j *Job) closeRepairLocked(built bool) bool {
 	return true
 }
 
-// pruneUndecided drops the undecided files that result changed, and returns the rest.
 func (s *JobStore) pruneUndecided(ctx context.Context, j *Job, root, result string) ([]string, error) {
 	j.mu.RLock()
 	r := j.Sync.Repair
@@ -224,8 +217,7 @@ func conflictFailure(ctx context.Context, root, branch, tip, tree string, confli
 	}, nil
 }
 
-// repairPrompt is the turn that asks for the repair. apply says the job writes into the caller's
-// folder, so that f.tip is a snapshot of it.
+// apply means that the job writes into the caller's folder, so that f.tip is a snapshot of it.
 func repairPrompt(branch, check string, apply bool, f *repairFailure, try, of int) string {
 	var b strings.Builder
 	if apply {
@@ -258,8 +250,6 @@ func repairPrompt(branch, check string, apply bool, f *repairFailure, try, of in
 	return b.String()
 }
 
-// startRepair sets the author's checkout to the branch tip merged with its change and resumes its
-// session. When it does not, the returned outcome says why the work waits.
 func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (bool, landOutcome) {
 	j.mu.RLock()
 	st := *j.Sync
@@ -389,7 +379,6 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	return true, landOutcome{}
 }
 
-// underRepair reports a landing that waits for the job's author to repair it.
 func (s *jobSync) underRepair() bool {
 	return s.Landing != nil && s.Landing.State == landRepairing
 }
@@ -448,8 +437,7 @@ func (j *Job) endRepairLocked() {
 	l.Reason = hostNote{j.Machine, why + cutMiddle(l.Reason.Text, maxLandReason-len(why))}
 }
 
-// setAside turns the commit of an unfinished repair into an extra one, so that the job's branch keeps
-// its last complete result.
+// The job's branch keeps its last complete result.
 func setAside(found hostCollected, result string) (hostCollected, bool) {
 	if !found.Changed || result == "" || found.Commit == result {
 		return found, false

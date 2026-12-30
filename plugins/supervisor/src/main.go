@@ -240,8 +240,7 @@ type Job struct {
 	Sync *jobSync `json:"sync,omitempty"`
 
 	// ReportFrom is the machine whose words, or ssh's about it, the hub quoted in Report.
-	ReportFrom string `json:"report_from,omitempty"`
-	// hostDown is what the answer to this job's launch says about hosts that did not answer.
+	ReportFrom        string `json:"report_from,omitempty"`
 	hostDown          []hostDownInfo
 	Subagents         []subagentRecord `json:"subagents,omitempty"`
 	SubagentsRecorded bool             `json:"subagents_recorded,omitempty"`
@@ -492,7 +491,7 @@ func (s *JobStore) loadAll() {
 		j.armCompletionLocked()
 		s.jobs[j.ID] = &j
 
-		// resumeSyncJobs arms a synced job: its deadline ends in work that needs the other stores.
+		// A synced job's deadline is armed by resumeSyncJobs: it ends in work that needs the other stores.
 		if j.Sync == nil {
 			s.armDeadlineLocked(&j)
 		}
@@ -673,7 +672,6 @@ func extractTitle(prompt string) string {
 	return "OMP Subagent Task"
 }
 
-// askedModel reads the model a launch asks for. An empty one is the default role.
 func askedModel(selector, thinkingArg string) (rawModel, modelName, thinking string) {
 	rawModel = strings.TrimSpace(selector)
 	if rawModel == "" || rawModel == defaultModelSelector {
@@ -1565,14 +1563,11 @@ type jobSpec struct {
 	// ctx ends when a synced job stops wanting the omp that is being started.
 	ctx context.Context
 	// lease is the one the launch chose its model access with, for the first omp start.
-	lease *gatewayLease
-	// prepared is set for a launch whose host was chosen.
+	lease    *gatewayLease
 	prepared *preparedLaunch
-	// HostDown says what the caller does about a host that does not answer.
 	HostDown string
 	// asked is the launch before a host's rules were applied to it, which a held job keeps.
-	asked *jobSpec
-	// release is set when a held job's host may have answered.
+	asked   *jobSpec
 	release *heldRelease
 }
 
@@ -1656,11 +1651,10 @@ func startJob(spec jobSpec) (*Job, error) {
 		return nil, err
 	}
 	rawModel, modelName := want.Raw, want.Model
-	askedName := modelName // before a destination routes it
+	askedName := modelName
 	spec.Tools = grant.Tools
 	kept := spec.kept()
 	agent := kept.Agent
-	// A first launch carries the definition itself; every later one what the job kept of it.
 	// A definition the launch carries is already in the grant's tools.
 	if agent != nil && (spec.Sync == nil || spec.Sync.agent == nil) {
 		if spec.Tools, err = agentTools(agent.Name, grant.Tools, nil, agent.NoSpawn); err != nil {
@@ -1748,8 +1742,7 @@ func startJob(spec jobSpec) (*Job, error) {
 		logPath = filepath.Join(store.logsDir, fmt.Sprintf("%s.log", jobID))
 	}
 
-	// decide writes on a job what this launch, for this host, says of it. A held job gets it again when
-	// it is released, so what depends on the host is set here.
+	// A held job gets this again when it is released, so what depends on the host is set here.
 	decide := func(job *Job) {
 		job.Machine, job.Steerable = spec.Machine, spec.Steerable
 		job.Model, job.ModelResolved, job.ThinkingRequested = rawModel, "", thinking
@@ -1812,7 +1805,6 @@ func startJob(spec jobSpec) (*Job, error) {
 			return nil, err
 		}
 		defer func() {
-			// A lease outlives only a job that still runs.
 			if !workerStarted && !spec.attach.running() {
 				hubGateway().Revoke(jobID)
 			}
@@ -1964,7 +1956,6 @@ func startJob(spec jobSpec) (*Job, error) {
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 	}
-	// wait stands for cmd.Wait; an ssh with a forward has its own.
 	var wait func() error
 	var port int
 	if lease != nil {
@@ -1986,7 +1977,6 @@ func startJob(spec jobSpec) (*Job, error) {
 		job.PID = cmd.Process.Pid
 	}
 	if remote != nil {
-		// abandon ends an ssh whose launch never reached the host.
 		abandon := func(err error) (*Job, error) {
 			stdin.Close()
 			cancelFn()
@@ -2177,7 +2167,6 @@ func startJob(spec jobSpec) (*Job, error) {
 
 const defaultRPCExitGrace = 60 * time.Second
 
-// reapKillWait is how long a child has to end after SIGTERM before it is killed.
 var reapKillWait = 5 * time.Second
 
 func rpcExitGrace() time.Duration {
@@ -2341,7 +2330,6 @@ func launchRun(spec jobSpec, resumeJobID string) (*Job, error) {
 	}
 	job, err := startJob(spec)
 	if err != nil && spec.Sync != nil && spec.Sync.Slot != "" {
-		// A launch for no machine gives its reserved place back.
 		globalStore.takeSlot(spec.Sync.Slot, "", "")
 	}
 	return job, err
@@ -2691,7 +2679,6 @@ func handleCancel(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	return cancelJob(ctx, job)
 }
 
-// cancelJob ends a job, for its caller or for one that gave its launch up.
 func cancelJob(ctx context.Context, job *Job) (*mcp.CallToolResult, error) {
 	id := job.ID
 	if job.Backend != "" {

@@ -484,7 +484,6 @@ func completionAgentText(job *Job, eventID string) string {
 		"\n\nThis is completion notice " + eventID + " for a job you launched; result{job_id: \"" + id + "\"} has the full report. " + completionGuidance(reason)
 }
 
-// completionReportLocked is what a completion notice reports, the parts a host had words in marked.
 func (j *Job) completionReportLocked() []hostNote {
 	var parts []hostNote
 	for _, text := range j.saidLocked().parts() {

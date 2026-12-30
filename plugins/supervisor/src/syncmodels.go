@@ -37,9 +37,7 @@ func (a *modelAccess) providers() []string {
 	return out
 }
 
-// jobConfig is the config of one omp start: base, the fallback plan's, then what --tools cannot say of the
-// agent, then what this machine's model access adds. It leaves base unchanged and returns it when nothing
-// is added.
+// base is not changed, and is returned as is when nothing is added.
 func jobConfig(base map[string]any, agent *jobAgent, tools []string, access *modelAccess) map[string]any {
 	out := map[string]any{}
 	maps.Copy(out, base)
@@ -87,7 +85,6 @@ func jobConfig(base map[string]any, agent *jobAgent, tools []string, access *mod
 	return out
 }
 
-// modelWanted is what a synced launch asks of the models.
 type modelWanted struct {
 	Raw, Model, Thinking string
 	Plan                 fallbackPlan
@@ -154,7 +151,6 @@ func withLevel(model, level string) string {
 	return model + ":" + level
 }
 
-// hubServed is the models this machine's omp has a login for.
 func hubServed(ctx context.Context) map[string]bool {
 	served := map[string]bool{}
 	for _, model := range hubModels(ctx, true).Catalog {
@@ -163,7 +159,6 @@ func hubServed(ctx context.Context) map[string]bool {
 	return served
 }
 
-// resolve is hubSelector with the destination's routing.
 func (want modelWanted) resolve(ctx context.Context, selector string, roles map[string]string) (string, string) {
 	model, level := hubSelector(ctx, selector, roles)
 	if want.Destination != nil && model != "" {
@@ -172,7 +167,6 @@ func (want modelWanted) resolve(ctx context.Context, selector string, roles map[
 	return model, level
 }
 
-// forbidding is the first rule that keeps the model out, or nil.
 func (want modelWanted) forbidding(model string) *modelRule {
 	for i := range want.Rules {
 		if !want.Rules[i].admits(model) {
@@ -191,7 +185,6 @@ const (
 	modelUnnamed               // this machine names no model, and the host lists none
 )
 
-// modelFit says whether a job's model can run on a host, and how.
 type modelFit struct {
 	// Selector is what was asked, for messages. Model is "" when this machine names none for it, and
 	// then the host's settings decide.
@@ -200,13 +193,10 @@ type modelFit struct {
 	// runs only through this machine's gateway.
 	Available []string
 	Refusal   modelRefusal
-	// Ruled says which rule refused the model.
-	Ruled string
+	Ruled     string
 }
 
-// fitModel is the one answer, for a launch and for the choice of a host, to whether the job's model can
-// run there. roles are this machine's, serves is the models it has a login for, and has asks the host
-// which of the given ones it has a login for. It takes no lease, so that every host can be asked.
+// It takes no lease, so that every host can be asked.
 func fitModel(ctx context.Context, remote *remoteMachine, want modelWanted, roles map[string]string, serves func() map[string]bool, has func(context.Context, []string) ([]string, error)) (modelFit, error) {
 	fit := modelFit{Selector: firstNonEmpty(want.Model, want.Raw)}
 	if want.Destination != nil && want.Model != "" && !isModelRoleSelector(want.Raw) {
@@ -238,7 +228,6 @@ func fitModel(ctx context.Context, remote *remoteMachine, want modelWanted, role
 	return fit, err
 }
 
-// refusalThere says why placement leaves the host out, or "".
 func (fit modelFit) refusalThere() string {
 	switch fit.Refusal {
 	case modelRuledOut:
@@ -251,8 +240,6 @@ func (fit modelFit) refusalThere() string {
 	return ""
 }
 
-// jobModels is what a job on model may ask for: the model, its fallbacks and this machine's roles, as
-// far as the rules admit them.
 func jobModels(ctx context.Context, want modelWanted, hub machineModels, model string) (ids []string, chains map[string][]string, roles map[string]string) {
 	ids = []string{model}
 	need := func(candidate string) bool {
@@ -310,8 +297,6 @@ func jobModels(ctx context.Context, want modelWanted, hub machineModels, model s
 	return ids, chains, roles
 }
 
-// chainsWithin keeps of each chain the entries whose model is one of models, and returns nil when none
-// is left.
 func chainsWithin(chains map[string][]string, models []string) map[string][]string {
 	var out map[string][]string
 	for key, chain := range chains {
@@ -421,7 +406,6 @@ var (
 	globalModelGateway *modelGateway
 )
 
-// hubGateway is the one gateway of this hub.
 func hubGateway() *modelGateway {
 	modelGatewayMu.Lock()
 	defer modelGatewayMu.Unlock()
@@ -431,7 +415,6 @@ func hubGateway() *modelGateway {
 	return globalModelGateway
 }
 
-// pruneModelGateway drops what an earlier hub left for jobs that are over, and its servers.
 func pruneModelGateway(store *JobStore) {
 	gateway := hubGateway()
 	goSync(func() {
@@ -447,7 +430,6 @@ func pruneModelGateway(store *JobStore) {
 	})
 }
 
-// gatewayLease returns the lease of one omp start: the launch's own for the first, else a new one.
 func (spec jobSpec) gatewayLease(jobID string, access *modelAccess) (*gatewayLease, error) {
 	if spec.lease != nil && !spec.lease.movedAway() {
 		return spec.lease, nil

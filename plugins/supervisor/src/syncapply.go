@@ -14,11 +14,9 @@ import (
 	"time"
 )
 
-// A job that applies puts its change into the folder it was started from, as uncommitted edits: the
-// merge is that of a landing, onto a new snapshot of the folder, and git writes it through an index
-// of its own, so the folder's index stays as it is. Nothing is committed, so no check or hook runs.
-// The folder's index.lock is held for the check and the write, so that no git command of the user's
-// runs in between.
+// An applied job's change reaches the folder as uncommitted edits: nothing is committed, so no check or hook runs,
+// and git writes through an index of its own, so the folder's index stays as it is. The folder's index.lock is
+// held for the check and the write, so that no git command of the user's runs in between.
 const (
 	applyStem   = "apply-"
 	applyFolder = "your folder"
@@ -32,9 +30,6 @@ var (
 	applyWatchWait  = 30 * time.Second
 )
 
-// watched notes that the session that started the job read its events, or says that it is ending.
-// A job its session reads is attached to it from then on, and from a continuation's first read the
-// limit on an unread job runs.
 func (s *JobStore) watched(j *Job, session string, gone bool) {
 	j.mu.Lock()
 	if j.Sync == nil || session == "" || session != j.RootSessionID {
@@ -53,8 +48,7 @@ func (s *JobStore) watched(j *Job, session string, gone bool) {
 	}
 }
 
-// sessionThere waits for a look of the session that started an attached job, which a hub that has
-// just restarted has not seen yet.
+// A hub that has just restarted has not seen the session yet, so this waits for its next look.
 func sessionThere(ctx context.Context, j *Job) bool {
 	for deadline := time.Now().Add(applyWatchWait); ; {
 		j.mu.RLock()
@@ -76,15 +70,14 @@ func sessionThere(ctx context.Context, j *Job) bool {
 	}
 }
 
-// applyDir holds the index of a job's apply, at a path a restart knows.
+// A restart knows this path.
 func applyDir(jobID string) string { return filepath.Join(syncDataDir(), "apply", jobID) }
 
 func applyIndex(jobID string) string { return filepath.Join(applyDir(jobID), "index") }
 
 func indexEnv(index string) []string { return []string{"GIT_INDEX_FILE=" + index} }
 
-// folderNow commits the folder's files, ignored ones left out, without touching its index. The
-// returned index, which env names, holds that commit with the files' stat data.
+// The folder's own index is not touched; env names the one that holds the commit.
 func folderNow(ctx context.Context, root, jobID string) (commit string, env []string, err error) {
 	if err := refuseUnfinished(ctx, root); err != nil {
 		return "", nil, err
@@ -111,8 +104,7 @@ func folderNow(ctx context.Context, root, jobID string) (commit string, env []st
 	return commit, env, err
 }
 
-// holdIndex takes the folder's index.lock as git does, and waits for one that a git command holds
-// for a moment. The file says whose it is, so that a restart knows its own.
+// The lock file says whose it is, so that a restart knows its own.
 func holdIndex(ctx context.Context, root, jobID string) (release func(), err error) {
 	lock, err := indexLock(ctx, root)
 	if err != nil {
@@ -140,8 +132,8 @@ func holdIndex(ctx context.Context, root, jobID string) (release func(), err err
 	return release, nil
 }
 
-// placeLock makes lock holding mine: written to draft and linked into place, so that it is never
-// there half written. It fails with fs.ErrExist while the lock is taken.
+// Written to draft and linked into place, so that the lock is never there half written. Fails with fs.ErrExist
+// while it is taken.
 func placeLock(lock, draft string, mine []byte) error {
 	defer os.Remove(draft)
 	// A draft a killed hub left may still be the lock under its other name: writing into it would
@@ -166,7 +158,6 @@ func placeLock(lock, draft string, mine []byte) error {
 	return err
 }
 
-// noSession says why no session is there to take an attached job's work.
 func (j *Job) noSession() string {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
@@ -176,14 +167,12 @@ func (j *Job) noSession() string {
 	return landSessionEnded
 }
 
-// landingOverLocked reports a landing that was canceled, or whose job has nothing to land any more.
 func (j *Job) landingOverLocked(ctx context.Context) bool {
 	st := j.Sync
 	return ctx.Err() != nil || st.Landing.cancelAsked || j.Status != "running" || st.Pending == nil || st.Pending.Status != "done"
 }
 
-// applyStop says why nothing may be written any more, "" when it may. It is asked right before the
-// write.
+// Asked right before the write.
 func (j *Job) applyStop(ctx context.Context) string {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
@@ -197,9 +186,7 @@ func (j *Job) applyStop(ctx context.Context) string {
 	return ""
 }
 
-// applyToFolder writes what tree changes against the folder's snapshot tip into the folder. again
-// says that nothing was written because the folder changed, so it has to be merged anew; the outcome
-// then says why, should that go on.
+// again means that nothing was written because the folder changed: merge anew.
 func (s *JobStore) applyToFolder(ctx context.Context, j *Job, root, tip string, env []string, tree string) (outcome landOutcome, again bool) {
 	changed, err := landChangedPaths(ctx, root, tip, tree)
 	if err != nil {
@@ -281,8 +268,8 @@ func (s *JobStore) applyToFolder(ctx context.Context, j *Job, root, tip string, 
 	return appliedOutcome(writeCtx, root, env, tip, after), false
 }
 
-// appliedOutcome looks for what was written. What git only noted in the index, as it does outside a
-// sparse checkout or for a submodule, is not in the folder: then all of it is taken back.
+// What git only noted in the index, as outside a sparse checkout or for a submodule, is not in the folder: then
+// all of it is taken back.
 func appliedOutcome(ctx context.Context, root string, env []string, before, after string) landOutcome {
 	kept, err := indexOnly(ctx, root, env, before, after)
 	if err == nil && len(kept) == 0 {
@@ -297,8 +284,6 @@ func appliedOutcome(ctx context.Context, root string, env []string, before, afte
 	return landWait("git cannot write %s in %s, where it is marked skip-worktree, outside the sparse checkout or a submodule", namedPaths(kept), root)
 }
 
-// indexOnly returns those of paths that the index env names holds as after does and the folder does
-// not.
 func indexOnly(ctx context.Context, root string, env []string, before, after string) ([]string, error) {
 	flags, err := gitOutput(ctx, root, env, "ls-files", "-v", "-z")
 	if err != nil {
@@ -340,8 +325,6 @@ func indexOnly(ctx context.Context, root string, env []string, before, after str
 	return kept, nil
 }
 
-// editedSince reports whether one of paths changed, or appeared, since the index that env names was
-// written.
 func editedSince(ctx context.Context, root string, env, paths []string) (bool, error) {
 	dirty, err := gitOutput(ctx, root, env, "diff-files", "-z", "--name-only", "--no-renames")
 	if err != nil {
@@ -358,7 +341,6 @@ func editedSince(ctx context.Context, root string, env, paths []string) (bool, e
 	return slices.ContainsFunc(paths, func(path string) bool { return found[path] }), nil
 }
 
-// partialApply says what is left of a write that stopped halfway, and how to finish or undo it.
 func partialApply(ctx context.Context, root, before, after string, paths []string, cause error) landOutcome {
 	gitDir, err := gitOutput(ctx, root, nil, "rev-parse", "--absolute-git-dir")
 	if err != nil {
@@ -385,8 +367,7 @@ func partialApply(ctx context.Context, root, before, after string, paths []strin
 	return out
 }
 
-// takeUpApply looks at the write into the folder that a restart cut off. nil says that it wrote
-// nothing.
+// nil means that it wrote nothing.
 func takeUpApply(ctx context.Context, jobID string, move landMove) *landOutcome {
 	root := move.Worktree
 	unread := func(err error) *landOutcome {
@@ -448,9 +429,7 @@ var (
 	attachedLook   = time.Second
 )
 
-// endUnread cancels an attached job that no session has read for attachedUnread while its agent is
-// still to finish: nothing would take its work. It counts its own looks, so that the time a
-// machine slept, when no session could read, is not counted.
+// It counts its own looks, so that time the machine slept, when no session could read, does not count.
 func (s *JobStore) endUnread(j *Job) {
 	goSync(func() {
 		var quiet time.Duration

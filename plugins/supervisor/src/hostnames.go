@@ -19,25 +19,20 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
-// hostNote is text that a host or ssh had a part in, stored as said, with the machine it is about.
-// An answer shows it through a hostView, which takes out the names its caller may not use.
-//
-// The rule: the name of a hidden host is removed from text that a host or ssh had a part in, never
-// from an agent's own report, and an answer's machine field is not filtered. So a note about no
-// machine is shown as it is, and no answer is filtered as a whole.
+// hostNote is text that a host or ssh had a part in, kept as said; an answer shows it through a hostView, which
+// takes out the names its caller may not use. Only such text is filtered: never an agent's own report or an
+// answer's machine field.
 type hostNote struct {
 	Machine string `json:"machine,omitempty"`
 	Text    string `json:"text,omitempty"`
 }
 
-// hostWarnsLocked keeps warnings the job's host worded, which may quote file names and git.
 func (j *Job) hostWarnsLocked(warnings []string) {
 	for _, text := range warnings {
 		j.Sync.addWarningsLocked(j.Machine, hostText(text))
 	}
 }
 
-// addWarningsLocked keeps what was said about machine, each text once.
 func (s *jobSync) addWarningsLocked(machine string, warnings ...string) {
 	for _, text := range warnings {
 		if !slices.ContainsFunc(s.Warnings, func(n hostNote) bool { return n.Text == text }) {
@@ -46,20 +41,16 @@ func (s *jobSync) addWarningsLocked(machine string, warnings ...string) {
 	}
 }
 
-// hostReportLocked sets a report of the hub's that quotes what a host or ssh said.
 func (j *Job) hostReportLocked(report string) {
 	j.Report, j.ReportFrom = report, j.Machine
 }
 
-// quotedLocked is the job's report, or the part of it in text, as a note.
 func (j *Job) quotedLocked(text string) hostNote { return hostNote{j.ReportFrom, text} }
 
-// The records of crons and schedules keep a note's text and machine in two fields.
 func (r *CronRun) errorNote() hostNote  { return hostNote{r.ErrorFrom, r.Error} }
 func (r *CronRun) reportNote() hostNote { return hostNote{r.ReportFrom, r.Report} }
 func (s *Schedule) errorNote() hostNote { return hostNote{s.ErrorFrom, s.Error} }
 
-// pinHostReportLocked sets such a report as the last word: nothing its omp says replaces it.
 func (j *Job) pinHostReportLocked(report string) {
 	j.hostReportLocked(report)
 	j.reportPinned = true
@@ -67,7 +58,6 @@ func (j *Job) pinHostReportLocked(report string) {
 
 const withheldHostText = "(withheld: the Supervisor cannot read its machines or policy file, so it cannot tell which host names you may see)"
 
-// hostView shows the host texts of one answer to a caller. It reads nothing until a text needs it.
 type hostView struct {
 	caller callerIdentity
 	loaded bool
@@ -77,7 +67,6 @@ type hostView struct {
 
 func viewFor(caller callerIdentity) *hostView { return &hostView{caller: caller} }
 
-// clean takes the names the caller may not use out of a text that quotes a host.
 func (v *hostView) clean(text string) string {
 	if text == "" {
 		return ""
@@ -95,18 +84,16 @@ func (v *hostView) clean(text string) string {
 	return text
 }
 
-// jsonToolResult is the answer of a tool. Every JSON answer is made by it, by jsonResult or by
-// result, which show the host texts in it to the caller.
+// Every JSON answer must be made by jsonToolResult, jsonResult or hostView.result, which show the host texts in it
+// to the caller.
 func jsonToolResult(ctx context.Context, payload any) (*mcp.CallToolResult, error) {
 	return viewFor(callerFrom(ctx)).result(payload)
 }
 
-// jsonResult is jsonToolResult with an indented answer.
 func jsonResult(ctx context.Context, payload any) (*mcp.CallToolResult, error) {
 	return textAnswer(json.MarshalIndent(viewFor(callerFrom(ctx)).show(payload), "", "  "))
 }
 
-// result is the answer of a tool that has already used v on parts of it.
 func (v *hostView) result(payload any) (*mcp.CallToolResult, error) {
 	return textAnswer(json.Marshal(v.show(payload)))
 }
@@ -118,7 +105,6 @@ func textAnswer(data []byte, err error) (*mcp.CallToolResult, error) {
 	return mcp.NewToolResultText(string(data)), nil
 }
 
-// text shows a note; one about no machine quotes no host.
 func (v *hostView) text(note hostNote) string {
 	if note.Machine == "" {
 		return note.Text
@@ -126,8 +112,7 @@ func (v *hostView) text(note hostNote) string {
 	return v.clean(note.Text)
 }
 
-// show returns an answer with every note in it as its text for the caller. A map is changed in
-// place, but only where it holds a note, since an answer can share maps with a stored record.
+// A map is changed in place, but only where it holds a note, since an answer can share maps with a stored record.
 func (v *hostView) show(value any) any {
 	switch t := value.(type) {
 	case hostNote:
@@ -166,7 +151,6 @@ func (v *hostView) show(value any) any {
 	return value
 }
 
-// hostFault is an error that quotes a host or ssh.
 type hostFault interface {
 	error
 	quotesHost()
@@ -175,19 +159,16 @@ type hostFault interface {
 func (*hostUnreachable) quotesHost() {}
 func (*hostError) quotesHost()       {}
 
-// hostSaid marks an error made of what a host or ssh said.
 type hostSaid struct{ error }
 
 func (e hostSaid) Unwrap() error { return e.error }
 func (hostSaid) quotesHost()     {}
 
-// quotesHost reports that err was made of what a host or ssh said.
 func quotesHost(err error) bool {
 	var quoting hostFault
 	return errors.As(err, &quoting)
 }
 
-// errorText is an error as a caller is told it.
 func errorText(caller callerIdentity, err error) string {
 	if quotesHost(err) {
 		return viewFor(caller).clean(err.Error())
@@ -205,14 +186,10 @@ type sshResolved struct {
 	at       time.Time
 }
 
-// How long what ssh made of a destination is believed.
 const sshResolvedTTL = 10 * time.Minute
 
-// sshResolutions caches what ssh makes of a destination, a failure too, which answering would else
-// ask for again and again.
 var sshResolutions sync.Map
 
-// hostPart is the host of a "user@host:port" destination.
 func hostPart(destination string) string {
 	destination = destination[strings.LastIndexByte(destination, '@')+1:]
 	if host, _, err := net.SplitHostPort(destination); err == nil {
@@ -221,7 +198,6 @@ func hostPart(destination string) string {
 	return destination
 }
 
-// sshResolve asks ssh which host name it connects to for a machine, and which it jumps through.
 func sshResolve(ctx context.Context, target *remoteMachine) sshResolved {
 	args, err := remoteSSHArgs(target)
 	if err != nil {
@@ -256,8 +232,6 @@ func sshResolve(ctx context.Context, target *remoteMachine) sshResolved {
 	return found
 }
 
-// hostVia names the hosts a machine is reached through: its "via", else what ssh would jump
-// through.
 func hostVia(ctx context.Context, target *remoteMachine) []string {
 	if target.Via != "" {
 		return []string{target.Via}
@@ -265,8 +239,6 @@ func hostVia(ctx context.Context, target *remoteMachine) []string {
 	return sshResolve(ctx, target).jumps
 }
 
-// hiddenHosts returns what takes the names of the machines the caller may not use out of a text, or
-// nil when there is no such name. A name that a machine the caller may use shares stays.
 func hiddenHosts(ctx context.Context, caller callerIdentity) (func(string) string, error) {
 	targets, err := loadRemoteMachines()
 	if errors.Is(err, os.ErrNotExist) {
@@ -282,8 +254,6 @@ func hiddenHosts(ctx context.Context, caller callerIdentity) (func(string) strin
 	if !slices.ContainsFunc(slices.Collect(maps.Keys(targets)), func(alias string) bool { return !visible(alias) }) {
 		return nil, nil
 	}
-	// A host in between is hidden with the machine that goes through it, unless one the caller may use
-	// does too.
 	own, jumps, shown := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	shownJumps := map[string]bool{}
 	for alias, target := range targets {
@@ -313,7 +283,6 @@ func hiddenHosts(ctx context.Context, caller callerIdentity) (func(string) strin
 	if len(patterns) == 0 {
 		return nil, nil
 	}
-	// The longest first, so that no name is cut by a shorter one inside it.
 	slices.SortFunc(patterns, func(a, b string) int { return cmp.Or(len(b)-len(a), strings.Compare(a, b)) })
 	names := regexp.MustCompile(`\b(?:` + strings.Join(patterns, "|") + `)\b`)
 	return func(text string) string { return names.ReplaceAllLiteralString(text, "another host") }, nil

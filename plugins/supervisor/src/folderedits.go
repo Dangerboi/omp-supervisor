@@ -1,7 +1,5 @@
 package main
 
-// What the user has edited in a job's folder since the job's snapshot.
-
 import (
 	"context"
 	"log"
@@ -11,13 +9,9 @@ import (
 	"strings"
 )
 
-// Past this many paths git is asked about the whole folder.
 const teamPathsNamed = 100
 
-// userOverlaps are, per job, the files it changes that the user has edited in the folder since the
-// job's snapshot and not committed.
 func userOverlaps(ctx context.Context, sides []teamSide) []teamSide {
-	// Jobs can come from different worktrees; each is compared with the folder it came from.
 	var out []teamSide
 	for i, side := range sides {
 		if !slices.ContainsFunc(sides[:i], func(other teamSide) bool { return other.root == side.root }) {
@@ -66,8 +60,7 @@ func folderOverlaps(ctx context.Context, root string, sides []teamSide) []teamSi
 	return out
 }
 
-// differing are the files whose content in the folder is not what the snapshot holds: an edit from
-// before the snapshot is one the job has.
+// An edit from before the snapshot is one the job has.
 func differing(ctx context.Context, root, snapshot string, files []string) []string {
 	if len(files) == 0 {
 		return nil

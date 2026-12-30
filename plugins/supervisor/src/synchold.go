@@ -16,17 +16,14 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
-// syncWaiting is the phase of a job held until a host answers.
 const syncWaiting = "waiting for host"
 
-// What a caller of run does about a host that does not answer: ask its user, or skip it. A caller
-// that says neither gets the refusal.
+// A caller of run that says neither gets the refusal.
 const (
 	hostDownAsk  = "ask"
 	hostDownSkip = "skip"
 )
 
-// skippedKept is how long a session's skipped hosts are remembered.
 const skippedKept = 30 * 24 * time.Hour
 
 var (
@@ -34,23 +31,19 @@ var (
 	holdRetryDelayMax = time.Minute
 )
 
-// hostDownInfo is one host that did not answer a launch.
 type hostDownInfo struct {
-	Machine string `json:"machine"`
-	Reason  string `json:"reason"`
-	// Via names the hosts it is reached through.
+	Machine string   `json:"machine"`
+	Reason  string   `json:"reason"`
 	Via     []string `json:"via,omitempty"`
 	Skipped bool     `json:"skipped,omitempty"`
 }
 
-// heldLaunch is what a job keeps to be launched once a host answers. Everything about the host is
-// read then, by the launch every synced job takes.
+// Everything about the host is read when the job is launched, by the launch every synced job takes.
 type heldLaunch struct {
 	// Hosts are the ones that did not answer, any of which could take the job.
-	Hosts []string `json:"hosts"`
-	// Auto says that the hub chooses among the hosts again.
-	Auto bool           `json:"auto,omitempty"`
-	Down []hostDownInfo `json:"down,omitempty"`
+	Hosts []string       `json:"hosts"`
+	Auto  bool           `json:"auto,omitempty"`
+	Down  []hostDownInfo `json:"down,omitempty"`
 	// Spec and Agent are the launch as the caller asked for it, before any host's rules applied.
 	Spec  jobSpec    `json:"spec"`
 	Agent *agentSpec `json:"agent,omitempty"`
@@ -58,14 +51,13 @@ type heldLaunch struct {
 	Sent bool `json:"sent,omitempty"`
 }
 
-// heldRelease marks the launch of a held job whose host may have answered.
 type heldRelease struct {
 	// ctx ends with the job.
 	ctx context.Context
 	job *Job
 }
 
-// snapshot is the one taken at the launch, which its ref in the repository has kept.
+// The one taken at the launch, which its ref in the repository has kept.
 func (r *heldRelease) snapshot() *repoSnapshot {
 	r.job.mu.RLock()
 	defer r.job.mu.RUnlock()
@@ -73,11 +65,8 @@ func (r *heldRelease) snapshot() *repoSnapshot {
 	return &repoSnapshot{Root: st.gitRoot(), CommonDir: st.CommonDir, Subdir: st.Subdir, Branch: st.Branch, Head: st.Head, Base: st.Base, jobID: r.job.ID}
 }
 
-// errStillWaiting says that no host of a held job can take it yet.
 var errStillWaiting = errors.New("no host of this job can take it yet")
 
-// waitsOn reports an error that leaves a held job waiting: its host is away or busy, a file of the
-// user's cannot be read right now, or this machine's gateway or a git lock is in the way.
 func waitsOn(err error) bool {
 	var config configError
 	var hub hubFault
@@ -91,8 +80,7 @@ type hubFault struct{ error }
 
 func (f hubFault) Unwrap() error { return f.error }
 
-// sessionHosts keeps the hosts each session skips. A session is the caller the hub knows by its
-// token together with the root session the caller names.
+// A session is the caller's token together with the root session the caller names.
 type sessionHosts struct {
 	mu       sync.Mutex
 	path     string
@@ -135,7 +123,6 @@ func (h *sessionHosts) has(session, machine string) bool {
 	return entry != nil && slices.Contains(entry.Hosts, machine)
 }
 
-// set records or drops a session's skip of a machine and wakes the held jobs.
 func (h *sessionHosts) set(session, machine string, skip bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -170,17 +157,15 @@ func (h *sessionHosts) wake() <-chan struct{} {
 	return h.woken
 }
 
-// canAnswer reports a launch whose caller says what to do about a host that does not answer.
 func (spec jobSpec) canAnswer() bool {
 	return (spec.HostDown == hostDownAsk || spec.HostDown == hostDownSkip) && spec.RootSessionID != ""
 }
 
-// holdSync starts the wait for a held job's host. The job's mu is not held.
+// The job's mu must not be held.
 func (s *JobStore) holdSync(j *Job) {
 	j.mu.Lock()
 	if j.agentOverLocked() {
 		j.mu.Unlock()
-		// It ended meanwhile; what it left is dropped.
 		s.settlePrepare(j, nil)
 		return
 	}
@@ -192,8 +177,6 @@ func (s *JobStore) holdSync(j *Job) {
 	})
 }
 
-// waitForHost launches the job once a host of it answers. It ends with the job, whose deadline or
-// cancel ends ctx, and fails once the session has skipped every host.
 func (s *JobStore) waitForHost(ctx context.Context, j *Job) error {
 	skips := s.skips()
 	for delay := holdRetryDelay; ; delay = min(delay*2, holdRetryDelayMax) {
@@ -227,7 +210,6 @@ func (s *JobStore) waitForHost(ctx context.Context, j *Job) error {
 	}
 }
 
-// releaseHeld runs the launch of a synced job for one that was held.
 func (s *JobStore) releaseHeld(ctx context.Context, j *Job, held heldLaunch, hosts []string) error {
 	spec := held.Spec
 	sync := *spec.Sync
@@ -249,7 +231,6 @@ func (s *JobStore) releaseHeld(ctx context.Context, j *Job, held heldLaunch, hos
 	return err
 }
 
-// startReleased hands what the launch decided for the host to the held job, and starts it.
 func (s *JobStore) startReleased(spec jobSpec, decided *jobSync, decide func(*Job), slot *reservation, remote *remoteMachine) error {
 	release := spec.release
 	j := release.job
@@ -289,12 +270,10 @@ func (s *JobStore) startReleased(spec jobSpec, decided *jobSync, decide func(*Jo
 	if err := s.save(j); err != nil {
 		return err
 	}
-	// From here the job is started as every other is.
 	spec.release, spec.prepared = nil, nil
 	return s.sendAndStart(release.ctx, j, spec, remote)
 }
 
-// waitAgain puts a job whose launch did not get to omp back to waiting.
 func (s *JobStore) waitAgain(j *Job) {
 	j.mu.Lock()
 	st := j.Sync
@@ -325,7 +304,6 @@ func noHostFits(chosen placement) error {
 	return hostSaid{fmt.Errorf("no host fits this job, so nothing was started. %s", strings.Join(reasons, "; "))}
 }
 
-// handleHosts records what a session's user answered about a host that does not answer.
 func handleHosts(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := request.GetArguments()
 	action, machine := getStringArg(args, "action", ""), getStringArg(args, "machine", "")
@@ -357,7 +335,6 @@ func handleHosts(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	return jsonToolResult(ctx, map[string]any{"machine": machine, "action": action})
 }
 
-// takenBy reports a job of the session that the machine has taken.
 func (s *JobStore) takenBy(jobID, machine, rootSession string) bool {
 	j := s.get(jobID)
 	if j == nil {

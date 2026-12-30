@@ -15,7 +15,6 @@ import (
 
 var allocatedPortPattern = regexp.MustCompile(`^Allocated port (\d+) for remote forward to `)
 
-// forwardArgs make ssh forward a port of the host to addr, and name the one it took.
 func forwardArgs(addr string) []string {
 	return []string{
 		// A shared connection would own the forward, and a quiet config would hide the port.
@@ -24,9 +23,8 @@ func forwardArgs(addr string) []string {
 	}
 }
 
-// startForward starts cmd, an ssh with forwardArgs, and returns the port ssh listens on at the host.
-// ssh's stderr goes to log. wait stands for cmd.Wait: it also takes the rest of that stderr, so that log
-// holds all ssh said before it is read or closed. Without a wait, ssh never started.
+// wait stands for cmd.Wait: it also takes the rest of ssh's stderr, so that log holds all ssh said before it is
+// read or closed. Without a wait, ssh never started.
 func startForward(ctx context.Context, cmd *exec.Cmd, log *os.File, machine string, limit time.Duration) (port int, wait func() error, err error) {
 	read, write, err := os.Pipe()
 	if err != nil {
@@ -58,7 +56,6 @@ func startForward(ctx context.Context, cmd *exec.Cmd, log *os.File, machine stri
 				for !found && len(chunk) > 0 {
 					at := bytes.IndexByte(chunk, '\n')
 					if at < 0 {
-						// The line sought is short; a longer one is not it.
 						if len(line) < 512 {
 							line = append(line, chunk...)
 						}

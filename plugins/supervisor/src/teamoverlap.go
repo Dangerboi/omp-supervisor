@@ -50,12 +50,10 @@ func (s *JobStore) teamGroups() map[string][]*Job {
 	return groups
 }
 
-// overlapWatch is whether the comparison runs, and what wakes it before its time.
 type overlapWatch struct {
 	mu      sync.Mutex
 	running bool
-	// ended is told when a job stops.
-	ended chan struct{}
+	ended   chan struct{}
 }
 
 func (w *overlapWatch) wake() {
@@ -65,7 +63,6 @@ func (w *overlapWatch) wake() {
 	}
 }
 
-// watchOverlaps runs the comparison for as long as two jobs of a repository run.
 func (h *teamHub) watchOverlaps() {
 	w := &h.watch
 	w.mu.Lock()
@@ -102,7 +99,6 @@ type teamSide struct {
 	files []string
 }
 
-// working is the snapshot of a job whose checkout is at rest: not being set, repaired or collected.
 func (j *Job) working() (machine, checkout, base string, ok bool) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
@@ -188,7 +184,6 @@ func fileList(files []string) string {
 	return list
 }
 
-// sessionName is what the session that started the job calls itself, if it is registered.
 func sessionName(j *Job) string {
 	j.mu.RLock()
 	session := j.ParentSessionID
@@ -203,7 +198,6 @@ func sessionName(j *Job) string {
 	return teamName(firstNonEmpty(ag.Name, ag.Title))
 }
 
-// otherJob names a job to another one, with its session when that is not the reader's own.
 func otherJob(other, reader *Job) string {
 	label := peerOf(other).label()
 	other.mu.RLock()
@@ -218,10 +212,8 @@ func otherJob(other, reader *Job) string {
 	return label
 }
 
-// warnedKey names one warning: who was told, about whom, about which file.
 func warnedKey(j *Job, other, file string) string { return j.ID + "\x00" + other + "\x00" + file }
 
-// freshLocked are the files j was not yet warned about.
 func (h *teamHub) freshLocked(j *Job, other string, files []string) []string {
 	return slices.DeleteFunc(slices.Clone(files), func(file string) bool { return h.st.Warned[warnedKey(j, other, file)] })
 }
@@ -235,7 +227,6 @@ func (h *teamHub) markLocked(j *Job, other string, files []string) {
 	}
 }
 
-// unwarned leaves out what a job was already told of the folder, so git is not asked about it again.
 func (h *teamHub) unwarned(sides []teamSide) []teamSide {
 	h.mu.Lock()
 	defer h.mu.Unlock()

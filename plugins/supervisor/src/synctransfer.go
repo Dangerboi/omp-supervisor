@@ -20,9 +20,8 @@ type sendRefused struct{ error }
 
 func (r sendRefused) Unwrap() error { return r.error }
 
-// sendCommit asks a host what it has of the repository and gives deliver a bundle of what it lacks
-// of commit, nil where it lacks nothing. refID names the hub's base ref, which holds commit. check,
-// which may be nil, sees what the host has before anything leaves.
+// check, which may be nil, sees what the host has before anything leaves. deliver gets a nil bundle where the host
+// lacks nothing.
 func sendCommit(ctx context.Context, target *remoteMachine, root, repoKey, refID, commit string, check func(have []string) error, deliver func(bundle func(io.Writer) error) error) error {
 	gate := removalGate(target)
 	gate.RLock()
@@ -56,7 +55,6 @@ func (s *JobStore) removeFromHost(ctx context.Context, target *remoteMachine, ow
 	return hostSyncRemove(ctx, target, jobID, s.repoInTransfer(own))
 }
 
-// repoInTransfer reports another job that is still preparing from the repository of own.
 func (s *JobStore) repoInTransfer(own *Job) bool {
 	own.mu.RLock()
 	key := own.Sync.RepoKey

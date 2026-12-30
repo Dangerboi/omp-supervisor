@@ -35,10 +35,10 @@ var errGatewayExited = errors.New("exited")
 
 var errGatewayClosed = errors.New("the model gateway is shut down")
 
-// modelGateway runs `omp auth-broker serve` and `omp auth-gateway serve` for jobs
-// on hosts without a model login, and owns the gateway's client list.
 const maxPinnedExits = 3
 
+// modelGateway runs `omp auth-broker serve` and `omp auth-gateway serve` for jobs
+// on hosts without a model login, and owns the gateway's client list.
 type modelGateway struct {
 	dir           string
 	locate        func() (string, error)
@@ -103,7 +103,6 @@ type gatewayLease struct {
 	client  *gatewayClient
 }
 
-// movedAway reports a lease that was revoked because the gateway had to take another port.
 func (l *gatewayLease) movedAway() bool {
 	l.gateway.mu.Lock()
 	defer l.gateway.mu.Unlock()
@@ -127,8 +126,7 @@ func (p *gatewayProc) alive() bool {
 	}
 }
 
-// newModelGateway reads the client list an earlier hub left in dir. Those jobs'
-// tokens are not recoverable: call Prune, and Acquire again for each job that
+// Tokens of an earlier hub's jobs are not recoverable: call Prune, then Acquire again for each job that
 // reconnects.
 func newModelGateway(dir string) *modelGateway {
 	m := &modelGateway{
@@ -206,9 +204,8 @@ func newGatewayToken() (token, hash string, err error) {
 	return token, hex.EncodeToString(sum[:]), nil
 }
 
-// Acquire gives jobID a fresh token for models and returns once the gateway
-// accepts it. It replaces any entry the job already has, which is how a job that
-// reconnects after a hub restart gets a new token; the old token stops working.
+// Acquire replaces any entry the job already has, so the old token stops working, and returns once the gateway
+// accepts the new one.
 func (m *modelGateway) Acquire(ctx context.Context, jobID string, models []string) (lease *gatewayLease, err error) {
 	if !hubIDPattern.MatchString(jobID) {
 		return nil, fmt.Errorf("model gateway: invalid job id %q", jobID)
@@ -272,9 +269,8 @@ func (m *modelGateway) Acquire(ctx context.Context, jobID string, models []strin
 	return &gatewayLease{Addr: addr, Token: token, gateway: m, client: client}, nil
 }
 
-// Prune drops the entries of jobs that are over. live must not call back into
-// the gateway. After a killed hub, where orphans is set, it also stops the
-// servers left behind, which can take as long as one re-read of the clients file.
+// live must not call back into the gateway. Stopping the servers a killed hub left can take as long as one re-read
+// of the clients file.
 func (m *modelGateway) Prune(live func(jobID string) bool) {
 	m.dropEntries(live)
 	m.stopOrphans(context.Background())
@@ -314,8 +310,7 @@ func (m *modelGateway) stopOrphans(ctx context.Context) {
 	}
 }
 
-// readsOurClients proves the gateway on port serves this clients file, with a
-// client that may use no model and whose token is never saved.
+// The probe client may use no model and its token is never saved.
 func (m *modelGateway) readsOurClients(ctx context.Context, port int) bool {
 	url := "http://127.0.0.1:" + strconv.Itoa(port)
 	if !m.answers(ctx, url+"/healthz", "") {
@@ -379,7 +374,7 @@ func stopGatewayOrphan(pid int) {
 	terminateProcessGroup(pid)
 }
 
-// Close stops both servers. The client list stays for the next hub.
+// The client list stays for the next hub.
 func (m *modelGateway) Close() {
 	m.mu.Lock()
 	if m.closed {
@@ -395,7 +390,6 @@ func (m *modelGateway) Close() {
 	m.stopServers()
 }
 
-// Revoke drops jobID's entry, whichever Acquire made it, also one an earlier hub made.
 func (m *modelGateway) Revoke(jobID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -447,7 +441,6 @@ func (m *modelGateway) recordServers() {
 	}
 }
 
-// writeGatewayFile replaces path whole, readable by the hub's user only.
 func writeGatewayFile(path string, value any) error {
 	data, err := json.Marshal(value)
 	if err != nil {
@@ -545,8 +538,7 @@ func (m *modelGateway) stop(p *gatewayProc, grace time.Duration) {
 	m.note("stopped " + p.name)
 }
 
-// ensure starts whatever is not running and returns the gateway's port. The
-// caller holds procMu.
+// The caller holds procMu.
 func (m *modelGateway) ensure(ctx context.Context) (int, error) {
 	select {
 	case <-m.closing:
@@ -623,9 +615,7 @@ func (m *modelGateway) revokeMoved(port int) {
 	}
 }
 
-// userBroker is the broker the user's settings name, with what omp needs to be
-// told about the settings only the hub reads. url is empty when only omp can
-// resolve it.
+// env tells omp the settings only the hub reads. url is empty when only omp can resolve the broker.
 func userBroker() (url string, env []string, ok bool, err error) {
 	configured, _ := ompBrokerSettings()
 	if v := strings.TrimSpace(os.Getenv("SUPERVISOR_AUTH_BROKER_URL")); v != "" {
@@ -650,8 +640,6 @@ func userBroker() (url string, env []string, ok bool, err error) {
 	return strings.TrimRight(url, "/"), env, true, nil
 }
 
-// ensureBroker returns the broker the gateway is to use: the configured one, one
-// already answering on omp's default address, or else our own.
 func (m *modelGateway) ensureBroker(ctx context.Context, omp func() (string, error)) (string, []string, error) {
 	url, env, configured, err := userBroker()
 	if err != nil {
@@ -703,8 +691,7 @@ func (m *modelGateway) ensureBroker(ctx context.Context, omp func() (string, err
 	return own()
 }
 
-// brokerTokenSetting names where the configured broker's token comes from, in
-// the order brokerSource.bearer and omp look for it.
+// The order is the one brokerSource.bearer and omp look in.
 func brokerTokenSetting() string {
 	for _, env := range []string{"SUPERVISOR_AUTH_BROKER_TOKEN", "OMP_AUTH_BROKER_TOKEN", "SUPERVISOR_AUTH_BROKER_TOKEN_FILE"} {
 		if os.Getenv(env) != "" {
@@ -717,9 +704,6 @@ func brokerTokenSetting() string {
 	return "~/.omp/auth-broker.token"
 }
 
-// startServer runs `omp <name> serve` on *port, choosing one when it is 0, and
-// waits until it answers. Unless pinned, a server that exits at once gets one
-// more try on another port.
 func (m *modelGateway) startServer(ctx context.Context, bin, name string, port *int, pinned bool, health string, env []string, args ...string) (*gatewayProc, error) {
 	for attempt := 0; ; attempt++ {
 		if *port == 0 {
@@ -792,7 +776,6 @@ func (m *modelGateway) waitHealthy(ctx context.Context, p *gatewayProc, url stri
 	}
 }
 
-// revive restarts a server that died while jobs still use it.
 func (m *modelGateway) revive() {
 	for delay := 500 * time.Millisecond; ; delay = min(2*delay, 30*time.Second) {
 		m.procMu.Lock()
@@ -836,9 +819,7 @@ func (m *modelGateway) answers(ctx context.Context, url, bearer string) bool {
 	return err == nil && status == http.StatusOK
 }
 
-// awaitToken waits for the gateway to re-read the clients file, then checks that
-// it serves every model: it lists a client exactly the granted models it has a
-// login for.
+// The gateway lists for a client exactly the granted models it has a login for.
 func (m *modelGateway) awaitToken(ctx context.Context, addr, token, jobID string, client *gatewayClient) error {
 	timeout := time.NewTimer(m.acceptWait)
 	defer timeout.Stop()
@@ -871,7 +852,6 @@ func (m *modelGateway) awaitToken(ctx context.Context, addr, token, jobID string
 	}
 }
 
-// gatewayMissingModelError names a granted model the gateway has no login for.
 type gatewayMissingModelError struct{ Model, message string }
 
 func (e *gatewayMissingModelError) Error() string { return e.message }
@@ -906,7 +886,6 @@ func gatewayChildEnv(extra []string) []string {
 	return append(env, extra...)
 }
 
-// ompAtLeast returns the first x.y.z that text names, "" for none, and whether it is min or newer.
 func ompAtLeast(text string, min [3]int) (string, bool) {
 	v := ompVersionPattern.FindStringSubmatch(text)
 	if v == nil {
@@ -928,7 +907,6 @@ func (m *modelGateway) checkOmp(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// An unreadable version is taken to be new enough.
 	if version, atLeast := ompAtLeast(out, gatewayMinOmp); version != "" && !atLeast {
 		return "", fmt.Errorf("omp %s on the hub's machine is too old for `omp auth-gateway serve --clients`: run `omp update` (needs %d.%d.%d or later)",
 			version, gatewayMinOmp[0], gatewayMinOmp[1], gatewayMinOmp[2])
@@ -936,8 +914,7 @@ func (m *modelGateway) checkOmp(ctx context.Context) (string, error) {
 	return bin, nil
 }
 
-// run returns the trimmed stdout of a short omp command. Its output never goes
-// into the error: `auth-broker token` prints a secret.
+// The output never goes into the error: `auth-broker token` prints a secret.
 func (m *modelGateway) run(ctx context.Context, bin string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, m.startWait)
 	defer cancel()

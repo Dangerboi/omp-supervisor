@@ -321,7 +321,6 @@ func parseModelPolicy(raw []byte) *modelPolicy {
 	return &policy
 }
 
-// forgetMachinePolicy drops what was read of a machine's model policy, or that it could not be read.
 func forgetMachinePolicy(alias string) {
 	machinePolicyMu.Lock()
 	defer machinePolicyMu.Unlock()

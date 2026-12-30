@@ -138,7 +138,6 @@ func (tail *Job) continuationSpecLocked() jobSpec {
 	}
 }
 
-// linkedSessionLocked keeps a synced job's continuation in the family of the job it continues.
 func (tail *Job) linkedSessionLocked(id string) string {
 	if tail.Sync == nil {
 		return ""

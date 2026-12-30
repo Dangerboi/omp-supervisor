@@ -19,7 +19,6 @@ var (
 	// The plugin waits 3 s for the first answer of place, and 10 s once it asks the hosts.
 	placeLimit    = 2800 * time.Millisecond
 	placeAskLimit = 9500 * time.Millisecond
-	// A reserved place that no launch took is free again after this.
 	placeSlotLife = 90 * time.Second
 )
 
@@ -29,7 +28,6 @@ const (
 	offloadKeyKept   = 24 * time.Hour
 )
 
-// spawnAsk is one spawn of a task call.
 type spawnAsk struct {
 	model, thinking string
 }
@@ -90,8 +88,7 @@ func handlePlace(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	return jsonToolResult(ctx, answer)
 }
 
-// placeSpawns says for each spawn whether it stays on this machine or takes a reserved place on a
-// host. Hosts are only asked when at least one spawn may leave, and the caller said it waits.
+// Hosts are only asked when a spawn may leave and the caller said it waits.
 func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, error) {
 	answer := placeAnswer{Spawns: make([]spawnPlace, len(ask.spawns))}
 	stay := func(format string, args ...any) (placeAnswer, error) {
@@ -186,7 +183,6 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 		return answer, fmt.Errorf("cannot read this hub's id: %w", err)
 	}
 	// The probes outlive this answer, so that what they learn is there for the next call.
-	// Each spawn goes by its own model.
 	candidates := map[spawnAsk][]hostCandidate{}
 	for _, i := range moving {
 		candidates[ask.spawns[i]] = nil
@@ -246,7 +242,6 @@ func (s *JobStore) placeSpawns(ctx context.Context, ask placeAsk) (placeAnswer, 
 	return answer, nil
 }
 
-// placeConfig is the repository's config as the files of HEAD and the private entry give it.
 func placeConfig(ctx context.Context, cwd, commonDir string, private *configKeys) (*repoConfig, string, error) {
 	root, err := gitOutput(ctx, cwd, nil, "rev-parse", "--show-toplevel")
 	if err != nil {
@@ -265,7 +260,6 @@ type offeredSlot struct {
 	cancel context.CancelFunc
 }
 
-// offer keeps a reservation for the launch that names it.
 func (p *placer) offer(r *reservation, cancel context.CancelFunc) string {
 	id := newLaunchID()
 	p.mu.Lock()
@@ -282,7 +276,6 @@ func (p *placer) offer(r *reservation, cancel context.CancelFunc) string {
 	return id
 }
 
-// takeSlot gives job jobID on machine the place that place reserved for its launch, or nil.
 func (s *JobStore) takeSlot(id, machine, jobID string) *reservation {
 	if id == "" {
 		return nil
@@ -304,10 +297,8 @@ func (s *JobStore) takeSlot(id, machine, jobID string) *reservation {
 	return slot.r
 }
 
-// heartbeatHolder marks the agents a registered session reports, among those that hold a place.
 const heartbeatHolder = "session:"
 
-// reportedSubagents are the subagents that registered sessions of this machine say they run.
 func reportedSubagents() map[string]int {
 	out := map[string]int{}
 	if globalAgents == nil {

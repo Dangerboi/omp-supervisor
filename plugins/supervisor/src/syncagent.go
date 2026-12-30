@@ -30,8 +30,6 @@ type agentSpec struct {
 	Spawns []string
 }
 
-// jobAgent is what a job keeps of its agent. The prompt itself is in a file of its own, and the tools,
-// model and thinking are the job's.
 type jobAgent struct {
 	Name       string `json:"name"`
 	PromptHash string `json:"prompt_sha256,omitempty"`
@@ -101,7 +99,6 @@ func agentNames(value any) ([]string, error) {
 	return names, nil
 }
 
-// applyAgent gives a launch the agent's model and thinking where the call names none.
 func (spec *jobSpec) applyAgent() {
 	if spec.Sync == nil || spec.Sync.agent == nil {
 		return
@@ -124,8 +121,7 @@ func (a *agentSpec) promptText() string {
 	return a.Prompt + "\n\nOf all agents, start only these with task: " + strings.Join(a.Spawns, ", ") + "."
 }
 
-// agentTools narrows what the call and the policy granted by the agent's list and its spawns. A nil
-// result leaves every tool; an empty grant is an error, since omp reads no list as every tool.
+// A nil result leaves every tool. An empty grant is an error: omp reads no list as every tool.
 func agentTools(name string, granted, listed []string, noSpawn bool) ([]string, error) {
 	tools := granted
 	if listed != nil {
@@ -149,7 +145,6 @@ func agentPromptPath(checkoutID string) string {
 	return filepath.Join(syncDataDir(), "agent-prompts", checkoutID+".md")
 }
 
-// saveAgent writes the prompt where every later launch of the checkout reads it.
 func saveAgent(spec *agentSpec, checkoutID string) (*jobAgent, error) {
 	agent := &jobAgent{Name: spec.Name, NoSpawn: len(spec.Spawns) == 0}
 	text := spec.promptText()
@@ -171,7 +166,6 @@ func saveAgent(spec *agentSpec, checkoutID string) (*jobAgent, error) {
 	return agent, nil
 }
 
-// dropAgentPrompt removes the prompt of a checkout no job can be continued in.
 func dropAgentPrompt(checkoutID string) {
 	if err := os.Remove(agentPromptPath(checkoutID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("job %s: the agent's prompt could not be removed: %v", checkoutID, err)
@@ -190,8 +184,7 @@ func agentWarnings(spec *agentSpec, machine, hostOmp string) []string {
 	return warnings
 }
 
-// sendAgentPrompt stores the prompt on the host before an omp starts there: it is too large for the
-// launch line, and every start gets the text the job was launched with.
+// The prompt is too large for the launch line, and every start has to get the text the job was launched with.
 func sendAgentPrompt(ctx context.Context, target *remoteMachine, agent *jobAgent, checkoutID string) error {
 	text, err := os.ReadFile(agentPromptPath(checkoutID))
 	if err != nil {

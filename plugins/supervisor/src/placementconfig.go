@@ -13,8 +13,7 @@ type placementConfig struct {
 	groups agentGroups
 	// machines has every SSH omp host and this machine.
 	machines map[string]machinePlacement
-	// set says that something about placing is configured.
-	set bool
+	set      bool
 }
 
 // A mistake in the entry of a host that visible does not report is passed over, since naming it
@@ -80,10 +79,8 @@ func readPlacementConfig(targets map[string]remoteMachine, visible func(string) 
 	return cfg, nil
 }
 
-// The parsers below read one value of a config file. A nil value was not set. where names the file
-// and the entry; every error adds the key.
+// For the parsers below a nil value was not set, where names the file and the entry, and every error adds the key.
 
-// configObject reads an object and refuses a key that is not allowed.
 func configObject(raw json.RawMessage, where string, allowed ...string) (map[string]json.RawMessage, error) {
 	var fields map[string]json.RawMessage
 	if err := decodeValue(raw, &fields, "a JSON object"); err != nil {
@@ -141,7 +138,6 @@ func parseLimits(raw json.RawMessage, where string) (hostLimits, error) {
 	return limits, nil
 }
 
-// parseGroups reads the groups of the private file into their shared agent limits.
 func parseGroups(raw json.RawMessage, where string) (map[string]int, error) {
 	if raw == nil {
 		return nil, nil
@@ -170,7 +166,7 @@ func parseGroups(raw json.RawMessage, where string) (map[string]int, error) {
 	return groups, nil
 }
 
-// parseGroup refuses a group that groups does not define: a typo would lift the shared limit.
+// A group that groups does not define is refused: a typo would lift the shared limit.
 func parseGroup(raw json.RawMessage, where string, groups map[string]int) (string, error) {
 	if raw == nil {
 		return "", nil
@@ -201,14 +197,13 @@ func parseTags(raw json.RawMessage, where string) ([]string, error) {
 	return tags, nil
 }
 
-// machinePlacement is what the config says about placing on one machine.
 type machinePlacement struct {
 	Limits hostLimits
 	Group  string
 	Tags   []string
 }
 
-// parseLocal reads "local" of the private file: the keys a machine has in machines.json.
+// "local" of the private file has the keys a machine has in machines.json.
 func parseLocal(raw json.RawMessage, where string, groups map[string]int) (machinePlacement, error) {
 	local := machinePlacement{Limits: defaultHostLimits}
 	if raw == nil {

@@ -34,14 +34,11 @@ const (
 	teamQueuedBytes   = 4*maxDeliveryTextBytes + 1024
 	teamHeader        = "[Team message "
 	teamNoToolWarning = "this host's omp has no RPC host tools, so the job has no team tool and cannot message anyone"
-	// teamByHub is the first line, after the id, of what the hub itself says.
-	teamByHub = " from the Supervisor hub. Not written by the user or by an agent."
+	teamByHub         = " from the Supervisor hub. Not written by the user or by an agent."
 )
 
-// teamSecond is what one second of wait_seconds lasts.
 var teamSecond = time.Second
 
-// teamAckTimeout bounds the wait for omp to say it took a message.
 var teamAckTimeout = rpcAckTimeout
 
 var teamToolDescription = fmt.Sprintf(`Talk to the session that started you (to: "parent") and to the other jobs it started. `+
@@ -96,9 +93,8 @@ type teamMessage struct {
 	To   string `json:"to"`
 	From string `json:"from,omitempty"`
 	// Head is the hub's line that names the sender, Body what the sender wrote, as it is shown.
-	Head string `json:"head"`
-	Body string `json:"body"`
-	// Question is set on the message that carries a question.
+	Head     string `json:"head"`
+	Body     string `json:"body"`
 	Question string `json:"question,omitempty"`
 	// Tried says the message may have reached an omp, whose session then has to be asked before it is
 	// sent again; Acked that one acknowledged it.
@@ -110,7 +106,6 @@ type teamMessage struct {
 
 func (m *teamMessage) text() string { return m.Head + "\n" + m.Body }
 
-// teamHead is a message's first line; from is all of it between the id and the end.
 func teamHead(id, from string) string { return teamHeader + id + from + "]" }
 
 type teamState struct {
@@ -188,15 +183,12 @@ func teamID(prefix string) string {
 	return prefix + hex.EncodeToString(b[:])
 }
 
-// teamMemberLocked reports a job that gets the tool and belongs to a family. j.mu is held.
 func (j *Job) teamMemberLocked() bool {
 	return j.Sync != nil && j.Sync.Proposal == nil && j.RootSessionID != "" && j.Backend == ""
 }
 
-// teamToolLocked reports a job that gets the tool. j.mu is held.
 func (j *Job) teamToolLocked() bool { return j.teamMemberLocked() && !j.Sync.NoTeam }
 
-// standing is what happens to a message for a job now, whoever sends it unless said otherwise.
 type standing int
 
 const (
@@ -216,7 +208,7 @@ const (
 	standingDeaf
 )
 
-// standingLocked is the job's standing and, in words, what it is at. j.mu is held.
+// j.mu is held.
 func (j *Job) standingLocked() (standing, string) {
 	switch {
 	case j.Status != "running":
@@ -261,7 +253,7 @@ var (
 	teamFrame = regexp.MustCompile(`(?i)<(/?)irc`)
 )
 
-// teamQuote keeps every line of a sender's text apart from the first line the hub writes.
+// So that no line of a sender's text passes for the hub's first line.
 func teamQuote(text string) string {
 	text = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
@@ -361,7 +353,6 @@ func (s *JobStore) teamTarget(sender *Job, to string) (teamPeer, error) {
 	return teamPeer{}, fmt.Errorf(`none of your jobs is %q; to is "parent" or a job from list`, to)
 }
 
-// parentAgent is the registered session that started the job, if it is there.
 func (s *JobStore) parentAgent(j *Job) *Agent {
 	j.mu.RLock()
 	session := j.ParentSessionID
@@ -380,7 +371,7 @@ func teamSource(from teamPeer) *PromptSource {
 	return &PromptSource{Kind: "agent", From: "job " + from.job.ID, Name: from.name, Route: "omp"}
 }
 
-// hook the tool up to a job's omp before its first prompt.
+// Before the omp's first prompt.
 func (c *rpcChild) teamRegister() {
 	c.job.mu.RLock()
 	member := c.job.teamToolLocked()
@@ -405,7 +396,7 @@ func (c *rpcChild) teamRegister() {
 	}
 }
 
-// teamOpen lets messages reach this omp, after asking its session which of those sent before it holds.
+// The session is first asked which of the messages sent before it holds.
 func (c *rpcChild) teamOpen() {
 	if c.store == nil {
 		return
@@ -462,7 +453,6 @@ func teamMessageIDs(text string, found map[string]bool) {
 	}
 }
 
-// teamHeld are the ids of the messages the session has stored.
 func (c *rpcChild) teamHeld() (map[string]bool, error) {
 	frame, err := c.command(map[string]any{"type": "get_branch_messages"}, rpcAckTimeout, false)
 	if err != nil {
@@ -483,7 +473,6 @@ func (c *rpcChild) teamHeld() (map[string]bool, error) {
 	return held, nil
 }
 
-// teamSeen drops the messages omp says it has taken into its session.
 func (c *rpcChild) teamSeen(text string) {
 	if c.store == nil {
 		return
@@ -503,7 +492,6 @@ func (c *rpcChild) teamSeen(text string) {
 	}
 }
 
-// pump sends a job what waits for it, in order, one at a time.
 func (h *teamHub) pump(jobID string) {
 	h.mu.Lock()
 	if h.pumping[jobID] {
@@ -578,7 +566,6 @@ func (h *teamHub) waitingLocked(jobID string) int {
 	return n
 }
 
-// fullLocked reports a job that has as much waiting as is kept for one.
 func (h *teamHub) fullLocked(jobID string) bool { return h.waitingLocked(jobID) >= teamKeptPerReceiver }
 
 // addLocked puts a message behind what waits for its job, under a first line that names its sender.
@@ -616,7 +603,6 @@ func (h *teamHub) noticeLocked(jobID, format string, args ...any) bool {
 	return true
 }
 
-// teamEnded settles what was open with a job that takes no more input.
 func (s *JobStore) teamEnded(j *Job) {
 	h := s.teamHub()
 	peer := peerOf(j)
@@ -657,8 +643,6 @@ func (s *JobStore) teamEnded(j *Job) {
 	h.watch.wake()
 }
 
-// teamHolds reports that a message of the parent has to wait in the store: the job cannot take it
-// yet, or one sent before it still waits.
 func (s *JobStore) teamHolds(jobID string, now standing) bool {
 	switch now {
 	case standingHeld:
@@ -697,7 +681,6 @@ func (s *JobStore) keepSteer(j *Job, phase, mode, text string, source *PromptSou
 	}, nil
 }
 
-// teamResume takes up after a restart what was open.
 func (s *JobStore) teamResume() {
 	h := s.teamHub()
 	h.mu.Lock()
@@ -726,7 +709,6 @@ func teamLimits() (messages, questions int) {
 	return messages, questions
 }
 
-// takeLocked counts one use of a sender's limit, or says when the next is free.
 func takeLocked(used *map[string][]time.Time, jobID, what string, limit int) (teamReply, bool) {
 	now := time.Now()
 	if *used == nil {
@@ -748,7 +730,6 @@ func takeLocked(used *map[string][]time.Time, jobID, what string, limit int) (te
 	return teamReply{}, true
 }
 
-// hostToolCall serves a call of the tool. The job whose output carried it is the sender.
 func (c *rpcChild) hostToolCall(frame rpcFrame) {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.mu.Lock()
@@ -838,7 +819,6 @@ func (c *rpcChild) serveTeam(ctx context.Context, frame rpcFrame) teamReply {
 	return reply
 }
 
-// canBeAsked reports a job that has the tool to answer with, or has not started to say otherwise.
 func (j *Job) canBeAsked() bool {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
@@ -876,7 +856,6 @@ func (s *JobStore) teamList(sender *Job) teamReply {
 	return teamReply{text: out.String()}
 }
 
-// teamFinished is what a job gets for messaging one that has finished.
 func teamFinished(peer teamPeer, what, caller string) teamReply {
 	report, truncated := peer.job.getReport(teamReportChars)
 	peer.job.mu.RLock()
@@ -906,12 +885,10 @@ func teamFinished(peer teamPeer, what, caller string) teamReply {
 
 const teamWakeRule = "has finished, so nothing was sent; only the parent session can wake it."
 
-// teamByJob is the first line, after the id, of what an agent wrote.
 func teamByJob(from teamPeer, about string) string {
 	return " from job " + from.job.ID + " (\"" + from.name + "\")" + about + ". Written by an agent, not by the user."
 }
 
-// teamCompose writes a message of an agent for the parent session's queue.
 func teamCompose(id string, from teamPeer, about, body string) string {
 	return teamHead(id, teamByJob(from, about)) + "\n" + teamQuote(body)
 }
@@ -1018,7 +995,7 @@ func (s *JobStore) keepForParent(j *Job, text string, written int) error {
 	return nil
 }
 
-// mailLocked is what the job's result shows of its messages for the parent session. j.mu is held.
+// j.mu is held.
 func (j *Job) mailLocked() []string {
 	st := j.Sync
 	if st == nil || len(st.Mail) == 0 && st.MailLeftOut == 0 {

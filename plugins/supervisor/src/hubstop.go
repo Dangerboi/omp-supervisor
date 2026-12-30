@@ -7,19 +7,15 @@ import (
 )
 
 var (
-	hubStopping atomic.Bool
-	// hubStopLimit bounds what stopping the gateway may take.
+	hubStopping  atomic.Bool
 	hubStopLimit = 3 * time.Second
 )
 
-// claimsNothing says that the hub is stopping, and every claimer asks it: such a hub takes up
-// nothing that waits on record and records no failure to start. What waits stays waiting; a job
-// that was preparing is ended by the next start unless it is held.
+// Every claimer asks this. A stopping hub takes up nothing that waits on record and records no failure to start; a
+// job that was preparing is ended by the next start unless it is held.
 func claimsNothing() bool { return hubStopping.Load() }
 
-// closeGatewayOnStop ends the gateway's servers when the hub is told to stop, on a system where they
-// would outlive it. It does not take longer than hubStopLimit or wait past a second signal, and
-// nothing is claimed or launched meanwhile.
+// The gateway's servers outlive a stopped hub on some systems, so the hub ends them itself.
 func closeGatewayOnStop(stopped <-chan os.Signal, exit func(int)) {
 	<-stopped
 	modelGatewayMu.Lock()

@@ -47,7 +47,7 @@ func newSessionID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
-// endCostCapLocked ends a synced job omp refuses to spend more on. omp itself keeps running.
+// omp itself keeps running after it refuses to spend more.
 func (s *JobStore) endCostCapLocked(j *Job, message string) {
 	if j.Sync == nil || j.agentOverLocked() {
 		return
@@ -67,8 +67,7 @@ var (
 	syncReconnectDelay    = 2 * time.Second
 	syncReconnectDelayMax = time.Minute
 	syncReconnectLimit    = 30 * time.Minute
-	// syncGoneLimit is how long a job's machine may be missing from the machines file.
-	syncGoneLimit = 5 * time.Minute
+	syncGoneLimit         = 5 * time.Minute
 )
 
 func reconnectLimit() time.Duration {
@@ -88,7 +87,6 @@ func connectionLost(exitErr error) bool {
 	return errors.As(exitErr, &exit) && (exit.ExitCode() == 255 || exit.ExitCode() < 0)
 }
 
-// quotaWait is the reset the provider named for the error that ended the last turn.
 func (c *rpcChild) quotaWait() (time.Time, string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -98,8 +96,7 @@ func (c *rpcChild) quotaWait() (time.Time, string) {
 	return c.quotaResetAt, c.terminalError
 }
 
-// beginTurnLocked names the next launch of a synced job's author and the prompt omp is owed. anew
-// starts a turn of the task, rather than going on with one that was cut off.
+// anew starts a turn of the task, rather than going on with one that was cut off.
 func (j *Job) beginTurnLocked(launchID, prompt string, anew bool) {
 	j.Sync.LaunchID, j.Sync.Unsent = launchID, prompt
 	if anew {
@@ -107,7 +104,6 @@ func (j *Job) beginTurnLocked(launchID, prompt string, anew bool) {
 	}
 }
 
-// loseConnectionLocked puts a synced job whose omp may or may not still run into reconnecting.
 func (s *JobStore) loseConnectionLocked(j *Job, cause string) {
 	st := j.Sync
 	st.syncLink = syncLink{HostLive: true, LastError: hostNote{j.Machine, cause}}
@@ -115,7 +111,6 @@ func (s *JobStore) loseConnectionLocked(j *Job, cause string) {
 	s.resumeLocked(j)
 }
 
-// resumeLocked asks the host about the job's run and starts omp on its session again.
 func (s *JobStore) resumeLocked(j *Job) {
 	st := j.Sync
 	st.Phase = syncReconnecting
@@ -127,7 +122,6 @@ func (s *JobStore) resumeLocked(j *Job) {
 	})
 }
 
-// reconnect asks the host until it answers, then ends the job from the host's record or resumes it.
 // ctx ends when the job does.
 func (s *JobStore) reconnect(ctx context.Context, j *Job) {
 	j.mu.RLock()
@@ -205,8 +199,8 @@ func (s *JobStore) endReconnectLocked(j *Job, report string) {
 	s.failSyncLocked(j, report, -1)
 }
 
-// askHost returns the host's record of the run once nothing of it is running any more, or a finished
-// turn, whose processes the collection stops.
+// Returns once nothing of the run is running any more, or with a finished turn, whose processes the collection
+// stops.
 func askHost(ctx context.Context, machine, checkoutID, sessionID string) (hostRun, error) {
 	target, err := syncTarget(machine)
 	if err != nil {
@@ -331,7 +325,6 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 	return nil
 }
 
-// finishFromRecordLocked ends a job whose agent finished while the hub could not hear it.
 func (s *JobStore) finishFromRecordLocked(j *Job, state hostRun) {
 	if state.Forked != "" {
 		s.endForkedLocked(j, sanitizeSecretString(state.Forked))
@@ -370,8 +363,7 @@ func (s *JobStore) claimReconnect(j *Job, _, pid int, tools []string, rules []mo
 	return true, nil
 }
 
-// forkedSessionLocked ends a synced job whose omp says it left the session it was asked for: by a
-// notice, or by a state with another id.
+// omp says that it left the session by a notice, or by a state with another session id.
 func (s *JobStore) forkedSessionLocked(j *Job, frame rpcFrame) bool {
 	st := j.Sync
 	if st != nil && frame.Type == "notice" && rawString(frame.Source) == "session-persistence" && rawString(frame.Level) == "warning" {

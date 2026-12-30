@@ -26,7 +26,6 @@ const (
 	maxNamedBlobs     = 5
 )
 
-// checkSnapshotSafe refuses a snapshot that would send more new data than the repo allows, or a secret.
 func checkSnapshotSafe(ctx context.Context, snap *repoSnapshot, cfg *repoConfig, allowLarge bool) error {
 	if !allowLarge {
 		if err := checkSnapshotSize(ctx, snap, cfg.MaxNewMB); err != nil {
@@ -112,7 +111,6 @@ func (e *secretsError) Error() string { return e.message }
 
 func (e *tooLargeError) Error() string { return e.message }
 
-// keepBiggest holds the largest paths seen, each once however many versions of it there are.
 func keepBiggest(kept []sizedPath, file sizedPath) []sizedPath {
 	if i := slices.IndexFunc(kept, func(k sizedPath) bool { return k.path == file.path }); i >= 0 {
 		if kept[i].bytes >= file.bytes {

@@ -20,13 +20,11 @@ const (
 	quotaResumePrompt = "The provider usage limit that interrupted this assignment has reset. Continue the assignment from where it stopped; do not redo work that is already complete."
 )
 
-// workerAttach starts a worker for a job that already exists.
 type workerAttach struct {
 	job *Job
 	// attempt is the quota recovery this worker is for, 0 for the first worker of a prepared job.
-	attempt int
-	logPath string
-	// reconnect marks the worker that resumes a synced job after its connection was lost.
+	attempt   int
+	logPath   string
 	reconnect bool
 	// unsaved marks a resume of a session the host has no file of yet.
 	unsaved bool
@@ -141,7 +139,6 @@ func (s *JobStore) launchQuotaResume(j *Job) (int, error) {
 	resume := &workerAttach{job: j, attempt: j.Retry.RecoveryAttempt, logPath: j.LogPath}
 	spec := j.continuationSpecLocked()
 	if j.Sync != nil {
-		// Ending the job ends what this start waits for.
 		ctx, done := j.Sync.beginStartLocked()
 		defer done()
 		spec.ctx = ctx
