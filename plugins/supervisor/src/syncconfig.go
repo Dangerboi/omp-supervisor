@@ -40,7 +40,7 @@ const (
 	landApply  = "apply"
 )
 
-var (
+const (
 	reposLockStale = 30 * time.Second
 	reposLockWait  = 10 * time.Second
 )

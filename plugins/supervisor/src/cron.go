@@ -248,7 +248,7 @@ func cronJobFinished(jobID string) bool {
 	}
 	job.mu.RLock()
 	defer job.mu.RUnlock()
-	return job.Status != "running" || (job.Backend == "" && job.phaseLocked() == "" && !job.quotaPausedLocked() && job.PID > 0 && !isProcessAlive(job.PID))
+	return job.Status != "running" || (job.Backend == "" && !job.quotaPausedLocked() && job.PID > 0 && !isProcessAlive(job.PID))
 }
 
 func (s *CronStore) activeCountLocked() int {

@@ -13,7 +13,7 @@ const (
 	teamWaitMost    = 600
 )
 
-var teamPoll = 100 * time.Millisecond
+const teamPoll = 100 * time.Millisecond
 
 type teamQuestion struct {
 	ID   string `json:"id"`

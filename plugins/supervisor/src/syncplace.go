@@ -18,13 +18,14 @@ import (
 // autoMachine asks the hub to choose the SSH host of a synced job.
 const autoMachine = "auto"
 
+const hostToolsTTL = 10 * time.Minute
+
 var (
 	// placementProbeLimit bounds all a choice asks of one host; a host behind a proxy gets its
 	// connect time on top.
 	placementProbeLimit  = 30 * time.Second
 	placementSampleEvery = 10 * time.Second
 	placementSampleFor   = 10 * time.Minute
-	hostToolsTTL         = 10 * time.Minute
 )
 
 // toolName is a need the host can be asked to look up on its PATH.

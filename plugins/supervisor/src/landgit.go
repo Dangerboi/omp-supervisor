@@ -20,9 +20,13 @@ import (
 	"unicode"
 )
 
+// Variables so that a test need not wait them out.
+var (
+	landHookLimit = 5 * time.Minute
+	landSignLimit = time.Minute
+)
+
 const (
-	landHookLimit      = 5 * time.Minute
-	landSignLimit      = time.Minute
 	landCleanupLimit   = 2 * time.Minute
 	maxLandOutputBytes = 4096
 	maxLandTitleBytes  = 200
@@ -53,8 +57,6 @@ type landOptions struct {
 	JobID    string
 	Dir      string // holds the temporary worktree
 	Verified bool
-
-	HookLimit, SignLimit time.Duration // zero takes the default
 }
 
 var errNothingToLand = errors.New("nothing to land: the branch already holds this content")
@@ -394,12 +396,6 @@ func untrackedInTheWay(worktree, path string, tracked map[string]bool, fold func
 // commitLanding makes the landing's commit in a worktree of its own, so that the
 // user's hooks see the change as staged. No branch moves.
 func commitLanding(ctx context.Context, o landOptions) (string, error) {
-	if o.HookLimit == 0 {
-		o.HookLimit = landHookLimit
-	}
-	if o.SignLimit == 0 {
-		o.SignLimit = landSignLimit
-	}
 	parentTree, err := gitOutput(ctx, o.Root, nil, "rev-parse", o.Parent+"^{tree}")
 	if err != nil {
 		return "", err
@@ -496,7 +492,7 @@ func commitLanding(ctx context.Context, o landOptions) (string, error) {
 	if sign == "true" {
 		args = append(args, "-S")
 	}
-	signCtx, cancel := context.WithTimeout(ctx, o.SignLimit)
+	signCtx, cancel := context.WithTimeout(ctx, landSignLimit)
 	defer cancel()
 	var commit strings.Builder
 	output := &tailBuffer{max: maxGitStderrBytes * 8}
@@ -506,7 +502,7 @@ func commitLanding(ctx context.Context, o landOptions) (string, error) {
 		if sign == "true" {
 			step = "signing the commit"
 		}
-		return "", landFailure(ctx, signCtx, step, o.SignLimit, output, err)
+		return "", landFailure(ctx, signCtx, step, landSignLimit, output, err)
 	}
 	return strings.TrimSpace(commit.String()), nil
 }
@@ -535,14 +531,14 @@ func runLandHooks(ctx context.Context, o landOptions, tree, gitDir, msgFile stri
 		return err
 	}
 	config := []string{"-c", "core.hooksPath=" + folder}
-	hookCtx, cancel := context.WithTimeout(ctx, o.HookLimit)
+	hookCtx, cancel := context.WithTimeout(ctx, landHookLimit)
 	defer cancel()
 	for _, hook := range [][]string{{"pre-commit"}, {"prepare-commit-msg", "--", msgFile, "message"}, {"commit-msg", "--", msgFile}} {
 		output := &tailBuffer{max: maxGitStderrBytes * 32}
 		args := append(append(slices.Clone(config), "hook", "run", "--ignore-missing"), hook...)
 		env := []string{"GIT_INDEX_FILE=" + filepath.Join(gitDir, "index"), "GIT_EDITOR=:"}
 		if err := runUserGit(hookCtx, tree, []string{"GPG_TTY"}, env, output, output, args...); err != nil {
-			return landFailure(ctx, hookCtx, "the "+hook[0]+" hook", o.HookLimit, output, err)
+			return landFailure(ctx, hookCtx, "the "+hook[0]+" hook", landHookLimit, output, err)
 		}
 	}
 	return nil
@@ -1121,13 +1117,16 @@ func removeLandFolder(ctx context.Context, common, folder string) error {
 }
 
 // The waits of a write into a folder.
-var (
-	// landMoveLimit only ends a move that hangs; a cancel does not interrupt it.
-	landMoveLimit = 30 * time.Minute
+const (
 	// landRetryDelay is the pause between two tries of a move.
 	landRetryDelay = 200 * time.Millisecond
 	// landRecoverWait is how long a restart waits for the git of a move to let go of the index.
 	landRecoverWait = 2 * time.Minute
+)
+
+var (
+	// landMoveLimit only ends a move that hangs; a cancel does not interrupt it.
+	landMoveLimit = 30 * time.Minute
 )
 
 // awaitGit waits for the git of a write that a restart cut off, which outlives the hub and holds

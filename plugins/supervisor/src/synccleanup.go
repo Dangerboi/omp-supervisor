@@ -19,10 +19,8 @@ import (
 
 const defaultCheckoutDays = 7
 
-var (
-	// checkoutHostLimit bounds one sync_list or sync_remove.
-	checkoutHostLimit = 2 * time.Minute
-)
+// checkoutHostLimit bounds one sync_list or sync_remove.
+const checkoutHostLimit = 2 * time.Minute
 
 func checkoutKeep() time.Duration {
 	days := defaultCheckoutDays

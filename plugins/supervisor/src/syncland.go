@@ -27,11 +27,12 @@ const (
 	landLine       = "land\x00"
 	landCheckStem  = "land-"
 	landCanceledBy = "the job was canceled during the landing"
+
+	// landLockWait is how long a move that fails, as under a git lock, is tried again.
+	landLockWait = 20 * time.Second
 )
 
 var (
-	// landLockWait is how long a move that fails, as under a git lock, is tried again.
-	landLockWait = 20 * time.Second
 	// landMoved is where a test stands between the move of the branch and the end of the job.
 	landMoved = func() {}
 )
