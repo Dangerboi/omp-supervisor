@@ -226,22 +226,13 @@ func (spec jobSpec) childPrompt() string {
 }
 
 func (s *jobSync) next() *jobSync {
-	frame := s.FrameBase
-	var repair *repairRecord
-	if s.Repair != nil {
-		carried := *s.Repair
-		carried.Done, carried.Confirmed = false, false
-		repair = &carried
-	}
-	if s.Landing != nil && s.Landing.Held {
+	frame, held := s.FrameBase, s.Landing != nil && s.Landing.Held
+	if held {
 		frame = s.Landing.FrameResult
-		if repair != nil {
-			repair.Undecided = nil
-		}
 	}
 	return &jobSync{
 		syncPlan:  s.syncPlan,
-		syncMerge: syncMerge{SetupBase: s.SetupBase, FrameBase: frame, Attached: s.Attached, Unread: s.Attached, Repair: repair},
+		syncMerge: syncMerge{SetupBase: s.SetupBase, FrameBase: frame, Attached: s.Attached, Unread: s.Attached, Repair: s.Repair.continued(held)},
 	}
 }
 
@@ -405,21 +396,7 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 		j.finishCaptureLocked()
 	}
 	// The first end is that of the author's turn: a later cancel does not undo a finished repair.
-	if r := st.Repair; r != nil {
-		turn, good := *r, end.Status == "done"
-		// What the turn said answers the repair and is read now, once: also for a follow-up, and when the repair
-		// was collected before or never reached the checkout.
-		if good {
-			turn.confirm(turn.keptAsGiven(j.saidLocked().shown()))
-		}
-		if turn.Open {
-			turn.Done = good
-			if good && turn.Job == j.ID {
-				j.setSaidLocked(j.saidLocked().or(turn.Said))
-			}
-		}
-		st.Repair = &turn
-	}
+	j.repairTurnEndedLocked(end.Status == "done")
 	st.Pending, st.Phase = &end, syncCollecting
 	goSync(func() { s.teamEnded(j) })
 	if preparing {

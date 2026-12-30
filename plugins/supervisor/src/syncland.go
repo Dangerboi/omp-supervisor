@@ -201,11 +201,7 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	j.mu.RLock()
 	st := *j.Sync
 	l := *st.Landing
-	var repair repairRecord
-	if st.Repair != nil {
-		repair = *st.Repair
-	}
-	tries := repair.triesOf(j.ID)
+	tries := st.Repair.triesOf(j.ID)
 	title := firstNonEmpty(j.Title, j.SessionTitle)
 	j.mu.RUnlock()
 
@@ -284,21 +280,9 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		if err != nil {
 			return landWait("the merged files could not be read: %v", err)
 		}
-		var what string
-		switch {
-		case tries > 0 && repair.Conflicts && !repair.Confirmed && l.FrameResult == repair.Commit:
-			what = "the repair changed nothing"
-		case tries > 0 && len(marked) > 0:
-			what = "the result still holds conflict markers in " + namedPaths(marked)
-		case len(open) > 0:
-			what = "a conflict git left no markers for is unsolved: " + namedPaths(open) + " is as the repair was given it"
-		}
-		if what != "" {
-			return repairable(repairFailure{
-				reason: what + ", after this: " + repair.Failed, detail: what + ". Before it, " + repair.Detail,
-				failed: repair.Failed, failedDetail: repair.Detail,
-				tip: tip, tree: tree, conflicts: true, markerless: open,
-			})
+		if f := st.Repair.unsolved(j.ID, l.FrameResult, marked, open); f != nil {
+			f.tip, f.tree = tip, tree
+			return repairable(*f)
 		}
 		tipTree, err := gitOutput(ctx, root, nil, "rev-parse", tip+"^{tree}")
 		if err != nil {
@@ -394,7 +378,7 @@ func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync,
 		paths[i] = c.Path
 	}
 	// A repair starts from the branch tip, which has none of those edits, and so does what builds on it.
-	if (st.Repair == nil || !st.Repair.Based) && st.Head != "" && st.Head != st.Base {
+	if !st.Repair.based() && st.Head != "" && st.Head != st.Base {
 		uncommitted, err := landChangedPaths(ctx, root, st.Head, st.Base)
 		if err != nil {
 			return landWait("the conflict could not be read: %v", err)

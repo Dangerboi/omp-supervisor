@@ -41,8 +41,15 @@ type undecidedFiles struct {
 	Paths  []string `json:"paths"`
 }
 
-// repairRecord is all a job keeps of its last repair. It is written before the checkout is
-// touched; closeRepairLocked alone ends it being open.
+// repairRecord is all a job keeps of its last repair. A record is replaced, never changed, and only this file reads
+// or makes one; the rest of the hub says what happened, in this order:
+//
+//	begun       before the checkout is touched, and saved
+//	handedOver  the author is resumed
+//	repairTurnEndedLocked  the first end of any turn of the job, a follow-up's too
+//	closeRepairLocked      the work of that turn was collected
+//	continued   a follow-up job takes the checkout over
+//	endRepairLocked        the job ends while its author repairs
 type repairRecord struct {
 	// Job is whose repair it is: a continuation keeps the record, and its own tries.
 	Job string `json:"job"`
@@ -71,6 +78,83 @@ type repairRecord struct {
 	Based bool `json:"based,omitempty"`
 	// Confirmed says the author kept a file as given on purpose.
 	Confirmed bool `json:"confirmed,omitempty"`
+}
+
+// begun keeps from an earlier repair what holds until a result builds on this one.
+func (r *repairRecord) begun(jobID, commit string, f *repairFailure, before said) *repairRecord {
+	next := &repairRecord{
+		Job: jobID, Commit: commit, Frame: f.tip, Conflicts: f.conflicts, Undecided: f.markerless,
+		Said: before, Try: r.triesOf(jobID), Open: true,
+		Failed: cutReason(sanitizeSecretString(firstNonEmpty(f.failed, f.reason))),
+	}
+	// What the prompt promises is kept whole for a later try: the reason's limit is far below it.
+	next.Detail, _ = headCut(sanitizeSecretString(firstNonEmpty(f.failedDetail, f.detail)), maxRepairOutput+maxLandReason)
+	if r != nil {
+		next.Based, next.Before = r.Based, r.Before
+	}
+	return next
+}
+
+func (r *repairRecord) handedOver() *repairRecord {
+	next := *r
+	next.Try++
+	return &next
+}
+
+// held says the caller's branch or folder has the work already, so nothing of it is left to decide.
+func (r *repairRecord) continued(held bool) *repairRecord {
+	if r == nil {
+		return nil
+	}
+	next := *r
+	next.Done = false
+	if held {
+		next.Undecided = nil
+	}
+	return &next
+}
+
+// What a turn that ended well said answers the repair and is read now, once: also for a follow-up, and when the
+// repair was collected before or never reached the checkout.
+func (j *Job) repairTurnEndedLocked(good bool) {
+	if j.Sync.Repair == nil {
+		return
+	}
+	next := *j.Sync.Repair
+	if good {
+		next.confirm(next.keptAsGiven(j.saidLocked().shown()))
+	}
+	if next.Open {
+		next.Done = good
+		if good && next.Job == j.ID {
+			j.setSaidLocked(j.saidLocked().or(next.Said))
+		}
+	}
+	j.Sync.Repair = &next
+}
+
+// based says the job's work builds on a repair's commit.
+func (r *repairRecord) based() bool { return r != nil && r.Based }
+
+// unsolved is why a result that merges must not land after a repair, or nil. marked are its files with conflict
+// markers, open those pruneUndecided left that the merge has.
+func (r *repairRecord) unsolved(jobID, result string, marked, open []string) *repairFailure {
+	repaired := r.triesOf(jobID) > 0
+	var what string
+	switch {
+	case repaired && r.Conflicts && !r.Confirmed && result == r.Commit:
+		what = "the repair changed nothing"
+	case repaired && len(marked) > 0:
+		what = "the result still holds conflict markers in " + namedPaths(marked)
+	case r != nil && len(open) > 0:
+		what = "a conflict git left no markers for is unsolved: " + namedPaths(open) + " is as the repair was given it"
+	default:
+		return nil
+	}
+	return &repairFailure{
+		reason: what + ", after this: " + r.Failed, detail: what + ". Before it, " + r.Detail,
+		failed: r.Failed, failedDetail: r.Detail, conflicts: true, markerless: open,
+	}
 }
 
 func (r *repairRecord) triesOf(jobID string) int {
@@ -118,7 +202,7 @@ func (r *repairRecord) confirm(kept []string) {
 	}
 }
 
-// The one place a repair stops being open. built says its work builds on the repair's commit.
+// built says its work builds on the repair's commit.
 func (j *Job) closeRepairLocked(built bool) bool {
 	r := j.Sync.Repair
 	if r == nil || !r.Open || !r.Done {
@@ -310,16 +394,8 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	}()
 
 	// From here the checkout may hold what is not the job's result, also after a restart or a cancel.
-	next := &repairRecord{Job: j.ID, Commit: commit, Frame: f.tip, Conflicts: f.conflicts, Undecided: f.markerless, Try: tries, Open: true}
-	next.Failed = cutReason(sanitizeSecretString(firstNonEmpty(f.failed, f.reason)))
-	// What the prompt promises is kept whole for a later try: the reason's limit is far below it.
-	next.Detail, _ = headCut(sanitizeSecretString(firstNonEmpty(f.failedDetail, f.detail)), maxRepairOutput+maxLandReason)
 	j.mu.Lock()
-	next.Said = j.saidLocked()
-	if r := j.Sync.Repair; r != nil {
-		next.Based, next.Before = r.Based, r.Before
-	}
-	j.Sync.Repair = next
+	j.Sync.Repair = j.Sync.Repair.begun(j.ID, commit, f, j.saidLocked())
 	j.mu.Unlock()
 	if err := s.save(j); err != nil {
 		return handed("the repair could not be saved (%v)", err)
@@ -362,16 +438,14 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	l := cur.Landing
 	// The try is counted in the same save that resumes the author, so a restart neither repeats nor
 	// skips one.
-	handover := *cur.Repair
-	handover.Try++
-	cur.Repair = &handover
+	cur.Repair = cur.Repair.handedOver()
 	l.State, l.Reason = landRepairing, hostNote{machine, cutReason(sanitizeSecretString(f.reason))}
 	cur.Pending, cur.Unfinished, cur.Resumes, cur.syncLink = nil, nil, 0, syncLink{}
-	j.beginTurnLocked(newLaunchID(), repairPrompt(cur.Branch, cur.Land == landApply, f, handover.Try, limit), true)
+	j.beginTurnLocked(newLaunchID(), repairPrompt(cur.Branch, cur.Land == landApply, f, cur.Repair.Try, limit), true)
 	j.EndTime, j.reportPinned = time.Time{}, false
-	// Only what the author says from here on answers this repair; next holds what was said before.
+	// Only what the author says from here on answers this repair; the record holds what was said before.
 	j.setSaidLocked(said{})
-	log.Printf("job %s: repair %d of %d on %s: %s", j.ID, handover.Try, limit, machine, l.Reason.Text)
+	log.Printf("job %s: repair %d of %d on %s: %s", j.ID, cur.Repair.Try, limit, machine, l.Reason.Text)
 	s.armDeadlineLocked(j)
 	s.resumeLocked(j)
 	j.mu.Unlock()
