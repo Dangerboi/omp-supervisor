@@ -87,6 +87,18 @@ process.stdin.on("data", function first(chunk) {
   process.stdin.pause();
   const op = JSON.parse(buffered.subarray(0, at)).op || "launch";
   fs.appendFileSync(path.join(dir, "ops"), op + "\n");
+  const line = buffered.subarray(0, at).toString();
+  fs.appendFileSync(path.join(dir, "req-" + op), line + "\n");
+  if (op === "launch") fs.writeFileSync(path.join(dir, "launch_id"), JSON.parse(line).launch_id || "");
+  let said = "";
+  try { said = fs.readFileSync(path.join(dir, "say-" + op), "utf8"); } catch {}
+  if (said) {
+    let id = "";
+    try { id = fs.readFileSync(path.join(dir, "launch_id"), "utf8"); } catch {}
+    process.stdout.write(said.replace("LAUNCH", id) + "\n");
+    process.exitCode = !said.includes('"type":"error"') ? 0 : op === "launch" ? 75 : 1;
+    return process.stdin.destroy();
+  }
   let rule = "";
   try { rule = fs.readFileSync(path.join(dir, "cut-" + op), "utf8"); } catch {}
   if (rule === "hang") {

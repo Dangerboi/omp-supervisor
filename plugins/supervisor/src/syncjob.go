@@ -91,6 +91,7 @@ type jobSync struct {
 	Result       string   `json:"result,omitempty"`
 	ResultBranch string   `json:"result_branch,omitempty"`
 	Changed      *bool    `json:"changed,omitempty"`
+	Extras       int      `json:"extras,omitempty"`
 	Warnings     []string `json:"warnings,omitempty"`
 	Error        string   `json:"error,omitempty"`
 	// Discard marks a job that never ran and still has a snapshot or host checkout to remove.
@@ -106,8 +107,10 @@ type jobSync struct {
 	PickID bool `json:"pick_id,omitempty"`
 	// Unsent is the prompt of the current launch until omp acknowledges it.
 	Unsent string `json:"unsent,omitempty"`
-	// HostLive marks that the host may still run this job's omp: it is stopped before collecting.
-	HostLive bool      `json:"host_live,omitempty"`
+	// HostLive marks that the host may still run this job's omp or command: it is stopped before collecting.
+	HostLive bool `json:"host_live,omitempty"`
+	// LaunchID names the last launch line written for the job.
+	LaunchID string    `json:"launch_id,omitempty"`
 	Agent    *jobAgent `json:"agent,omitempty"`
 	// Access is what the job's models run on; a continuation keeps it.
 	Access *modelAccess `json:"access,omitempty"`
@@ -132,6 +135,10 @@ type jobSync struct {
 	cancel   context.CancelFunc
 	launched chan struct{}
 	removing bool
+	// loading is set while the store loads, when nothing outside it may be reached.
+	loading bool
+	// busySince is the first of the launches the host has refused as busy since the last one it took.
+	busySince time.Time
 }
 
 func syncArg(args map[string]any) (*syncSpec, error) {
@@ -237,6 +244,9 @@ func (j *Job) syncViewLocked() map[string]any {
 	if st.Changed != nil {
 		view["changed"] = *st.Changed
 	}
+	if st.Extras > 0 {
+		view["extras"] = st.Extras
+	}
 	if j.Status != "running" || st.Landing != nil {
 		view["landed"] = st.Landed
 	}
@@ -331,6 +341,14 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 		return nil, err
 	}
 	ctx := context.Background()
+	// Only the user's private entry turns a repository on, and nothing is read or asked before it does.
+	commonDir, err := repoCommonDir(ctx, cwd)
+	if err != nil {
+		return nil, err
+	}
+	if err := repoEnabled(commonDir); err != nil {
+		return nil, err
+	}
 	hello, err := probeHost(ctx, spec.Machine, remote)
 	if err != nil {
 		return nil, err
@@ -358,16 +376,17 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	if err != nil {
 		return nil, err
 	}
+	defer snap.discard()
 	config, err := loadRepoConfig(ctx, snap, hello.Platform)
 	if err == nil {
 		err = checkSnapshotSafe(ctx, snap, config, spec.Sync.AllowLarge)
 	}
 	if err != nil {
-		return nil, errors.Join(err, dropSnapshot(ctx, snap.Root, job.ID))
+		return nil, err
 	}
 	logFile, err := os.OpenFile(job.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("failed to open log file: %w", err), dropSnapshot(ctx, snap.Root, job.ID))
+		return nil, fmt.Errorf("failed to open log file: %w", err)
 	}
 	logFile.Close()
 
@@ -379,7 +398,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	warnings := append(snap.Warnings, modelWarnings...)
 	if agent != nil {
 		if kept, err = saveAgent(agent, job.ID); err != nil {
-			return nil, errors.Join(err, dropSnapshot(ctx, snap.Root, job.ID))
+			return nil, err
 		}
 		warnings = append(warnings, agentWarnings(agent, spec.Machine, hello.Omp)...)
 	}
@@ -411,6 +430,12 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, limit time.Dura
 	job.mu.Unlock()
 
 	started = true
+	// The ref is written only once a record names the job, so a killed hub leaves none behind.
+	if err := snap.keep(ctx); err != nil {
+		close(launched)
+		store.settlePrepare(job, fmt.Errorf("the snapshot could not be stored: %w", err))
+		return job, nil
+	}
 	goSync(func() { store.prepareSync(prepareCtx, job, spec, remote, launched) })
 	return job, nil
 }
@@ -451,24 +476,24 @@ func continueSyncLater(spec jobSpec, job *Job, limit time.Duration) (*Job, error
 	spec.ctx = ctx
 	goSync(func() {
 		defer close(launched)
-		_, err := startJob(spec)
-		store.settlePrepare(job, err)
+		store.settlePrepare(job, store.startPrepared(ctx, job, spec))
 	})
 	return job, nil
 }
 
-// beginWork ends the preparing of a synced job, right before its omp is started.
-func (s *JobStore) beginWork(j *Job) error {
+// beginLaunch records, right before a launch line is written to an omp of an existing job, what a
+// restart needs to know of it. For a first start it also ends the preparing.
+func (s *JobStore) beginLaunch(attach *workerAttach, launchID, prompt string) error {
+	j := attach.job
 	j.mu.Lock()
 	if j.Status != "running" || j.Sync.Pending != nil {
 		j.mu.Unlock()
 		return fmt.Errorf("job %s ended before omp started", j.ID)
 	}
-	if j.Sync.Phase != syncPreparing {
-		j.mu.Unlock()
-		return nil
+	j.Sync.LaunchID, j.Sync.Unsent = launchID, prompt
+	if !attach.reconnect && attach.attempt == 0 && (j.Sync.Phase == syncPreparing || j.Sync.Phase == syncSetup) {
+		j.Sync.Phase = syncWorking
 	}
-	j.Sync.Phase = syncWorking
 	j.mu.Unlock()
 	return s.save(j)
 }
@@ -512,19 +537,23 @@ func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remot
 	if err != nil {
 		return err
 	}
-	have, err := hostSyncHave(ctx, remote, repoKey)
-	if err != nil {
+	var checkout *hostCheckout
+	err = waitWhileBusy(ctx, syncCollectLimit, func() error {
+		have, err := hostSyncHave(ctx, remote, repoKey)
+		if err != nil {
+			return err
+		}
+		needed, err := bundleNeeded(ctx, root, base, have)
+		if err != nil {
+			return err
+		}
+		var bundle func(io.Writer) error
+		if needed {
+			bundle = func(w io.Writer) error { return writeBundle(ctx, root, id, base, have, w) }
+		}
+		checkout, err = hostSyncReceive(ctx, remote, syncReceive{RepoKey: repoKey, JobID: id, HubID: hub, Base: base, Branch: branch, Subdir: subdir, HostCopy: hostCopy}, bundle)
 		return err
-	}
-	needed, err := bundleNeeded(ctx, root, base, have)
-	if err != nil {
-		return err
-	}
-	var bundle func(io.Writer) error
-	if needed {
-		bundle = func(w io.Writer) error { return writeBundle(ctx, root, id, base, have, w) }
-	}
-	checkout, err := hostSyncReceive(ctx, remote, syncReceive{RepoKey: repoKey, JobID: id, HubID: hub, Base: base, Branch: branch, Subdir: subdir, HostCopy: hostCopy}, bundle)
+	})
 	if err != nil {
 		return err
 	}
@@ -535,9 +564,10 @@ func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remot
 		return nil
 	}
 	setup := j.Sync.Setup != "" || j.Sync.EnvFile != ""
-	j.Sync.Checkout, j.Sync.Kind, j.Sync.Phase = checkout.Checkout, checkout.Kind, syncWorking
+	j.Sync.Checkout, j.Sync.Kind = checkout.Checkout, checkout.Kind
 	if setup {
-		j.Sync.Phase = syncSetup
+		// Its command runs on the host until the host's answer says otherwise, also across a restart.
+		j.Sync.Phase, j.Sync.HostLive = syncSetup, true
 	}
 	j.Sync.Warnings = append(j.Sync.Warnings, checkout.Warnings...)
 	j.CWD = checkout.CWD
@@ -550,22 +580,42 @@ func (s *JobStore) sendAndStart(ctx context.Context, j *Job, spec jobSpec, remot
 		if err := s.runSetup(ctx, j, remote, hub); err != nil {
 			return err
 		}
-		j.mu.Lock()
-		if j.Status != "running" || j.Sync.Pending != nil {
-			j.mu.Unlock()
+		j.mu.RLock()
+		ended := j.Status != "running" || j.Sync.Pending != nil
+		j.mu.RUnlock()
+		if ended {
 			return nil
-		}
-		j.Sync.Phase = syncWorking
-		j.mu.Unlock()
-		if err := s.save(j); err != nil {
-			return err
 		}
 	}
 	spec.CWD = checkout.CWD
 	spec.attach = &workerAttach{job: j, logPath: logPath}
 	spec.ctx = ctx
-	_, err = startJob(spec)
-	return err
+	return s.startPrepared(ctx, j, spec)
+}
+
+// startPrepared starts the first omp of a job, again when the host was away or busy for a moment:
+// the checkout is there and setup has run.
+func (s *JobStore) startPrepared(ctx context.Context, j *Job, spec jobSpec) error {
+	delay := syncRetryDelay
+	for retries := 0; ; retries++ {
+		_, err := startJob(spec)
+		if err == nil || !hostMayAnswerLater(err) || retries == maxSetupRetries {
+			return err
+		}
+		j.mu.RLock()
+		ended := j.Status != "running" || j.Sync.Pending != nil
+		j.mu.RUnlock()
+		if ended {
+			return err
+		}
+		log.Printf("job %s: omp could not be started, trying again: %v", j.ID, err)
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, syncRetryDelayMax)
+	}
 }
 
 func (s *JobStore) claimPreparedWorker(j *Job, _, pid int, tools []string, rules []modelRule) (bool, error) {
@@ -606,6 +656,10 @@ func (s *JobStore) recordSyncEndLocked(j *Job, end syncEnd) bool {
 		j.deadlineTimer = nil
 	}
 	preparing := st.Phase == syncPreparing
+	// No omp of this checkout's first job was started, so the id the hub picked names no session.
+	if (preparing || st.Phase == syncSetup) && st.CheckoutID == j.ID {
+		j.SessionID = ""
+	}
 	// Ends a transfer, a setup command, a reconnect, or an omp start waiting for the gateway.
 	if st.cancel != nil {
 		st.cancel()
@@ -640,15 +694,27 @@ func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string
 	if j.Status != "running" {
 		return
 	}
-	lost := j.CaptureError == "" && connectionLost(exitErr)
+	// A connection that did not end by itself says nothing about the host's omp.
+	if connectionLost(exitErr) && exitErr != nil {
+		j.Sync.HostLive = true
+	}
 	if j.Sync.Pending != nil {
-		// A connection that did not end by itself says nothing about the host's omp.
-		if lost && exitErr != nil {
-			j.Sync.HostLive = true
-		}
 		return
 	}
-	if lost {
+	var exit *exec.ExitError
+	errors.As(exitErr, &exit)
+	if exit != nil && exit.ExitCode() == launcherBusyExit {
+		// The launcher started no omp: the launch is tried again, until the host has been busy too long.
+		if j.Sync.busySince.IsZero() {
+			j.Sync.busySince = time.Now()
+		}
+		if time.Since(j.Sync.busySince) < reconnectLimit() {
+			j.Sync.Resumes = max(j.Sync.Resumes-1, 0)
+			s.loseConnectionLocked(j, fmt.Sprintf("the checkout on %s is busy", j.Machine))
+			return
+		}
+		startupFailure = fmt.Sprintf("The checkout on %s stayed busy for %s, so omp could not be started there.", j.Machine, reconnectLimit())
+	} else if j.CaptureError == "" && connectionLost(exitErr) {
 		if j.rpc != nil {
 			reset, cause := j.rpc.quotaWait()
 			if j.pauseForQuotaLocked(reset, cause, time.Now()) {
@@ -658,8 +724,7 @@ func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string
 			}
 		}
 		why := "it closed before the agent finished"
-		var exit *exec.ExitError
-		if errors.As(exitErr, &exit) {
+		if exit != nil {
 			why = exitErr.Error()
 			// ssh answers 255 for itself, and says why in its last line.
 			if exit.ExitCode() == 255 {
@@ -672,8 +737,7 @@ func (s *JobStore) syncExitedLocked(j *Job, exitErr error, startupFailure string
 	}
 	end := syncEnd{Status: "error", ExitCode: -1}
 	if exitErr != nil {
-		var exit *exec.ExitError
-		if errors.As(exitErr, &exit) {
+		if exit != nil {
 			end.ExitCode = exit.ExitCode()
 		}
 		if j.Report == "" {
@@ -690,7 +754,8 @@ func (j *Job) settleSyncLocked() {
 		j.TerminationReason = end.TerminationReason
 	}
 	j.Sync.Pending, j.Sync.Phase = nil, ""
-	if j.Sync.Access.throughGateway() {
+	// While the store loads there is no gateway yet; pruneModelGateway drops the access afterwards.
+	if j.Sync.Access.throughGateway() && !j.Sync.loading {
 		// Outside the job's lock: the gateway asks jobs for their status under its own.
 		id := j.ID
 		goSync(func() { hubGateway().Revoke(id) })
@@ -779,6 +844,7 @@ func stopProcessGroup(pid int) {
 type syncResult struct {
 	commit, branch, setup string
 	changed               bool
+	extras                int
 	warnings, unfinished  []string
 }
 
@@ -795,22 +861,10 @@ func (s *JobStore) collectSync(j *Job) {
 	j.mu.Unlock()
 
 	var result syncResult
-	var err error
-	for delay := syncRetryDelay; ; delay = min(delay*2, syncRetryDelayMax) {
+	err := retryHost(ctx, j.ID, "collecting the work", func() (err error) {
 		result, err = collectOnce(ctx, j, machine, &st)
-		var unreachable *hostUnreachable
-		if !errors.As(err, &unreachable) {
-			break
-		}
-		log.Printf("job %s: collecting the work failed, retrying: %v", j.ID, err)
-		select {
-		case <-ctx.Done():
-		case <-time.After(delay):
-		}
-		if ctx.Err() != nil {
-			break
-		}
-	}
+		return err
+	})
 
 	j.mu.Lock()
 	if result.branch != "" {
@@ -818,13 +872,13 @@ func (s *JobStore) collectSync(j *Job) {
 	}
 	if err == nil {
 		changed := result.changed
-		j.Sync.Changed = &changed
+		j.Sync.Changed, j.Sync.Extras = &changed, result.extras
 		j.Sync.Warnings = append(j.Sync.Warnings, result.warnings...)
 		j.Sync.SetupBase, j.Sync.Unfinished = result.setup, result.unfinished
 	}
 	if j.Status != "running" || j.Sync.Pending == nil {
 		// A second cancel already published the job. Say where the work is if it arrived anyway.
-		if result.branch != "" {
+		if err == nil {
 			j.Sync.Error = ""
 		}
 		j.mu.Unlock()
@@ -851,15 +905,12 @@ func (s *JobStore) collectSync(j *Job) {
 
 func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (syncResult, error) {
 	var result syncResult
-	target, err := resolveRemoteMachine(machine)
+	target, err := syncTarget(machine)
 	if err != nil {
 		return result, err
 	}
-	if target == nil {
-		return result, fmt.Errorf("machine %s is no longer configured as a remote host", machine)
-	}
 	if st.HostLive {
-		if err := stopHostAgent(ctx, target, st.CheckoutID); err != nil {
+		if err := stopHostAgent(ctx, target, st.CheckoutID, st.LaunchID); err != nil {
 			return result, err
 		}
 		st.HostLive = false
@@ -867,6 +918,7 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 		j.Sync.HostLive = false
 		j.mu.Unlock()
 	}
+	forgetUnsavedSession(ctx, j, target, st)
 	root := st.Root
 	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
 		// A linked worktree can be removed while its job runs; the repository keeps the refs.
@@ -916,7 +968,25 @@ func collectOnce(ctx context.Context, j *Job, machine string, st *jobSync) (sync
 			return result, err
 		}
 	}
-	return syncResult{commit: collected.Commit, branch: branch, setup: collected.SetupBase, changed: collected.Changed, warnings: collected.Warnings, unfinished: collected.Unfinished}, nil
+	return syncResult{commit: collected.Commit, branch: branch, setup: collected.SetupBase, changed: collected.Changed, extras: len(collected.Extras), warnings: collected.Warnings, unfinished: collected.Unfinished}, nil
+}
+
+// forgetUnsavedSession drops the id of a first job that did not end well when its omp saved no
+// session under it, so nobody is offered to continue one.
+func forgetUnsavedSession(ctx context.Context, j *Job, target *remoteMachine, st *jobSync) {
+	j.mu.RLock()
+	sessionID, first := j.SessionID, st.CheckoutID == j.ID
+	done := st.Pending != nil && st.Pending.Status == "done"
+	j.mu.RUnlock()
+	if !first || done || !st.PickID || sessionID == "" {
+		return
+	}
+	run, err := hostJobState(ctx, target, st.CheckoutID, sessionID)
+	if err == nil && run.Saved != nil && !*run.Saved {
+		j.mu.Lock()
+		j.SessionID = ""
+		j.mu.Unlock()
+	}
 }
 
 func (s *JobStore) discardSync(j *Job) {
@@ -934,7 +1004,7 @@ func (s *JobStore) discardSync(j *Job) {
 	}
 	target, err := resolveRemoteMachine(machine)
 	if err == nil && target != nil {
-		err = hostSyncRemove(ctx, target, id)
+		err = waitWhileBusy(ctx, time.Minute, func() error { return hostSyncRemove(ctx, target, id) })
 	}
 	if err != nil {
 		log.Printf("job %s: the unused checkout could not be removed from %s: %v", id, machine, err)
@@ -970,7 +1040,16 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 			j.Sync.Error = fmt.Sprintf("Canceled again before the work was collected. It is still on %s in %s.", j.Machine, j.Sync.Checkout)
 		}
 		cancel, child, monitor := j.Sync.cancel, j.rpc, j.monitorDone
-		live, machine, checkoutID := j.Sync.HostLive, j.Machine, j.Sync.CheckoutID
+		live, machine, checkoutID, launchID := j.Sync.HostLive, j.Machine, j.Sync.CheckoutID, j.Sync.LaunchID
+		// A monitor that still waits for ssh has not seen the host end anything.
+		if monitor != nil {
+			select {
+			case <-monitor:
+			default:
+				live = true
+			}
+		}
+		j.Sync.HostLive = live
 		j.settleSyncLocked()
 		j.mu.Unlock()
 		if cancel != nil {
@@ -981,13 +1060,18 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 			goSync(func() {
 				ctx, done := context.WithTimeout(context.Background(), time.Minute)
 				defer done()
-				target, err := resolveRemoteMachine(machine)
-				if err == nil && target != nil {
-					err = stopHostAgent(ctx, target, checkoutID)
+				target, err := syncTarget(machine)
+				if err == nil {
+					err = stopHostAgent(ctx, target, checkoutID, launchID)
 				}
 				if err != nil {
 					log.Printf("job %s: omp may still be running on %s: %v", j.ID, machine, err)
+					return
 				}
+				j.mu.Lock()
+				j.Sync.HostLive = false
+				j.mu.Unlock()
+				s.save(j)
 			})
 		}
 		if child != nil {
@@ -1025,6 +1109,10 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 func (s *JobStore) recoverSync(j *Job) {
 	j.mu.Lock()
 	phase := j.phaseLocked()
+	if j.Sync != nil {
+		// A saved process id can be another process's after a reboot, and HostLive covers the host.
+		j.PID = 0
+	}
 	if j.Status == "running" && (phase == syncWorking || phase == syncReconnecting || phase == syncCollecting) {
 		// This hub did not see how the connection ended.
 		j.Sync.HostLive = true
@@ -1037,7 +1125,9 @@ func (s *JobStore) recoverSync(j *Job) {
 	if phase == syncSetup {
 		j.Report = "The Supervisor restarted during setup, so omp never ran. What setup changed is collected; start a new run."
 	}
+	j.Sync.loading = true
 	s.recordSyncEndLocked(j, syncEnd{Status: "error", ExitCode: -1})
+	j.Sync.loading = false
 	j.mu.Unlock()
 	s.save(j)
 }

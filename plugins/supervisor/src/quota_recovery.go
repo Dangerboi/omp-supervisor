@@ -262,6 +262,20 @@ func (s *JobStore) failQuotaResume(j *Job, attempt int, err error) {
 		s.expireDeadline(j)
 		return
 	}
+	if j.Sync != nil && !permanentHostError(err) {
+		// Reconnecting tries until its limit and sends the prompt of the resume. The launch id is one
+		// no host has seen, so the record of the run that hit the quota does not count.
+		j.Sync.Unsent, j.Sync.LaunchID = syncPromptPrefix+"\n\n"+quotaResumePrompt, newLaunchID()
+		j.QuotaRecoveries = attempt
+		if j.quotaTimer != nil {
+			j.quotaTimer.Stop()
+			j.quotaTimer = nil
+		}
+		s.loseConnectionLocked(j, hostText(fmt.Sprintf("the quota resume could not start: %v", err)))
+		j.mu.Unlock()
+		s.save(j)
+		return
+	}
 	s.endAfterQuotaLocked(j, fmt.Sprintf("Provider quota exhausted (%s); the automatic continuation at its reset failed to launch: %s", j.Retry.ErrorMessage, sanitizeSecretString(err.Error())))
 }
 

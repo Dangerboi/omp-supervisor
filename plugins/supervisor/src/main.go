@@ -1597,6 +1597,8 @@ func startJob(spec jobSpec) (*Job, error) {
 			return nil, fmt.Errorf("sync runs a job on an SSH host; this launch targets the Supervisor host. Name a remote machine, or drop sync")
 		case spec.Continue:
 			return nil, fmt.Errorf("sync starts in a new checkout, which has no previous session to continue; drop continue or sync")
+		case spec.attach == nil && spec.Sync.prior == nil && normalizeSessionID(spec.SessionID) != "":
+			return nil, fmt.Errorf("sync starts in a new checkout, and a session_id resumes a session of another folder; drop session_id or sync")
 		case spec.attach == nil && spec.Sync.prior != nil && spec.Sync.prior.Checkout == "":
 			return nil, fmt.Errorf("the job ended before a checkout was made on the host; start a new run with sync")
 		}
@@ -1775,6 +1777,7 @@ func startJob(spec jobSpec) (*Job, error) {
 			init["max_cost"] = spec.MaxCost
 		}
 		if spec.Sync != nil {
+			init["launch_id"] = newLaunchID()
 			if err := addSyncLaunchFields(init, spec); err != nil {
 				cancelFn()
 				return nil, err
@@ -1853,6 +1856,8 @@ func startJob(spec jobSpec) (*Job, error) {
 		if spec.Sync != nil {
 			job.Sync = spec.Sync.prior.next()
 			job.Sync.Phase = syncWorking
+			// A first start without an attach is always remote, so the launch line is there.
+			job.Sync.LaunchID, job.Sync.Unsent = launch["launch_id"].(string), spec.childPrompt()
 			job.reportAccessModel(access)
 		}
 	}
@@ -1934,8 +1939,8 @@ func startJob(spec jobSpec) (*Job, error) {
 			}
 			launch["gateway"] = map[string]any{"port": port, "token": lease.Token, "providers": access.providers()}
 		}
-		if spec.attach != nil && !spec.attach.reconnect && spec.attach.attempt == 0 {
-			if err := store.beginWork(spec.attach.job); err != nil {
+		if spec.attach != nil && spec.Sync != nil {
+			if err := store.beginLaunch(spec.attach, launch["launch_id"].(string), spec.childPrompt()); err != nil {
 				return abandon(err)
 			}
 		}
@@ -2754,9 +2759,10 @@ func main() {
 
 	startCompletionOutbox()
 
-	globalStore.resumeQuotaWaits()
 	pruneModelGateway(globalStore)
+	// Before any quota wait is armed: a job its resume has just started must not look interrupted.
 	globalStore.resumeSyncJobs()
+	globalStore.resumeQuotaWaits()
 	startCheckoutCleaner()
 	if globalAgents.auth.disabled {
 		log.Printf("Agent registry: registration DISABLED (SUPERVISOR_REGISTRY_DISABLED)")

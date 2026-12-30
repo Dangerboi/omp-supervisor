@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -27,6 +27,13 @@ const (
 	costCapReason = "cost_cap"
 	costCapExit   = 3
 )
+
+// newLaunchID names one launch line, so the host's record can be told apart from an earlier one's.
+func newLaunchID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
 
 // newSessionID returns a random UUID, the form omp's --session-id takes.
 func newSessionID() string {
@@ -68,6 +75,8 @@ var (
 	syncReconnectLimit    = 30 * time.Minute
 	// syncHostCallLimit bounds one job_state or job_stop, on top of ssh's own keepalive.
 	syncHostCallLimit = 2 * time.Minute
+	// syncGoneLimit is how long a job's machine may be missing from the machines file.
+	syncGoneLimit = 5 * time.Minute
 )
 
 func reconnectLimit() time.Duration {
@@ -121,6 +130,7 @@ func (s *JobStore) reconnect(ctx context.Context, j *Job) {
 	j.mu.RUnlock()
 	limit := reconnectLimit()
 	giveUp := time.Now().Add(limit)
+	var goneSince time.Time
 	for delay := syncReconnectDelay; ; delay = min(delay*2, syncReconnectDelayMax) {
 		s.save(j)
 		select {
@@ -147,19 +157,27 @@ func (s *JobStore) reconnect(ctx context.Context, j *Job) {
 			s.save(j)
 			return
 		}
-		var unreachable *hostUnreachable
-		retry := errors.As(err, &unreachable) || errors.Is(err, syscall.EPIPE)
+		switch {
+		case !errors.Is(err, errMachineGone):
+			goneSince = time.Time{}
+		case goneSince.IsZero():
+			goneSince = time.Now()
+		}
+		permanent := permanentHostError(err) || !goneSince.IsZero() && time.Since(goneSince) >= syncGoneLimit
 		j.mu.Lock()
 		if j.Status != "running" || j.Sync.Pending != nil {
 			j.mu.Unlock()
 			return
 		}
 		j.Sync.LastError = hostText(err.Error())
+		var unreachable *hostUnreachable
 		switch {
-		case !retry:
+		case permanent:
 			s.endReconnectLocked(j, fmt.Sprintf("The connection to %s was lost and the job could not be resumed: %s.", machine, j.Sync.LastError))
-		case time.Now().After(giveUp):
+		case time.Now().After(giveUp) && errors.As(err, &unreachable):
 			s.endReconnectLocked(j, fmt.Sprintf("The connection to %s was lost and did not come back within %s: %s.", machine, limit, j.Sync.LastError))
+		case time.Now().After(giveUp):
+			s.endReconnectLocked(j, fmt.Sprintf("The connection to %s was lost and the job could not be resumed within %s: %s.", machine, limit, j.Sync.LastError))
 		default:
 			log.Printf("job %s: reconnecting to %s: %v", j.ID, machine, err)
 			j.mu.Unlock()
@@ -182,12 +200,9 @@ func (s *JobStore) endReconnectLocked(j *Job, report string) {
 // askHost returns the host's record of the run once nothing of it is running any more, or a finished
 // turn, whose processes the collection stops.
 func askHost(ctx context.Context, machine, checkoutID, sessionID string) (hostRun, error) {
-	target, err := resolveRemoteMachine(machine)
+	target, err := syncTarget(machine)
 	if err != nil {
 		return hostRun{}, err
-	}
-	if target == nil {
-		return hostRun{}, fmt.Errorf("machine %s is no longer configured as a remote host", machine)
 	}
 	ctx, cancel := context.WithTimeout(ctx, syncHostCallLimit)
 	defer cancel()
@@ -195,7 +210,7 @@ func askHost(ctx context.Context, machine, checkoutID, sessionID string) (hostRu
 	if err != nil || state.State != "running" {
 		return state, err
 	}
-	if err := stopHostAgent(ctx, target, checkoutID); err != nil {
+	if err := stopHostAgent(ctx, target, checkoutID, state.LaunchID); err != nil {
 		return state, err
 	}
 	state, err = hostJobState(ctx, target, checkoutID, sessionID)
@@ -205,8 +220,8 @@ func askHost(ctx context.Context, machine, checkoutID, sessionID string) (hostRu
 	return state, err
 }
 
-func stopHostAgent(ctx context.Context, target *remoteMachine, checkoutID string) error {
-	stopped, err := hostJobStop(ctx, target, checkoutID)
+func stopHostAgent(ctx context.Context, target *remoteMachine, checkoutID, launchID string) error {
+	stopped, err := hostJobStop(ctx, target, checkoutID, launchID)
 	if err == nil && !stopped {
 		err = &hostUnreachable{Op: "job_stop", Err: errors.New("the agent's omp on the host did not stop")}
 	}
@@ -225,9 +240,11 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 	if j.SessionID == "" && validSessionID(state.SessionID) {
 		j.SessionID = state.SessionID
 	}
-	// A finished turn while this launch's prompt never arrived is an earlier launch's. A refused prompt
-	// is never acknowledged, and another one would be refused too.
-	if state.State == "finished" && st.Unsent == "" || state.Code == costCapReason {
+	// A finished turn counts when it is the last launch's. A launcher that names none is trusted only
+	// once its omp acknowledged the prompt. A refused prompt is never acknowledged, and another one
+	// would be refused too.
+	ours := state.LaunchID == st.LaunchID || state.LaunchID == "" && st.Unsent == ""
+	if state.State == "finished" && ours || state.Code == costCapReason {
 		s.finishFromRecordLocked(j, state)
 		j.mu.Unlock()
 		return nil
@@ -266,9 +283,8 @@ func (s *JobStore) resumeRun(ctx context.Context, j *Job, state hostRun) error {
 		if j.Status != "running" || st.Pending != nil {
 			return nil
 		}
-		// ssh ended before it read the launch line: the connection is still the problem.
-		var unreachable *hostUnreachable
-		if (errors.Is(err, syscall.EPIPE) || errors.As(err, &unreachable)) && st.Phase == syncReconnecting {
+		// No omp took the launch, so it does not count as a resume and reconnect judges the error.
+		if st.Phase == syncReconnecting {
 			st.Resumes--
 			return err
 		}

@@ -302,7 +302,6 @@ func rawString(raw json.RawMessage) string {
 const maxModelsUsed = 16
 
 const (
-	rpcAckTimeout   = 15 * time.Second
 	rpcReadyTimeout = 90 * time.Second
 	rpcFrameMax     = 8 * 1024 * 1024
 
@@ -312,6 +311,8 @@ const (
 )
 
 var (
+	rpcAckTimeout = 15 * time.Second
+
 	rpcSettleTimeout = 60 * time.Second
 
 	rpcIdleTimeout = 15 * time.Minute
@@ -327,7 +328,6 @@ func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.Re
 	}
 	synced := job.Sync != nil
 	if synced {
-		job.Sync.Unsent = prompt
 		// The session this omp was asked for; none when omp picks its own.
 		job.Sync.Resume = job.SessionID
 	}
@@ -802,7 +802,7 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 			c.job.mu.Lock()
 			accepted = c.job.Sync != nil && c.job.Sync.Unsent != ""
 			if accepted {
-				c.job.Sync.Unsent = ""
+				c.job.Sync.Unsent, c.job.Sync.busySince = "", time.Time{}
 			}
 			c.job.mu.Unlock()
 			if accepted && c.store != nil {
@@ -939,7 +939,7 @@ func (c *rpcChild) awaitFirstTerminal() bool {
 			if failures >= rpcGetStateMaxFailures {
 				log.Printf("job %s: no terminal turn, silent for %s and get_state unreachable (%v); force-finishing wedged steerable session",
 					c.job.ID, stale.Round(time.Second), err)
-				c.forceFinish()
+				c.stalled()
 				return false
 			}
 			continue
@@ -990,6 +990,13 @@ func (c *rpcChild) awaitNextTerminal() bool {
 		if stale := c.sinceActivity(); stale >= rpcIdleTimeout {
 			log.Printf("job %s: no agent_end and no child activity for %s after the last send; force-finishing stalled steerable session",
 				c.job.ID, stale.Round(time.Second))
+			// A synced job is done only when omp says it is idle: silence alone says nothing.
+			if c.job.Sync != nil {
+				if st, err := c.getState(); err != nil || st.IsStreaming || st.IsCompacting || st.QueuedMessageCount > 0 {
+					c.stalled()
+					return false
+				}
+			}
 			c.forceFinish()
 			return false
 		}
@@ -1137,6 +1144,26 @@ func (c *rpcChild) forceFinish() {
 	} else if c.store != nil {
 		c.store.save(c.job)
 	}
+	c.close()
+}
+
+// stalled ends the job of an omp that no longer answers. A synced one did not finish its turn, so it
+// is never reported as done.
+func (c *rpcChild) stalled() {
+	c.job.mu.Lock()
+	if c.job.Sync == nil || c.job.Status != "running" || c.job.endingLocked() {
+		c.job.mu.Unlock()
+		c.forceFinish()
+		return
+	}
+	report := "omp on " + c.job.Machine + " stopped answering before it finished its turn. Its work is collected; steer the job to continue it."
+	if c.job.Report != "" {
+		report += "\n\nLast output:\n" + c.job.Report
+	}
+	c.job.Report, c.job.reportPinned = report, true
+	c.store.endSyncLocked(c.job, syncEnd{Status: "error", ExitCode: -1})
+	c.job.mu.Unlock()
+	c.store.save(c.job)
 	c.close()
 }
 

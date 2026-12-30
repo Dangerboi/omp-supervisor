@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -44,6 +46,68 @@ func (e *hostUnreachable) Error() string {
 }
 
 func (e *hostUnreachable) Unwrap() error { return e.Err }
+
+// launcherBusyExit is the launcher's exit code for a launch it refuses because the checkout is taken.
+const launcherBusyExit = 75
+
+var errMachineGone = errors.New("is no longer configured as a remote host")
+
+// syncTarget resolves the machine of a job that already runs there.
+func syncTarget(machine string) (*remoteMachine, error) {
+	targets, err := loadRemoteMachines()
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := targets[machine]; !ok {
+		return nil, fmt.Errorf("machine %s %w", machine, errMachineGone)
+	}
+	return resolveRemoteMachine(machine)
+}
+
+// permanentHostError reports an answer of the host that asking again cannot change.
+func permanentHostError(err error) bool {
+	var refused *hostError
+	return errors.As(err, &refused) && slices.Contains([]string{"unknown_checkout", "checkout_broken", "checkout_removed", "invalid_commit"}, refused.Code)
+}
+
+func hostBusy(err error) bool {
+	var refused *hostError
+	return errors.As(err, &refused) && refused.Code == "busy"
+}
+
+// hostMayAnswerLater reports a host that was away or busy, or a launch line ssh never read.
+func hostMayAnswerLater(err error) bool {
+	var unreachable *hostUnreachable
+	return errors.As(err, &unreachable) || errors.Is(err, syscall.EPIPE) || hostBusy(err)
+}
+
+// retryWhile runs call until it succeeds, fails with an error again refuses, or ctx ends.
+func retryWhile(ctx context.Context, what string, again func(error) bool, call func() error) error {
+	for delay := syncRetryDelay; ; delay = min(delay*2, syncRetryDelayMax) {
+		err := call()
+		if err == nil || !again(err) || ctx.Err() != nil {
+			return err
+		}
+		log.Printf("job %s failed, retrying: %v", what, err)
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(delay):
+		}
+	}
+}
+
+// retryHost tries every error again until ctx ends, except those that cannot change: the hub's own
+// files, gateway and git locks fail for a moment as the host does.
+func retryHost(ctx context.Context, jobID, what string, call func() error) error {
+	return retryWhile(ctx, jobID+": "+what, func(err error) bool { return !permanentHostError(err) }, call)
+}
+
+// waitWhileBusy tries a call again while the checkout is taken, for at most limit.
+func waitWhileBusy(ctx context.Context, limit time.Duration, call func() error) error {
+	deadline := time.Now().Add(limit)
+	return retryWhile(ctx, "on the host: a busy checkout", func(err error) bool { return hostBusy(err) && time.Now().Before(deadline) }, call)
+}
 
 type hostHello struct {
 	Protocol int      `json:"protocol"`
@@ -371,6 +435,11 @@ func hostSyncCollect(ctx context.Context, target *remoteMachine, repoKey, jobID,
 		if err := hostReply(op, line, &collected, func() bool { return collected.Commit != "" && collected.Bytes >= 0 }); err != nil {
 			return err
 		}
+		for _, id := range append([]string{collected.Commit}, collected.Extras...) {
+			if !isObjectID(id) {
+				return &hostError{Op: op, Code: "invalid_commit", Message: fmt.Sprintf("it reported %q, which is not a commit id", clipText(id, 80))}
+			}
+		}
 		if collected.Bytes == 0 {
 			return nil
 		}
@@ -422,10 +491,12 @@ type hostRun struct {
 	// Saved says whether the host has a file of the asked session, and Held that another omp owns it.
 	Saved *bool `json:"saved"`
 	Held  bool  `json:"held"`
+	// LaunchID is the launch_id of the launch line the record is of.
+	LaunchID string `json:"launch_id"`
 }
 
 // hostRunCall sends an op that names one job's run.
-func hostRunCall(ctx context.Context, target *remoteMachine, op, jobID, sessionID string, answer func(line []byte, rest io.Reader) error) error {
+func hostRunCall(ctx context.Context, target *remoteMachine, op, jobID, sessionID, launchID string, answer func(line []byte, rest io.Reader) error) error {
 	hub, err := hubID()
 	if err != nil {
 		return err
@@ -435,14 +506,15 @@ func hostRunCall(ctx context.Context, target *remoteMachine, op, jobID, sessionI
 		JobID     string `json:"job_id"`
 		HubID     string `json:"hub_id"`
 		SessionID string `json:"session_id,omitempty"`
-	}{op, jobID, hub, sessionID}
+		LaunchID  string `json:"launch_id,omitempty"`
+	}{op, jobID, hub, sessionID, launchID}
 	return hostCall(ctx, target, op, request, nil, answer)
 }
 
 func hostJobState(ctx context.Context, target *remoteMachine, jobID, sessionID string) (hostRun, error) {
 	const op = "job_state"
 	var run hostRun
-	err := hostRunCall(ctx, target, op, jobID, sessionID, func(line []byte, _ io.Reader) error {
+	err := hostRunCall(ctx, target, op, jobID, sessionID, "", func(line []byte, _ io.Reader) error {
 		return hostReply(op, line, &run, func() bool {
 			return slices.Contains([]string{"running", "finished", "stopped", "unknown"}, run.State)
 		})
@@ -450,12 +522,13 @@ func hostJobState(ctx context.Context, target *remoteMachine, jobID, sessionID s
 	return run, err
 }
 
-func hostJobStop(ctx context.Context, target *remoteMachine, jobID string) (bool, error) {
+// hostJobStop ends what runs in a checkout; with a launchID, not the omp of a later launch.
+func hostJobStop(ctx context.Context, target *remoteMachine, jobID, launchID string) (bool, error) {
 	const op = "job_stop"
 	var reply struct {
 		Stopped *bool `json:"stopped"`
 	}
-	err := hostRunCall(ctx, target, op, jobID, "", func(line []byte, _ io.Reader) error {
+	err := hostRunCall(ctx, target, op, jobID, "", launchID, func(line []byte, _ io.Reader) error {
 		return hostReply(op, line, &reply, func() bool { return reply.Stopped != nil })
 	})
 	return err == nil && *reply.Stopped, err

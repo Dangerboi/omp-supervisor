@@ -253,11 +253,17 @@ func runHostCommand(ctx context.Context, jobID string, target *remoteMachine, co
 			return result, true, nil
 		}
 		var unreachable *hostUnreachable
-		if !errors.As(err, &unreachable) || retries == maxSetupRetries {
+		busy := hostBusy(err)
+		if busy {
+			// The host ran nothing: that is not a try.
+			retries--
+		} else if !errors.As(err, &unreachable) || retries == maxSetupRetries {
 			return result, result.TimedOut, err
 		}
-		log.Printf("job %s: the connection dropped during %s, running it again: %v", jobID, what, err)
-		output("\n[the connection to the host dropped; running " + what + " again]\n")
+		log.Printf("job %s: running %s again: %v", jobID, what, err)
+		if !busy {
+			output("\n[the connection to the host dropped; running " + what + " again]\n")
+		}
 		select {
 		case <-ctx.Done():
 			return result, false, err
@@ -299,6 +305,10 @@ func (s *JobStore) runSetup(ctx context.Context, j *Job, target *remoteMachine, 
 	defer j.mu.Unlock()
 	if len(result.ChangedTracked) > 0 {
 		j.Sync.Warnings = append(j.Sync.Warnings, "Setup changed tracked files. That is committed before the agent starts and is not landed: "+strings.Join(result.ChangedTracked, ", "))
+	}
+	// Only the host's own answer says that nothing of the command is left there.
+	if err == nil && (!timedOut || result.TimedOut) {
+		j.Sync.HostLive = false
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -354,8 +364,11 @@ func addSyncLaunchFields(init map[string]any, spec jobSpec) error {
 		defer job.mu.Unlock()
 		state = job.Sync
 		// A first start gets an id of the hub's choosing, so that it can be resumed from the first moment.
-		if attach.attempt == 0 && !attach.reconnect && job.SessionID == "" && state.PickID {
-			job.SessionID = newSessionID()
+		// A start that is tried again names the same one.
+		if attach.attempt == 0 && !attach.reconnect && spec.SessionID == "" && state.PickID {
+			if job.SessionID == "" {
+				job.SessionID = newSessionID()
+			}
 			init["session_id_new"] = job.SessionID
 		}
 		if attach.unsaved {

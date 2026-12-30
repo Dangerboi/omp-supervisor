@@ -316,43 +316,46 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 	j.mu.RLock()
 	machine, logPath := j.Machine, j.LogPath+".stderr"
 	j.mu.RUnlock()
-	target, err := resolveRemoteMachine(machine)
-	if err == nil && target == nil {
-		err = fmt.Errorf("machine %s is no longer configured as a remote host", machine)
-	}
-	if err != nil {
-		return fail("the check could not run: %v", err)
-	}
-	hub, err := hubID()
-	if err != nil {
-		return fail("the check could not run: %v", err)
-	}
-	// A checkout an earlier try or a killed hub left would be refused for its other commit.
-	if err := s.removeLandCheckout(ctx, j); err != nil {
-		return fail("the check could not run: the earlier check checkout on %s stays: %v", machine, err)
-	}
-	s.setLanding(j, landChecking, j.landTries())
-	j.mu.Lock()
-	j.Sync.LandCheckout = true
-	j.mu.Unlock()
-	if err := s.save(j); err != nil {
-		return fail("the landing could not be saved: %v", err)
-	}
-
 	id := landCheckStem + j.ID
-	have, err := hostSyncHave(ctx, target, st.RepoKey)
+	var target *remoteMachine
+	var hub string
+	// The same rule as for collecting: what can change is tried again within the limit.
+	sendCtx, sent := context.WithTimeout(ctx, syncCollectLimit)
+	defer sent()
+	err := retryHost(sendCtx, j.ID, "sending the combined commit", func() (err error) {
+		if target, err = syncTarget(machine); err != nil {
+			return err
+		}
+		if hub, err = hubID(); err != nil {
+			return err
+		}
+		// A checkout an earlier try or a killed hub left would be refused for its other commit.
+		if err := s.removeLandCheckout(sendCtx, j); err != nil {
+			return fmt.Errorf("the earlier check checkout on %s stays: %w", machine, err)
+		}
+		s.setLanding(j, landChecking, j.landTries())
+		j.mu.Lock()
+		j.Sync.LandCheckout = true
+		j.mu.Unlock()
+		if err := s.save(j); err != nil {
+			return fmt.Errorf("the landing could not be saved: %w", err)
+		}
+		have, err := hostSyncHave(sendCtx, target, st.RepoKey)
+		if err != nil {
+			return err
+		}
+		needed, err := bundleNeeded(sendCtx, root, combined, have)
+		if err != nil {
+			return err
+		}
+		var bundle func(io.Writer) error
+		if needed {
+			bundle = func(w io.Writer) error { return writeBundle(sendCtx, root, id, combined, have, w) }
+		}
+		_, err = hostSyncReceive(sendCtx, target, syncReceive{RepoKey: st.RepoKey, JobID: id, HubID: hub, Base: combined, Branch: st.Branch, HostCopy: st.HostCopy}, bundle)
+		return err
+	})
 	if err != nil {
-		return fail("the combined commit could not be sent to %s: %v", machine, err)
-	}
-	needed, err := bundleNeeded(ctx, root, combined, have)
-	if err != nil {
-		return fail("the combined commit could not be sent to %s: %v", machine, err)
-	}
-	var bundle func(io.Writer) error
-	if needed {
-		bundle = func(w io.Writer) error { return writeBundle(ctx, root, id, combined, have, w) }
-	}
-	if _, err := hostSyncReceive(ctx, target, syncReceive{RepoKey: st.RepoKey, JobID: id, HubID: hub, Base: combined, Branch: st.Branch, HostCopy: st.HostCopy}, bundle); err != nil {
 		return fail("the combined commit could not be sent to %s: %v", machine, err)
 	}
 
@@ -376,7 +379,14 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 			return fail("%s", landCanceledBy)
 		}
 		output("\n[landing: " + step.what + "]\n")
-		result, timedOut, err := runHostCommand(ctx, j.ID, target, hostCommand{JobID: id, HubID: hub, Command: step.command, EnvFile: st.EnvFile}, step.what, output)
+		var result hostCommandResult
+		var timedOut bool
+		runCtx, ran := context.WithTimeout(ctx, syncSetupLimit+syncCollectLimit)
+		err = retryHost(runCtx, j.ID, step.what, func() (err error) {
+			result, timedOut, err = runHostCommand(runCtx, j.ID, target, hostCommand{JobID: id, HubID: hub, Command: step.command, EnvFile: st.EnvFile}, step.what, output)
+			return err
+		})
+		ran()
 		release()
 		var why string
 		switch {
@@ -424,7 +434,7 @@ func (s *JobStore) removeLandCheckout(ctx context.Context, j *Job) error {
 	}
 	if err == nil {
 		// A command a killed hub left running would keep the checkout busy; a host without one refuses this.
-		_, _ = hostJobStop(ctx, target, landCheckStem+id)
+		_, _ = hostJobStop(ctx, target, landCheckStem+id, "")
 		err = hostSyncRemove(ctx, target, landCheckStem+id)
 	}
 	if err != nil {

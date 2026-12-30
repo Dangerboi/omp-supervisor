@@ -122,7 +122,7 @@ function act(text, id) {
   end();
 }
 process.on("SIGTERM", () => process.exit(143));
-send({ type: "ready", supportsAgentPromptSourceAndAside: true });
+if (!flag("no-ready")) send({ type: "ready", supportsAgentPromptSourceAndAside: true });
 require("readline").createInterface({ input: process.stdin }).on("line", line => {
   const command = JSON.parse(line);
   if (command.type === "get_state" && flag("mute-state")) return;
@@ -166,6 +166,18 @@ if (process.argv[2] === "relay") {
     const op = JSON.parse(buffered.subarray(0, at)).op || "launch";
     fs.appendFileSync(path.join(dir, "ops"), op + "\n");
     fs.appendFileSync(path.join(dir, "times-" + op), Date.now() + "\n");
+    const line = buffered.subarray(0, at).toString();
+    fs.appendFileSync(path.join(dir, "req-" + op), line + "\n");
+    if (op === "launch") fs.writeFileSync(path.join(dir, "launch_id"), JSON.parse(line).launch_id || "");
+    let said = "";
+    try { said = fs.readFileSync(path.join(dir, "say-" + op), "utf8"); } catch {}
+    if (said) {
+      let id = "";
+      try { id = fs.readFileSync(path.join(dir, "launch_id"), "utf8"); } catch {}
+      process.stdout.write(said.replace("LAUNCH", id) + "\n");
+      process.exitCode = !said.includes('"type":"error"') ? 0 : op === "launch" ? 75 : 1;
+      return process.stdin.destroy();
+    }
     const rule = read("cut-" + op);
     if (rule) {
       process.stderr.write(rule + "\n");
