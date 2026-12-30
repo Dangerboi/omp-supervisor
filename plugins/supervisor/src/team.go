@@ -118,17 +118,15 @@ type teamHub struct {
 	store *JobStore
 	path  string
 
-	mu       sync.Mutex
-	st       teamState
-	sentOn   map[string]*rpcChild
-	pumping  map[string]bool
-	again    map[string]bool
-	waiters  map[string]chan string
-	watching bool
+	mu      sync.Mutex
+	st      teamState
+	sentOn  map[string]*rpcChild
+	pumping map[string]bool
+	again   map[string]bool
+	waiters map[string]chan string
+	watch   overlapWatch
 	// launchers is what each host's launcher was last seen to offer.
 	launchers map[string]launcherKnows
-	// ended wakes the overlap watch when a job stops.
-	ended chan struct{}
 }
 
 func (s *JobStore) teamHub() *teamHub {
@@ -136,7 +134,7 @@ func (s *JobStore) teamHub() *teamHub {
 		h := &teamHub{
 			store: s, path: filepath.Join(s.dataDir, "team", "state.json"),
 			sentOn: map[string]*rpcChild{}, pumping: map[string]bool{}, again: map[string]bool{},
-			waiters: map[string]chan string{}, ended: make(chan struct{}, 1), launchers: map[string]launcherKnows{},
+			waiters: map[string]chan string{}, watch: overlapWatch{ended: make(chan struct{}, 1)}, launchers: map[string]launcherKnows{},
 		}
 		data, err := os.ReadFile(h.path)
 		if err == nil {
@@ -781,10 +779,7 @@ func (s *JobStore) teamEnded(j *Job) {
 	for _, to := range touched {
 		goSync(func() { h.pump(to) })
 	}
-	select {
-	case h.ended <- struct{}{}:
-	default:
-	}
+	h.watch.wake()
 }
 
 // teamHolds reports that a message of the parent has to wait in the store: the job cannot take it
