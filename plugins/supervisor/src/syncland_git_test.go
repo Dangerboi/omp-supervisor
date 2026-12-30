@@ -228,34 +228,6 @@ func TestMoveOfABranchNobodyHasIgnoresAnotherWorktreesLock(t *testing.T) {
 	}
 }
 
-func TestLandingRunsNoHookOfAnAbsoluteFolderInTheRepository(t *testing.T) {
-	for _, place := range []string{"main worktree", "linked worktree"} {
-		t.Run(place, func(t *testing.T) {
-			repo := newTestRepo(t)
-			ran := filepath.Join(t.TempDir(), "ran")
-			writeScript(t, filepath.Join(repo, ".githooks", "pre-commit"), "exit 0\n")
-			base := commitAll(t, repo, "hooks")
-			holder := repo
-			if place == "linked worktree" {
-				holder = filepath.Join(t.TempDir(), "linked")
-				syncRepoGit(t, repo, "worktree", "add", "-q", "-b", "linked", holder)
-			}
-			result := jobResult(t, repo, base, func(dir string) {
-				writeScript(t, filepath.Join(dir, ".githooks", "pre-commit"), ": > "+shellQuote(ran)+"\n")
-			})
-			syncRepoGit(t, repo, "config", "core.hooksPath", filepath.Join(holder, ".githooks"))
-			at := mustTarget(t, repo, "main")
-			_, err := commitLanding(context.Background(), landOpts(t, at, mustMerge(t, repo, base, at.Tip, result)))
-			if _, statErr := os.Stat(ran); statErr == nil {
-				t.Fatal("the hook the job wrote ran here")
-			}
-			if err == nil || !strings.Contains(err.Error(), "hooks") {
-				t.Fatalf("err %v", err)
-			}
-		})
-	}
-}
-
 func TestMoveInLinkedMissingAndDoubleWorktrees(t *testing.T) {
 	linked := func(t *testing.T) (repo, wt, commit string, at *target) {
 		repo, _, commit = moveOfEveryKind(t)

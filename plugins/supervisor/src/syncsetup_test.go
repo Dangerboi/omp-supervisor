@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -182,12 +181,7 @@ func TestCancelAndDeadlineEndTheWholeSetupTree(t *testing.T) {
 			}
 			callTool(e.t, handleCancel, map[string]any{"job_id": job.ID})
 		}},
-		"deadline": {"error", func(e *syncEnv, job *Job) {
-			job.mu.Lock()
-			job.Deadline = time.Now()
-			job.mu.Unlock()
-			globalStore.expireDeadline(job)
-		}},
+		"deadline": {"error", func(e *syncEnv, job *Job) { e.expireSoon(job) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newSyncEnv(t)
@@ -277,15 +271,33 @@ func TestSetupsOfOneHostWaitForASlot(t *testing.T) {
 }
 
 func TestCommandSlotsAreCountedPerHost(t *testing.T) {
-	// The deadline only bounds the failing case, where the second host waits for the first one's slot.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	for _, host := range []string{t.Name() + "-a", t.Name() + "-b"} {
-		release, err := acquireCommandSlot(ctx, host, 1)
-		if err != nil {
-			t.Fatalf("%s: %v", host, err)
+	e := newPlaceEnv(t)
+	homes := map[string]string{e.host.Alias: e.host.Home, "second": e.addHost("second", map[string]any{"maxCommands": 1})}
+	e.setMachine(e.host.Alias, e.host.Home, map[string]any{"maxCommands": 1})
+	e.configure(map[string]any{"setup": `: > "$HOME/started"; while [ ! -e "$HOME/go" ]; do sleep 0.02; done`})
+	var jobs []*Job
+	for alias, home := range homes {
+		args := e.args("x")
+		args["machine"] = alias
+		res, receipt := callTool(t, handleRun, args)
+		if res.IsError {
+			t.Fatalf("run on %s: %v", alias, receipt)
 		}
-		defer release()
+		jobs = append(jobs, e.job(receipt))
+		e.until("the setup on "+alias, func() bool {
+			_, err := os.Stat(filepath.Join(home, "started"))
+			return err == nil
+		})
+	}
+	for _, home := range homes {
+		if err := os.WriteFile(filepath.Join(home, "go"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, job := range jobs {
+		if result := e.final(job); result["status"] != "done" {
+			t.Fatalf("result: %v", result)
+		}
 	}
 }
 

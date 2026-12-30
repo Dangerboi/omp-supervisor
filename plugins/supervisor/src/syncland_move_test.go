@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -277,13 +278,20 @@ func TestKilledGitLeavesItsCommands(t *testing.T) {
 	}
 }
 
-// TestMoveHelper is the hub that TestGitOfAMoveOutlivesAKilledHub kills.
-func TestMoveHelper(t *testing.T) {
-	repo, commit := os.Getenv("MOVE_REPO"), os.Getenv("MOVE_COMMIT")
+// With MOVE_REPO set the test binary is the hub that TestGitOfAMoveOutlivesAKilledHub kills, and runs no test.
+func init() {
+	repo := os.Getenv("MOVE_REPO")
 	if repo == "" {
-		t.Skip("run by another test")
+		return
 	}
-	_ = moveBranch(context.Background(), mustTarget(t, repo, "main"), commit)
+	at, err := landTarget(context.Background(), repo, "main")
+	if err == nil {
+		err = moveBranch(context.Background(), at, os.Getenv("MOVE_COMMIT"))
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	os.Exit(0)
 }
 
 func TestGitOfAMoveOutlivesAKilledHub(t *testing.T) {
@@ -291,7 +299,7 @@ func TestGitOfAMoveOutlivesAKilledHub(t *testing.T) {
 	started := filepath.Join(t.TempDir(), "started")
 	syncRepoGit(t, repo, "config", "filter.slow.smudge", ": > "+shellQuote(started)+"; sleep 2; cat")
 	syncRepoGit(t, repo, "config", "filter.slow.clean", "cat")
-	hub := exec.Command(os.Args[0], "-test.run=^TestMoveHelper$")
+	hub := exec.Command(os.Args[0])
 	hub.Env = append(os.Environ(), "MOVE_REPO="+repo, "MOVE_COMMIT="+commit)
 	configureChildProcess(hub)
 	if err := hub.Start(); err != nil {
@@ -360,23 +368,6 @@ func TestHubRestartWhileWaitingInLine(t *testing.T) {
 	}
 }
 
-func TestJobPastItsDeadlineNeverLands(t *testing.T) {
-	e := newLandEnv(t)
-	tip := e.git("rev-parse", "main")
-	args := e.args("[write new.txt] [hold]")
-	args["max_time"] = "4s"
-	res, receipt := callTool(t, handleRun, args)
-	if res.IsError {
-		t.Fatalf("run: %v", receipt)
-	}
-	job := e.job(receipt)
-	result := e.final(job)
-	view := syncOf(t, result)
-	if result["status"] != "error" || view["landed"] != false || view["landing"] != nil || e.git("rev-parse", "main") != tip || e.branchFile(job, "new.txt") != "new.txt" {
-		t.Fatalf("result: %v", result)
-	}
-}
-
 func TestLandingWaitsForTheStateOfTheStartBranch(t *testing.T) {
 	for name, c := range map[string]struct {
 		change func(e *syncEnv)
@@ -413,19 +404,14 @@ func TestLandingWaitsForTheStateOfTheStartBranch(t *testing.T) {
 
 func TestLandingSaysWhenTheMoveCannotBeRead(t *testing.T) {
 	e := newLandEnv(t)
-	real, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	broken := filepath.Join(bin, "broken")
-	writeScript(t, filepath.Join(bin, "git"), `case "$*" in *"merge-base --is-ancestor"*) if [ -e `+shellQuote(broken)+` ]; then exit 128; fi;; esac
-exec `+shellQuote(real)+` "$@"
-`)
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	onStep(t, "ref", func() { writeRepoFile(t, bin, "broken", "") })
+	// Right after the branch moved, the repository stops being one that git can read.
+	head := filepath.Join(e.repo, ".git", "HEAD")
+	onStep(t, "ref", func() { _ = os.Rename(head, head+".away") })
 	job := e.run("[write new.txt]")
 	e.waits(job, "could not be read")
+	if err := os.Rename(head+".away", head); err != nil {
+		t.Fatal(err)
+	}
 	job.mu.RLock()
 	defer job.mu.RUnlock()
 	// The commit stays on record: the branch may well hold it.

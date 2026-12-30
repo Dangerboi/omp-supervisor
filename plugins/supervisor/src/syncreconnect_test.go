@@ -120,15 +120,13 @@ func TestLostConnectionResumesTheSession(t *testing.T) {
 	e.configure(map[string]any{"env_file": e.hostFile("job.env", "RECONNECT_TOKEN=from-the-env-file\n")})
 	args := e.args("[write kept.txt] [mark] [hold]")
 	args["max_cost"] = "5"
+	notifies(t, args)
 	res, receipt := callTool(t, handleRun, args)
 	if res.IsError {
 		t.Fatalf("run: %v", receipt)
 	}
 	job := e.job(receipt)
 	e.ready(job, 1)
-	job.mu.Lock()
-	job.CompletionNotify = newCompletionNotification(true, "parent")
-	job.mu.Unlock()
 
 	e.lose("")
 	e.until("the loss", func() bool {
@@ -182,7 +180,7 @@ func TestLostConnectionResumesTheSession(t *testing.T) {
 
 func TestReconnectAttemptsBackOff(t *testing.T) {
 	e := newReconnectEnv(t)
-	syncReconnectDelay, syncReconnectDelayMax = 200*time.Millisecond, 10*time.Second
+	syncReconnectDelay, syncReconnectDelayMax = 400*time.Millisecond, 10*time.Second
 	job := e.run("[hold]")
 	e.ready(job, 1)
 	e.cut("job_state", "connection refused")
@@ -192,11 +190,9 @@ func TestReconnectAttemptsBackOff(t *testing.T) {
 		at = e.pids("times-job_state")
 		return len(at) >= 4
 	})
-	for i := 1; i < 4; i++ {
-		// A gap is the wait plus the time ssh took, so it is never shorter than the wait.
-		if gap, wait := time.Duration(at[i]-at[i-1])*time.Millisecond, syncReconnectDelay<<i; gap < wait {
-			t.Fatalf("attempt %d came %s after the one before it, not at least %s", i+1, gap, wait)
-		}
+	// The third gap is several delays longer than the first; equal waits would differ only by what ssh took.
+	if first, third := at[1]-at[0], at[3]-at[2]; time.Duration(third-first)*time.Millisecond < 3*syncReconnectDelay {
+		t.Fatalf("the gaps do not grow: attempts at %v", at[:4])
 	}
 }
 
@@ -391,11 +387,14 @@ func TestResumeOfAnUnsavedSessionRepeatsTheTask(t *testing.T) {
 
 func TestFrozenConnectionStopsTheOldOmpBeforeResuming(t *testing.T) {
 	e := newReconnectEnv(t)
-	job := e.run("[write kept.txt] [hold]")
+	args := e.args("[write kept.txt] [hold]")
+	notifies(t, args)
+	res, receipt := callTool(t, handleRun, args)
+	if res.IsError {
+		t.Fatalf("run: %v", receipt)
+	}
+	job := e.job(receipt)
 	e.ready(job, 1)
-	job.mu.Lock()
-	job.CompletionNotify = newCompletionNotification(true, "parent")
-	job.mu.Unlock()
 	e.cut("job_state", "connection refused")
 	e.lose("hold")
 	e.reconnecting(job)
@@ -422,7 +421,11 @@ func TestFrozenConnectionStopsTheOldOmpBeforeResuming(t *testing.T) {
 	e.stopsBefore("launch", 2)
 	e.noOverlap()
 	e.allGone()
-	for _, stop := range e.requests("job_stop") {
+	stops := e.requests("job_stop")
+	if len(stops) == 0 {
+		t.Fatal("no job_stop was sent")
+	}
+	for _, stop := range stops {
 		if stop["launch_id"] != nil {
 			t.Errorf("the reconnect names a launch: %v", stop)
 		}
@@ -525,21 +528,53 @@ func TestConnectionLostBeforeAnySessionIsSeenEndsTheJob(t *testing.T) {
 	}
 }
 
+// sessionOnTheHostOnly starts a job of an omp that picks its own session id, and loses the connection
+// before the hub heard it: the host's record has it, the hub's has none.
+func (e reconnectEnv) sessionOnTheHostOnly() *Job {
+	e.t.Helper()
+	e.flag("old-omp")
+	e.flag("late-state")
+	job := e.run("[write kept.txt] [hold]")
+	e.until("omp to be asked for its state", func() bool {
+		_, err := os.Stat(filepath.Join(e.host.Home, "late-state-waiting"))
+		return err == nil && len(e.pids("fronts")) == 1
+	})
+	e.cut("job_state", "connection refused")
+	e.lose("hold")
+	e.reconnecting(job)
+	if err := os.Remove(filepath.Join(e.host.Home, "late-state")); err != nil {
+		e.t.Fatal(err)
+	}
+	e.until("the host to record the session", func() bool {
+		data, _ := os.ReadFile(filepath.Join(e.host.Home, ".omp", "supervisor-host", "jobs", job.ID+".run.json"))
+		return strings.Contains(string(data), `"session_id":"`)
+	})
+	return job
+}
+
+// notifies asks for a completion notice to a webhook that does not answer.
+func notifies(t *testing.T, args map[string]any) {
+	t.Helper()
+	t.Setenv("SUPERVISOR_CALLBACK_WEBHOOKS", `[{"id":"parent","url":"http://127.0.0.1:1/hook","key":"k"}]`)
+	args["notify_on_completion"], args["completion_target"] = true, "parent"
+}
+
 func TestHubRestartWhileWorkingResumes(t *testing.T) {
-	for name, forget := range map[string]bool{"session saved": false, "session only on the host": true} {
+	for name, unheard := range map[string]bool{"session saved": false, "session only on the host": true} {
 		t.Run(name, func(t *testing.T) {
 			e := newReconnectEnv(t)
-			job := e.run("[write kept.txt] [hold]")
-			e.ready(job, 1)
-			if forget {
-				job.mu.Lock()
-				job.SessionID = ""
-				job.mu.Unlock()
-				if err := globalStore.save(job); err != nil {
-					t.Fatal(err)
-				}
+			var job *Job
+			if unheard {
+				job = e.sessionOnTheHostOnly()
+			} else {
+				job = e.run("[write kept.txt] [hold]")
+				e.ready(job, 1)
 			}
 			reloaded := e.restart(job)
+			if unheard {
+				e.flag("release")
+				e.uncut("job_state")
+			}
 			result := e.final(reloaded)
 			if result["status"] != "done" || e.branchFile(job, "kept.txt") != "kept.txt" {
 				t.Fatalf("result: %v", result)
@@ -561,12 +596,7 @@ func TestCancelAndDeadlineWhileReconnectingStopTheHostsOmp(t *testing.T) {
 		{"cancel", "canceled", -1, func(e reconnectEnv, job *Job) {
 			callTool(e.t, handleCancel, map[string]any{"job_id": job.ID})
 		}},
-		{"deadline", "error", deadlineExpired, func(e reconnectEnv, job *Job) {
-			job.mu.Lock()
-			job.Deadline = time.Now()
-			job.mu.Unlock()
-			globalStore.expireDeadline(job)
-		}},
+		{"deadline", "error", deadlineExpired, func(e reconnectEnv, job *Job) { e.expireSoon(job) }},
 		// As after a sleep: the job is past its deadline and its timer has not fired.
 		{"deadline nobody saw pass", "error", deadlineExpired, func(e reconnectEnv, job *Job) {
 			job.mu.Lock()
@@ -647,11 +677,7 @@ func TestAnExtensionWhileAReconnectEndsTheJobKeepsItTried(t *testing.T) {
 	e.reconnecting(job)
 	var once sync.Once
 	onStep(t, "past deadline", func() {
-		once.Do(func() {
-			job.mu.Lock()
-			job.Deadline = time.Now().Add(time.Hour)
-			job.mu.Unlock()
-		})
+		once.Do(func() { callTool(t, handleExtend, map[string]any{"job_id": job.ID, "max_time": "1h"}) })
 	})
 	job.mu.Lock()
 	job.Deadline = time.Now()

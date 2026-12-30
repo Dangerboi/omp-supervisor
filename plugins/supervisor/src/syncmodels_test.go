@@ -376,32 +376,42 @@ func TestForwardStderrFindsThePortAndKeepsTheLog(t *testing.T) {
 	}
 }
 
+// allowOnly gives the env's host a machine policy that allows the models of patterns alone.
+func (e accessEnv) allowOnly(patterns ...string) {
+	e.t.Helper()
+	path := os.Getenv("SUPERVISOR_REMOTE_MACHINES_FILE")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var machines map[string]map[string]any
+	if err := json.Unmarshal(data, &machines); err != nil {
+		e.t.Fatal(err)
+	}
+	machines[e.host.Alias]["policy"] = map[string]any{"models": patterns}
+	if data, err = json.Marshal(machines); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
 func TestSyncedModelMustPassTheRulesOfTheCaller(t *testing.T) {
 	roles := map[string]string{"default": accessTask, "smol": accessModel, "task": accessTask}
 	e := newAccessEnv(t, newSyncEnv(t), roles)
-	target, err := resolveRemoteMachine(e.host.Alias)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rules := []modelRule{{Patterns: []string{"anthropic/*"}, Source: "the test rule"}}
-	choose := func(raw string) (*modelAccess, error) {
-		access, lease, _, err := chooseModelAccess(context.Background(), target, e.host.Alias, "job_rules",
-			modelWanted{Raw: raw, Plan: fallbackPlan{Policy: accessTask}, Rules: rules})
-		if lease != nil {
-			hubGateway().Revoke("job_rules")
-		}
-		return access, err
-	}
+	e.allowOnly("anthropic/*")
 
-	if _, err := choose(""); err == nil || !strings.Contains(err.Error(), accessTask) || !strings.Contains(err.Error(), "the test rule") {
-		t.Errorf("a default role outside the rules was not refused: %v", err)
+	refused, out := e.runModel("never", "")
+	if message := fmt.Sprint(out["__error_text"]); !refused || !strings.Contains(message, accessTask) || !strings.Contains(message, "policy.models of "+e.host.Alias) {
+		t.Errorf("a default role outside the rules was not refused: %v", out)
 	}
-	access, err := choose("@smol")
-	if err != nil {
-		t.Fatal(err)
+	if result := e.final(e.start("hello", "@smol")); result["status"] != "done" {
+		t.Fatalf("result: %v", result)
 	}
-	if !slices.Equal(access.Gateway, []string{accessModel}) || len(access.Roles) != 1 || access.Roles["smol"] != accessModel {
-		t.Errorf("a model outside the rules reaches the job's token or roles: %v %v", access.Gateway, access.Roles)
+	launches := e.launches()
+	if len(launches) != 1 || launches[0].Providers["openai"] != nil || len(launches[0].Config.ModelRoles) != 1 || launches[0].Config.ModelRoles["smol"] != accessModel {
+		t.Errorf("a model outside the rules reaches the job's token or roles: %+v", launches)
 	}
 }
 
@@ -469,32 +479,6 @@ func TestQuotaResumeGetsNewAccess(t *testing.T) {
 		t.Fatalf("result: %v", result)
 	}
 	e.ownAccess(2)
-}
-
-func TestCancelDuringAQuotaResumeEndsItsStart(t *testing.T) {
-	e := newAccessEnv(t, newSyncEnv(t), nil)
-	job := e.start("[quota]", accessModel)
-	e.quotaPaused(job)
-	if err := os.WriteFile(filepath.Join(e.host.Dir, "mute-forward"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	resumed := make(chan struct{})
-	go func() {
-		defer close(resumed)
-		globalStore.resumeAfterQuota(job)
-	}()
-	e.until("ssh to be asked for the forward", func() bool { return e.mutedPid() > 0 })
-	globalStore.cancelSyncJob(job)
-	select {
-	case <-resumed:
-	case <-time.After(15 * time.Second):
-		killProcessGroup(e.mutedPid())
-		<-resumed
-		t.Fatal("the resume went on waiting for the port after the cancel")
-	}
-	if result := e.final(job); result["status"] != "canceled" {
-		t.Fatalf("result: %v", result)
-	}
 }
 
 func TestACancelDuringAQuotaResumeCollectsOnlyAfterItsStartEnded(t *testing.T) {
@@ -709,6 +693,9 @@ func TestAQuotaResumeStartsWithoutHoldingUpOthers(t *testing.T) {
 	}
 	globalStore.cancelSyncJob(job)
 	e.soon(first, "the resume went on after the cancel")
+	if result := e.final(job); result["status"] != "canceled" {
+		t.Fatalf("result: %v", result)
+	}
 }
 
 // catalogs gives the hub and the host of e their own omp models answers.
@@ -756,16 +743,16 @@ func TestNoModelAnywhereNeedsAHostThatListsOne(t *testing.T) {
 
 func TestTheHostsRolesDoNotPickTheModelOfASyncedJob(t *testing.T) {
 	e := newAccessEnv(t, newSyncEnv(t), map[string]string{"task": accessModel}, accessModel, accessTask)
-	target, err := resolveRemoteMachine(e.host.Alias)
-	if err != nil {
-		t.Fatal(err)
+	stubMachinePolicy(t, func(context.Context, *remoteMachine) (*modelPolicy, error) {
+		return &modelPolicy{Roles: []policyRole{{Role: "task", Model: accessTask}}}, nil
+	})
+
+	if result := e.final(e.start("hello", "@task")); result["status"] != "done" {
+		t.Fatalf("result: %v", result)
 	}
 
-	access, _, _, err := chooseModelAccess(context.Background(), target, e.host.Alias, "job_roles",
-		modelWanted{Raw: "@task", Model: "@task", Destination: &modelPolicy{Roles: []policyRole{{Role: "task", Model: accessTask}}}})
-
-	if err != nil || access == nil || access.Model != accessModel {
-		t.Errorf("access = %+v %v, want this machine's @task %s", access, err, accessModel)
+	if launches := e.launches(); len(launches) != 1 || !slices.Contains(launches[0].Args, "--model="+accessModel) {
+		t.Errorf("want this machine's @task %s: %+v", accessModel, launches)
 	}
 }
 

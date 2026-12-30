@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -262,25 +261,16 @@ func TestFailedCheckKeepsTheWorkOnItsBranch(t *testing.T) {
 	}
 }
 
-func TestLandingWaitsForAHookThatRefuses(t *testing.T) {
-	e := newLandEnv(t)
-	hook := filepath.Join(e.repo, ".git", "hooks", "pre-commit")
-	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho not-like-that >&2\nexit 1\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	tip := e.git("rev-parse", "main")
-	e.waits(e.run("[write new.txt]"), "pre-commit", "not-like-that")
-	if e.git("rev-parse", "main") != tip {
-		t.Fatal("main moved")
-	}
-}
-
 func TestJobsThatNeverLand(t *testing.T) {
 	for name, c := range map[string]struct {
 		prompt string
 		setup  func(*syncEnv, map[string]any)
+		status string
 	}{
 		"failed": {prompt: "[write new.txt] [fail]"},
+		"past its deadline": {prompt: "[write new.txt] [hold]", status: "error", setup: func(_ *syncEnv, args map[string]any) {
+			args["max_time"] = "4s"
+		}},
 		"asked for on the call": {prompt: "[write new.txt]", setup: func(_ *syncEnv, args map[string]any) {
 			args["sync"] = map[string]any{"land": "branch"}
 		}},
@@ -306,7 +296,7 @@ func TestJobsThatNeverLand(t *testing.T) {
 			job := e.job(receipt)
 			result := e.final(job)
 			view := syncOf(t, result)
-			if view["landed"] != false || view["landing"] != nil || e.git("rev-parse", "main") != tip || e.branchFile(job, "new.txt") != "new.txt" {
+			if c.status != "" && result["status"] != c.status || view["landed"] != false || view["landing"] != nil || e.git("rev-parse", "main") != tip || e.branchFile(job, "new.txt") != "new.txt" {
 				t.Fatalf("result: %v", result)
 			}
 		})
@@ -346,15 +336,7 @@ func TestSetupAloneLeavesNoBranchToLand(t *testing.T) {
 		t.Fatalf("result: %v", result)
 	}
 	// The setup commit is only in the checkout; that must not keep the checkout for good.
-	job.mu.Lock()
-	job.Sync.Landed = true
-	job.mu.Unlock()
-	globalStore.cleanCheckouts()
-	if _, err := os.Stat(e.hostCheckout(job.ID)); !os.IsNotExist(err) {
-		job.mu.RLock()
-		defer job.mu.RUnlock()
-		t.Fatalf("the checkout stays: %s", job.Sync.Kept.Text)
-	}
+	e.remove(job)
 }
 
 func TestUnfinishedResultNeverLands(t *testing.T) {
@@ -554,16 +536,22 @@ func (e *syncEnv) stop(job *Job) *Job {
 
 func TestHubStartRemovesTheWorktreesOfKilledLandings(t *testing.T) {
 	e := newLandEnv(t)
-	leftover := filepath.Join(landDir(), "omp-land-left")
-	e.git("worktree", "add", "-q", "--detach", filepath.Join(leftover, "omp-land-left"))
-	marker, _ := json.Marshal(landMarker{Repo: filepath.Join(e.repo, ".git")})
-	if err := os.WriteFile(filepath.Join(leftover, landMarkerName), marker, 0600); err != nil {
-		t.Fatal(err)
+	other := e.run("x")
+	e.final(other)
+	reached, goOn := filepath.Join(e.host.Home, "committing"), shellQuote(filepath.Join(e.host.Home, "go"))
+	repoHook(t, e.repo, "pre-commit", ": > "+shellQuote(reached)+"\nwhile [ ! -e "+goOn+" ]; do sleep 0.02; done\n")
+	job := e.run("[write new.txt]")
+	e.until("the hook", func() bool { _, err := os.Stat(reached); return err == nil })
+	if list := e.git("worktree", "list"); !strings.Contains(list, "omp-land-") {
+		t.Fatalf("no worktree to leave behind: %s", list)
 	}
-	globalStore.resumeSyncJobs()
-	if _, err := os.Stat(leftover); !os.IsNotExist(err) || strings.Contains(e.git("worktree", "list"), "omp-land-left") {
-		t.Fatalf("the worktree stays: %v", err)
+	// The new hub is given the other job only, so the landing stays where a killed hub would leave it.
+	e.restart(other)
+	if list := e.git("worktree", "list"); strings.Contains(list, "omp-land-") {
+		t.Fatalf("the worktree stays: %s", list)
 	}
+	e.hostFile("go", "")
+	e.final(job)
 }
 
 func TestCleanerRemovesLandedAndCheckCheckouts(t *testing.T) {

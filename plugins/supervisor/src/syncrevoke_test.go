@@ -1,15 +1,15 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
 )
 
 func (e *syncEnv) keyed(prompt, key string) map[string]any {
@@ -195,49 +195,51 @@ func TestAnAttachedJobNobodyReadsIsEnded(t *testing.T) {
 	})
 }
 
+// lateOmp says it is ready only once "go" is beside it, and records the order of the messages it gets.
+const lateOmp = `#!/usr/bin/env node
+const fs = require("fs"), path = require("path");
+const send = frame => process.stdout.write(JSON.stringify(frame) + "\n");
+const wait = setInterval(() => {
+  if (!fs.existsSync(path.join(__dirname, "go"))) return;
+  clearInterval(wait);
+  send({ type: "ready" });
+}, 5);
+require("readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, type, message } = JSON.parse(line);
+  if (message) fs.appendFileSync(path.join(__dirname, "messages"), message + "\n");
+  send({ type: "response", id, command: type, success: true, data: { sessionId: "fake", isStreaming: true } });
+});
+`
+
 func TestAMessageSentBeforeOmpIsReadyFollowsTheJobsPrompt(t *testing.T) {
-	stdinRead, stdinWrite := io.Pipe()
-	stdoutRead, stdoutWrite := io.Pipe()
-	logFile, err := os.CreateTemp(t.TempDir(), "log")
-	if err != nil {
-		t.Fatal(err)
+	e := newSyncEnv(t)
+	dir := t.TempDir()
+	omp := filepath.Join(dir, "omp")
+	writeFake(t, omp, lateOmp)
+	t.Setenv("OMP_BIN", omp)
+	res, receipt := callTool(t, handleRun, map[string]any{"prompt": "the job's task", "cwd": e.repo, "steerable": true})
+	if res.IsError {
+		t.Fatalf("run: %v", receipt)
 	}
-	store, err := newJobStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	job := &Job{ID: "sub_order", Status: "running", Steerable: true}
-	child := startRPCChild(store, job, stdinWrite, stdoutRead, logFile, "the job's task")
-	t.Cleanup(func() {
-		child.close()
-		stdoutWrite.Close()
-		<-child.done
-	})
-	sent := make(chan string, 16)
+	job := e.job(receipt)
+	steered := make(chan *mcp.CallToolResult, 1)
 	go func() {
-		scanner := bufio.NewScanner(stdinRead)
-		for scanner.Scan() {
-			var command struct{ ID, Type, Message string }
-			_ = json.Unmarshal(scanner.Bytes(), &command)
-			if command.Type == "prompt" {
-				sent <- command.Message
-			}
-			fmt.Fprintf(stdoutWrite, `{"type":"response","id":%q,"command":%q,"success":true}`+"\n", command.ID, command.Type)
-		}
+		res, _ := callTool(t, handleSteer, map[string]any{"job_id": job.ID, "text": "and also this"})
+		steered <- res
 	}()
-	steered := make(chan error, 1)
-	go func() {
-		_, err := child.steer("steer", "and also this", nil)
-		steered <- err
-	}()
+	// Time for the message to be waiting for omp; were it later than that, the order would hold anyway.
 	time.Sleep(100 * time.Millisecond)
-	fmt.Fprintln(stdoutWrite, `{"type":"ready"}`)
-	if first, second := <-sent, <-sent; first != "the job's task" || second != "and also this" {
-		t.Fatalf("omp got %q, then %q", first, second)
-	}
-	if err := <-steered; err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "go"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	if res := <-steered; res.IsError {
+		t.Fatalf("steer: %v", res.Content)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "messages")); string(got) != "the job's task\nand also this\n" {
+		t.Fatalf("omp got %q", got)
+	}
+	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
+	e.final(job)
 }
 
 func TestAFollowUpOfAnAttachedJobIsAppliedForTheSameSession(t *testing.T) {

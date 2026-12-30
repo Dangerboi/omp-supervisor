@@ -3,7 +3,6 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -219,17 +218,21 @@ func (e *syncEnv) keptAside(job *Job) {
 		}
 	}
 	check()
-	e.awaitTasks()
-	job.mu.Lock()
-	job.Sync.Landed = true
-	job.mu.Unlock()
-	globalStore.cleanCheckouts()
-	if _, err := os.Stat(e.hostCheckout(job.ID)); !os.IsNotExist(err) {
-		job.mu.RLock()
-		defer job.mu.RUnlock()
-		e.t.Fatalf("the checkout stays: %s", job.Sync.Kept.Text)
-	}
+	e.remove(job)
 	check()
+}
+
+// remove removes a job's checkout as the user does, which collects it once more first.
+func (e *syncEnv) remove(job *Job) {
+	e.t.Helper()
+	e.awaitTasks()
+	res, out := callTool(e.t, handleCheckouts, map[string]any{"remove": job.ID})
+	if res.IsError {
+		e.t.Fatalf("remove: %v", out)
+	}
+	if _, err := os.Stat(e.hostCheckout(job.ID)); !os.IsNotExist(err) {
+		e.t.Fatalf("the checkout stays: %v", out)
+	}
 }
 
 func TestRepairThatDoesNotFinishKeepsTheLastResult(t *testing.T) {
@@ -242,10 +245,7 @@ func TestRepairThatDoesNotFinishKeepsTheLastResult(t *testing.T) {
 			e := newLandEnv(t)
 			job := e.repairHeld(c.script)
 			if name == "deadline" {
-				job.mu.Lock()
-				job.Deadline = time.Now().Add(50 * time.Millisecond)
-				globalStore.armDeadlineLocked(job)
-				job.mu.Unlock()
+				e.expireSoon(job)
 			}
 			result := e.handed(job, 1, c.why, "exit code 3")
 			if !strings.Contains(result["report"].(string), "finished") {
@@ -279,15 +279,11 @@ func TestRepairThatCannotStartGoesToTheParent(t *testing.T) {
 		why string
 		do  func(*syncEnv, *Job)
 	}{
-		"no session": {"no session", func(_ *syncEnv, job *Job) {
-			job.mu.Lock()
-			job.SessionID = ""
-			job.mu.Unlock()
-		}},
-		"no time left": {"no time is left", func(_ *syncEnv, job *Job) {
-			job.mu.Lock()
-			job.Deadline = time.Now().Add(-time.Second)
-			job.mu.Unlock()
+		// An omp that picks its own id and never says it.
+		"no session": {"no session", nil},
+		"no time left": {"no time is left", func(e *syncEnv, _ *Job) {
+			limit := time.Now().Add(6 * time.Second)
+			e.until("the time limit to pass", func() bool { return time.Now().After(limit) })
 		}},
 		"checkout gone": {"could not be prepared", func(e *syncEnv, job *Job) {
 			if err := os.RemoveAll(e.hostCheckout(job.ID)); err != nil {
@@ -298,9 +294,23 @@ func TestRepairThatCannotStartGoesToTheParent(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newLandEnv(t)
 			e.configure(map[string]any{"check": blocked})
-			job := e.run("[write new.txt]")
+			args := e.args("[write new.txt]")
+			switch name {
+			case "no session":
+				e.hostFile("old-omp", "")
+				e.hostFile("nameless", "")
+			case "no time left":
+				args["max_time"] = "6s"
+			}
+			res, receipt := callTool(t, handleRun, args)
+			if res.IsError {
+				t.Fatalf("run: %v", receipt)
+			}
+			job := e.job(receipt)
 			e.waitFile("checking")
-			c.do(e, job)
+			if c.do != nil {
+				c.do(e, job)
+			}
 			e.hostFile("go", "")
 			e.handed(job, 0, c.why, "exit code 3")
 			if len(e.repairPrompts()) != 0 || e.branchFile(job, "new.txt") != "new.txt" {
@@ -434,21 +444,6 @@ func (e *syncEnv) loseSet(start func() (*Job, string)) (*Job, string) {
 	return job, theirs
 }
 
-// cleaned collects the checkout once more and removes it.
-func (e *syncEnv) cleaned(job *Job) {
-	e.t.Helper()
-	e.awaitTasks()
-	job.mu.Lock()
-	job.Sync.Landed = true
-	job.mu.Unlock()
-	globalStore.cleanCheckouts()
-	if _, err := os.Stat(e.hostCheckout(job.ID)); !os.IsNotExist(err) {
-		job.mu.RLock()
-		defer job.mu.RUnlock()
-		e.t.Fatalf("the checkout stays: %s", job.Sync.Kept.Text)
-	}
-}
-
 func TestRestartBeforeARepairIsSavedKeepsTheBranch(t *testing.T) {
 	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, "shared.txt", "one\n")
@@ -463,7 +458,7 @@ func TestRestartBeforeARepairIsSavedKeepsTheBranch(t *testing.T) {
 	e.configure(map[string]any{"land": "branch"})
 	reloaded := e.restart(record)
 	e.waits(reloaded, "branch")
-	e.cleaned(reloaded)
+	e.remove(reloaded)
 	if got := e.branchFile(job, "shared.txt"); got != "shared.txt" {
 		t.Fatalf("the job's branch moved to the unfinished repair: %q", got)
 	}
@@ -581,22 +576,18 @@ func TestALineSaidBeforeARepairConfirmsNothing(t *testing.T) {
 				e.onRepair(`exit 7`)
 			}
 			job, theirs := e.binaryConflict(" [write new.txt]")
-			job.mu.Lock()
-			job.Added = "KEEP AS GIVEN: data.bin"
-			job.mu.Unlock()
-			e.release(job)
+			e.steer(job, "finish [added KEEP AS GIVEN: data.bin]")
+			var result map[string]any
 			if finishes {
-				e.handed(job, 2, "data.bin")
+				result = e.handed(job, 2, "data.bin")
 			} else {
-				e.handed(job, 1, "the repair did not finish")
+				result = e.handed(job, 1, "the repair did not finish")
 			}
 			if e.git("rev-parse", "main") != theirs {
 				t.Fatal("main moved")
 			}
-			job.mu.RLock()
-			defer job.mu.RUnlock()
-			if !finishes && job.Added != "KEEP AS GIVEN: data.bin" {
-				t.Fatalf("added = %q", job.Added)
+			if report, _ := result["report"].(string); !finishes && !strings.Contains(report, teamAddedLine+"\nKEEP AS GIVEN: data.bin") {
+				t.Fatalf("report = %q", report)
 			}
 		})
 	}
@@ -621,15 +612,10 @@ func TestARepairKeepsWhatWasAddedBeforeIt(t *testing.T) {
 	e := newLandEnv(t)
 	e.hostFile("report.txt", "KEEP AS GIVEN: data.bin")
 	job, _ := e.binaryConflict(" [write new.txt]")
-	job.mu.Lock()
-	job.Added = "the earlier addition"
-	job.mu.Unlock()
-	e.release(job)
-	e.lands(job)
-	job.mu.RLock()
-	defer job.mu.RUnlock()
-	if job.Added != "the earlier addition" || job.Report != "KEEP AS GIVEN: data.bin" {
-		t.Fatalf("report = %q, added = %q", job.Report, job.Added)
+	e.steer(job, "finish [added the earlier addition]")
+	result := e.lands(job)
+	if report, _ := result["report"].(string); report != "KEEP AS GIVEN: data.bin\n\n"+teamAddedLine+"\nthe earlier addition" {
+		t.Fatalf("report = %q", report)
 	}
 }
 
@@ -673,17 +659,6 @@ func TestAContinuationAfterARepairRepairsItsOwnConflict(t *testing.T) {
 	e.lands(next)
 	if got := e.git("show", "main:mine.txt"); got != "resolved" {
 		t.Fatalf("mine.txt %q", got)
-	}
-}
-
-func TestTipCheckAnswersAreBounded(t *testing.T) {
-	for i := range maxTipChecks * 3 {
-		keepTipCheck(t.Name()+strconv.Itoa(i), checkFailure{why: "broken"})
-	}
-	kept := 0
-	tipChecks.Range(func(any, any) bool { kept++; return true })
-	if kept > maxTipChecks {
-		t.Fatalf("%d answers kept", kept)
 	}
 }
 

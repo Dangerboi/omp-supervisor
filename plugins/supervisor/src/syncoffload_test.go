@@ -1,7 +1,6 @@
 package main
 
 import (
-	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,10 +112,9 @@ func TestPlaceReservesEachSpawnUntilItsLaunch(t *testing.T) {
 	if again, _ := e.place(1, 0, nil); again[0] != "" {
 		t.Fatalf("a running job does not count: %q", again)
 	}
-	_, out := callTool(t, handleCancel, map[string]any{"job_id": job.ID})
+	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
 	e.final(job)
 	e.until("the place to be free", func() bool { machines, _ := e.place(1, 0, nil); return machines[0] != "" })
-	_ = out
 }
 
 func TestPlaceSlotOfALaunchThatNeverCameIsFreedAgain(t *testing.T) {
@@ -126,24 +124,29 @@ func TestPlaceSlotOfALaunchThatNeverCameIsFreedAgain(t *testing.T) {
 	placeSlotLife = 100 * time.Millisecond
 	first, _ := e.place(1, 0, nil)
 	e.expect([]string{e.host.Alias}, first)
-	time.Sleep(300 * time.Millisecond)
-	second, _ := e.place(1, 0, nil)
-	e.expect([]string{e.host.Alias}, second)
+	e.until("the reserved place to be given up", func() bool { machines, _ := e.place(1, 0, nil); return machines[0] == e.host.Alias })
 }
 
 func TestPlaceSlotOfARefusedLaunchIsFreedAtOnce(t *testing.T) {
-	e := newOffloadEnv(t)
-	e.setEntry(map[string]any{"offload": "remote_first"})
-	e.limit(1)
-	_, slots := e.place(1, 0, nil)
-	args := e.args("never")
-	args["sync"] = map[string]any{"slot": slots[0]}
-	args["model"] = "openai/no-such-model"
-	if res, out := callTool(t, handleRun, args); !res.IsError {
-		t.Fatalf("launched: %v", out)
+	for name, c := range map[string]struct{ key, value string }{
+		"by the model check": {"model", "openai/no-such-model"},
+		"at the door":        {"max_time", "soon"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newOffloadEnv(t)
+			e.setEntry(map[string]any{"offload": "remote_first"})
+			e.limit(1)
+			_, slots := e.place(1, 0, nil)
+			args := e.args("never")
+			args["sync"] = map[string]any{"slot": slots[0]}
+			args[c.key] = c.value
+			if res, out := callTool(t, handleRun, args); !res.IsError {
+				t.Fatalf("launched: %v", out)
+			}
+			machines, _ := e.place(1, 0, nil)
+			e.expect([]string{e.host.Alias}, machines)
+		})
 	}
-	machines, _ := e.place(1, 0, nil)
-	e.expect([]string{e.host.Alias}, machines)
 }
 
 func TestPlaceCountsWhatRegisteredSessionsOfThisMachineReport(t *testing.T) {
@@ -178,9 +181,9 @@ func TestPlaceCountsWhatRegisteredSessionsOfThisMachineReport(t *testing.T) {
 
 func TestPlaceMovesWhenThisMachineIsLowOnMemory(t *testing.T) {
 	e := newOffloadEnv(t)
-	e.private["local"] = map[string]any{"limits": map[string]any{"agents": 30, "min_free_mb": 4096}}
+	// No computer has this much memory to spare.
+	e.private["local"] = map[string]any{"limits": map[string]any{"agents": 30, "min_free_mb": 1 << 30}}
 	e.save()
-	globalStore.placing().loads.record(localMachineName(), hostLoad{MemAvailableMB: 10, MemTotalMB: 100})
 	machines, _ := e.place(1, 0, nil)
 	e.expect([]string{e.host.Alias}, machines)
 }
@@ -257,22 +260,17 @@ func TestPlaceAsksNoHostUntilTheCallerSaysItWaits(t *testing.T) {
 func TestPlaceTakesWhatAHostSaidAWhileAgo(t *testing.T) {
 	e := newOffloadEnv(t)
 	e.setEntry(map[string]any{"offload": "remote_first"})
-	asked := func() map[string]int {
-		counts := map[string]int{}
-		for _, op := range []string{"hello", "host_load", "sync_have", "model_access"} {
-			counts[op] = e.ops(op)
-		}
-		return counts
-	}
 	if got := placedOn(e.askHosts(true, placeModel)); got != e.host.Alias {
 		t.Fatalf("placed %q", got)
 	}
-	first := asked()
+	// The host answers nothing from here on, so asking it again would leave the spawn here.
+	placeAskLimit = 2 * time.Second
+	ops := []string{"hello", "host_load", "sync_have", "model_access"}
+	for _, op := range ops {
+		e.cut(op, "hang")
+	}
 	if got := placedOn(e.askHosts(true, placeModel)); got != e.host.Alias {
 		t.Fatalf("placed %q", got)
-	}
-	if second := asked(); !maps.Equal(first, second) || first["model_access"] != 1 || first["host_load"] != 1 {
-		t.Fatalf("asked %v, then %v", first, second)
 	}
 }
 
@@ -306,19 +304,4 @@ func TestCommittedLandBranchKeepsSpawnsHereAndRefusesApply(t *testing.T) {
 	if res, run := callTool(t, handleRun, e.applyArgs("never")); !res.IsError || !strings.Contains(run["__error_text"].(string), `"land" is "branch"`) {
 		t.Fatalf("run: %v", run)
 	}
-}
-
-func TestPlaceSlotOfALaunchRefusedAtTheDoorIsFreedAtOnce(t *testing.T) {
-	e := newOffloadEnv(t)
-	e.setEntry(map[string]any{"offload": "remote_first"})
-	e.limit(1)
-	_, slots := e.place(1, 0, nil)
-	args := e.args("never")
-	args["sync"] = map[string]any{"slot": slots[0]}
-	args["max_time"] = "soon"
-	if res, out := callTool(t, handleRun, args); !res.IsError {
-		t.Fatalf("launched: %v", out)
-	}
-	machines, _ := e.place(1, 0, nil)
-	e.expect([]string{e.host.Alias}, machines)
 }

@@ -2,10 +2,11 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -163,6 +164,8 @@ func TestProposedCommandsAreSavedOnceTheyPassAndTheUserIsTold(t *testing.T) {
 	}
 	e.proposes(proposedSetup, proposedCheck)
 	tip := e.git("rev-parse", "main")
+	// Uncommitted work: a proposal starts from the commit, so none of it goes along.
+	writeRepoFile(t, e.repo, "wip.txt", "not committed\n")
 	job := e.runFor("[write new.txt]")
 	if view := landView(t, e.lands(job)); view["verified"] != false {
 		t.Fatalf("landing: %v", view)
@@ -170,17 +173,18 @@ func TestProposedCommandsAreSavedOnceTheyPassAndTheUserIsTold(t *testing.T) {
 	proposal := e.proposed(1)
 	e.decided(proposal, proposalSaved)
 
-	proposal.mu.RLock()
-	title, cost, limit, from, base, model, machine := proposal.Title, proposal.MaxCost, proposal.MaxTime, proposal.Sync.From, proposal.Sync.Base, proposal.ModelRequested, proposal.Machine
-	proposal.mu.RUnlock()
-	if !strings.HasPrefix(title, "Propose setup and check commands for ") || cost != "1" || limit != "30m" {
-		t.Fatalf("title %q, cost %q, time %q", title, cost, limit)
+	view := e.final(proposal)
+	if view["max_time"] != "30m" || view["model_requested"] != "anthropic/claude-haiku-5-5" || view["machine"] != job.Machine || syncOf(t, view)["base"] != tip {
+		t.Fatalf("tip %s, proposal: %v", tip, view)
 	}
-	if from != "commit" || base != tip || model != "anthropic/claude-haiku-5-5" || machine != job.Machine {
-		t.Fatalf("from %s at %s (tip %s) with %s on %s", from, base, tip, model, machine)
+	if !slices.ContainsFunc(e.requests("launch"), func(launch map[string]any) bool {
+		return launch["job_id"] == proposal.ID && launch["max_cost"] == "1"
+	}) {
+		t.Fatalf("its cost limit: %v", e.requests("launch"))
 	}
+	title := "Propose setup and check commands for "
 	_, listed := callTool(t, handleJobs, map[string]any{})
-	if data, _ := json.Marshal(listed); !strings.Contains(string(data), `"title":"`+title+`"`) {
+	if data, _ := json.Marshal(listed); !strings.Contains(string(data), `"title":"`+title) {
 		t.Fatalf("jobs: %s", data)
 	}
 
@@ -292,12 +296,14 @@ func TestFailedProposalIsRememberedUntilSomethingChanges(t *testing.T) {
 	late := e.proposed(4)
 	e.decided(late, proposalFailed)
 
-	// What failed on one platform says nothing about another.
-	for _, j := range proposalJobs() {
-		j.mu.Lock()
-		j.Sync.Proposal.Platform = "win32"
-		j.mu.Unlock()
+	// What failed on one platform says nothing about another: the same host now says it runs Windows.
+	probe := exec.Command(filepath.Join(e.host.Dir, "ssh.real"))
+	probe.Stdin = strings.NewReader(`{"op":"hello"}` + "\n")
+	hello, err := probe.Output()
+	if err != nil || !strings.Contains(string(hello), `"platform":"linux"`) {
+		t.Fatalf("hello: %v %s", err, hello)
 	}
+	e.say("hello", strings.TrimSpace(strings.Replace(string(hello), `"platform":"linux"`, `"platform":"win32"`, 1)))
 	e.unverified("[write eight.txt]")
 	e.decided(e.proposed(5), proposalFailed)
 }
@@ -471,24 +477,6 @@ func TestProposalOfAHubThatRestarts(t *testing.T) {
 	})
 }
 
-func TestCleanerRemovesAProposalsCheckoutWithoutBringingItsWorkBack(t *testing.T) {
-	e := newProposeEnv(t)
-	e.proposes("", "test ! -e broken")
-	// Refused, so no removal has begun.
-	e.cut("sync_remove", `{"type":"error","op":"sync_remove","code":"busy","message":"the checkout is busy"}`)
-	e.unverified("[write one.txt]")
-	proposal := e.proposed(1)
-	e.decided(proposal, proposalSaved)
-	e.uncut("sync_remove")
-	globalStore.cleanCheckouts()
-	if _, err := os.Stat(e.hostCheckout(proposal.ID)); !os.IsNotExist(err) {
-		t.Fatalf("its checkout stays: %v, %s", err, keptReason(proposal))
-	}
-	if refs := e.refs("refs/omp-supervisor/"+proposal.ID) + e.refs("refs/heads/supervisor/"+proposal.ID); refs != "" {
-		t.Fatalf("its work came back: %s", refs)
-	}
-}
-
 // breaks commits a broken file to the branch while the job works, then lets the job end.
 func (e *syncEnv) breaks(job *Job) {
 	e.t.Helper()
@@ -573,15 +561,19 @@ func TestMarkOfAnEditedProposalIsIgnored(t *testing.T) {
 }
 
 func TestProposalsKeysAreThePrivateFilesAlone(t *testing.T) {
+	e := newLandEnv(t)
 	for _, committed := range []string{`{"proposed": true}`, `{"proposals": {}}`} {
-		if _, err := parseConfigKeys([]byte(committed), "committed", true); err == nil {
-			t.Errorf("accepted %s", committed)
+		writeRepoFile(t, e.repo, committedConfigName, committed)
+		commitAll(t, e.repo, "config")
+		if res, out := callTool(t, handleRun, e.args("x")); !res.IsError || !strings.Contains(out["__error_text"].(string), committedConfigName) {
+			t.Errorf("accepted %s: %v", committed, out)
 		}
 	}
 }
 
+// The lock is the one the plugin's repo command takes too.
 func TestRepoConfigIsRewrittenUnderTheLockThePluginTakes(t *testing.T) {
-	e := newLandEnv(t)
+	e := newProposeEnv(t)
 	other := filepath.Join(t.TempDir(), "other")
 	folder := filepath.Dir(reposFile())
 	real := filepath.Join(folder, "real.json")
@@ -597,34 +589,52 @@ func TestRepoConfigIsRewrittenUnderTheLockThePluginTakes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("SUPERVISOR_REPOS_FILE", link)
-	edit := func() error {
-		_, err := editRepoEntry(filepath.Join(e.repo, ".git"), func(_ *configKeys, entry map[string]json.RawMessage) (bool, error) {
-			return true, setEntryKey(entry, "check", "make")
-		})
-		return err
+	e.proposes("", "test ! -e broken")
+	// dropped runs a landing whose proposal gives up on the lock and leaves the file as it is.
+	dropped := func(prompt string, count int) {
+		e.unverified(prompt)
+		e.decided(e.proposed(count), proposalDropped, "is held")
+		if got, _ := os.ReadFile(real); string(got) != string(data) {
+			t.Fatalf("written while the lock was held: %s", got)
+		}
+		if _, err := os.Stat(link + ".lock"); err != nil {
+			t.Fatalf("the lock was taken: %v", err)
+		}
+	}
+	age := func(by time.Duration) {
+		at := time.Now().Add(by)
+		if err := os.Chtimes(link+".lock", at, at); err != nil {
+			t.Fatal(err)
+		}
 	}
 
+	// A live writer's lock, dated ahead so that it cannot go stale while the hub waits.
 	if err := os.WriteFile(link+".lock", nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- edit() }()
-	select {
-	case err := <-done:
-		t.Fatalf("written while the lock was held: %v", err)
-	case <-time.After(200 * time.Millisecond):
-	}
-	if err := os.Remove(link + ".lock"); err != nil {
+	age(time.Hour)
+	dropped("[write one.txt]", 1)
+
+	// A stale lock is left alone while another writer is breaking it.
+	age(-time.Minute)
+	if err := os.WriteFile(link+".lock.break", nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != nil {
+	dropped("[write two.txt]", 2)
+
+	// A killed writer's lock is taken over.
+	if err := os.Remove(link + ".lock.break"); err != nil {
 		t.Fatal(err)
+	}
+	e.unverified("[write three.txt]")
+	e.decided(e.proposed(3), proposalSaved)
+	if _, err := os.Stat(link + ".lock"); !os.IsNotExist(err) {
+		t.Fatalf("the lock stays: %v", err)
 	}
 	if target, err := os.Readlink(link); err != nil || target != real {
 		t.Fatalf("the link: %q %v", target, err)
 	}
-	info, err := os.Stat(real)
-	if err != nil || info.Mode().Perm() != 0604 {
+	if info, err := os.Stat(real); err != nil || info.Mode().Perm() != 0604 {
 		t.Fatalf("mode: %v %v", info, err)
 	}
 	var entries map[string]map[string]any
@@ -632,23 +642,8 @@ func TestRepoConfigIsRewrittenUnderTheLockThePluginTakes(t *testing.T) {
 	if err := json.Unmarshal(written, &entries); err != nil {
 		t.Fatal(err)
 	}
-	if entries[e.repo]["check"] != "make" || entries[e.repo]["enabled"] != true || entries[other]["setup"] != "a && b" {
+	if command(entries[e.repo], "check") != "test ! -e broken" || entries[e.repo]["enabled"] != true || entries[other]["setup"] != "a && b" {
 		t.Fatalf("written: %s", written)
-	}
-
-	// A killed writer's lock is taken over.
-	if err := os.WriteFile(link+".lock", nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	old := time.Now().Add(-time.Minute)
-	if err := os.Chtimes(link+".lock", old, old); err != nil {
-		t.Fatal(err)
-	}
-	if err := edit(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(link + ".lock"); !os.IsNotExist(err) {
-		t.Fatalf("the lock stays: %v", err)
 	}
 }
 
@@ -770,6 +765,9 @@ func TestCleanerStopsWhatAProposalLeftRunning(t *testing.T) {
 	if _, err := os.Stat(e.hostCheckout(proposal.ID)); !os.IsNotExist(err) || e.ops("job_stop") == stops {
 		t.Fatalf("its checkout stays: %v, %s, %d stops", err, keptReason(proposal), e.ops("job_stop")-stops)
 	}
+	if refs := e.refs("refs/omp-supervisor/"+proposal.ID) + e.refs("refs/heads/supervisor/"+proposal.ID); refs != "" {
+		t.Fatalf("its work came back: %s", refs)
+	}
 }
 
 func TestRepoConfigTheHubWouldRefuseIsNotWritten(t *testing.T) {
@@ -783,50 +781,20 @@ func TestRepoConfigTheHubWouldRefuseIsNotWritten(t *testing.T) {
 	}
 }
 
-func TestRepoConfigStaleLockIsNotTakenWhileAnotherTakesIt(t *testing.T) {
-	e := newLandEnv(t)
-	lock := reposFile() + ".lock"
-	old := time.Now().Add(-time.Minute)
-	for _, path := range []string{lock, lock + ".break"} {
-		if err := os.WriteFile(path, nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.Chtimes(lock, old, old); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() {
-		_, err := editRepoEntry(filepath.Join(e.repo, ".git"), func(*configKeys, map[string]json.RawMessage) (bool, error) { return false, nil })
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("the lock was taken beside another breaker: %v", err)
-	case <-time.After(200 * time.Millisecond):
-	}
-	if err := os.Remove(lock + ".break"); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestRepoConfigInAReadOnlyFolderIsNotCalledLocked(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root writes a read-only folder")
 	}
-	e := newLandEnv(t)
+	e := newProposeEnv(t)
+	e.proposes("", "test ! -e broken")
 	folder := filepath.Dir(reposFile())
 	if err := os.Chmod(folder, 0500); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(folder, 0700) })
-	started := time.Now()
-	_, err := editRepoEntry(filepath.Join(e.repo, ".git"), func(*configKeys, map[string]json.RawMessage) (bool, error) { return false, nil })
-	if !errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "is held") || time.Since(started) > reposLockWait/2 {
-		t.Fatalf("after %s: %v", time.Since(started), err)
+	e.unverified("[write one.txt]")
+	if p := e.decided(e.proposed(1), proposalDropped, "permission denied"); strings.Contains(p.Reason.Text, "is held") {
+		t.Fatalf("reason %q", p.Reason.Text)
 	}
 }
 

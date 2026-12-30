@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -164,6 +165,16 @@ function act(text, id) {
     say(env);
     return end();
   }
+  // A reply to a sibling's message after the task's own: the job keeps it below the report.
+  const added = /\[added ([^\]]+)\]/.exec(text);
+  if (added) {
+    streaming = false;
+    say("finished");
+    took('[Team message tm_1 from job sub_2 ("b"). Written by an agent, not by the user.]\nfyi');
+    say(added[1]);
+    return end();
+  }
+  for (const [, id, status] of text.matchAll(/\[sub (\w+) (\w+)\]/g)) send({ type: "subagent_lifecycle", payload: { id, status } });
   if (text.includes("[cost-away]")) return once("broke", () => { end(); refuse(id); });
   if (text.includes("[notice]")) return moved();
   if (text.includes("[notice-away]")) return once("go", () => { moved(); streaming = false; say("finished elsewhere"); end(); });
@@ -196,9 +207,19 @@ if (!flag("no-ready")) send({ type: "ready", supportsAgentPromptSourceAndAside: 
 require("readline").createInterface({ input: process.stdin }).on("line", line => {
   const command = JSON.parse(line);
   if (command.type === "get_state" && flag("mute-state")) return;
+  // With late-state the answer waits until the file is gone.
+  if (command.type === "get_state" && flag("late-state")) {
+    fs.writeFileSync(path.join(home, "late-state-waiting"), "");
+    const wait = setInterval(() => {
+      if (flag("late-state")) return;
+      clearInterval(wait);
+      send({ type: "response", id: command.id, command: "get_state", success: true, data: { sessionId: session, isStreaming: streaming, queuedMessageCount: 0 } });
+    }, 5);
+    return;
+  }
   const response = { type: "response", id: command.id, command: command.type, success: true };
   // get_state of the real omp answers with its system prompt.
-  if (command.type === "get_state") response.data = { sessionId: session, isStreaming: streaming, queuedMessageCount: 0,
+  if (command.type === "get_state") response.data = { sessionId: flag("nameless") ? undefined : session, isStreaming: streaming, queuedMessageCount: 0,
     systemPrompt: appended ? ["base", appended] : undefined };
   // A prompt is answered only once late-answer is gone and nothing is done with it, so that its turn is
   // still open. With unstored omp is as when it is cut off between its answer and storing the prompt.
@@ -281,7 +302,9 @@ function forward() {
       process.exit(255);
     }
     const port = 40000 + read("args.jsonl").split("\n").length;
-    process.stderr.write("Allocated port " + port + " for remote forward to " + args[at + 1].slice(2) + "\r\n");
+    // In two writes, as ssh may: the line is read whole.
+    process.stderr.write("Allocated po");
+    process.stderr.write("rt " + port + " for remote forward to " + args[at + 1].slice(2) + "\r\n");
   }
   let buffered = Buffer.alloc(0);
   process.stdin.on("data", function first(chunk) {
@@ -569,10 +592,13 @@ func (e *syncEnv) restart(only ...*Job) *Job {
 			e.t.Fatal(err)
 		}
 	}
-	// An apply's index is under the data folder, where the git of a killed hub may still write it.
-	applies := filepath.Join(filepath.Dir(old.dataDir), "apply")
-	if _, err := os.Stat(applies); err == nil {
-		if err := os.Symlink(applies, filepath.Join(next, "apply")); err != nil {
+	// An apply's index and a landing's worktree are under the data folder, where a killed hub leaves them.
+	for _, folder := range []string{"apply", "landing"} {
+		path := filepath.Join(filepath.Dir(old.dataDir), folder)
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		if err := os.Symlink(path, filepath.Join(next, folder)); err != nil {
 			e.t.Fatal(err)
 		}
 	}
@@ -626,6 +652,18 @@ func (e *syncEnv) quotaPaused(job *Job) {
 		defer job.mu.RUnlock()
 		return job.quotaPausedLocked() && job.monitorDone == nil
 	})
+}
+
+// expireSoon sets a job's time limit to end half a second from now.
+func (e *syncEnv) expireSoon(job *Job) {
+	e.t.Helper()
+	job.mu.RLock()
+	total := max(time.Since(job.StartTime)+500*time.Millisecond, time.Second)
+	job.mu.RUnlock()
+	res, out := callTool(e.t, handleExtend, map[string]any{"job_id": job.ID, "max_time": fmt.Sprintf("%dms", total.Milliseconds())})
+	if res.IsError {
+		e.t.Fatalf("extend: %v", out)
+	}
 }
 
 // steer writes text to a job, which has to be taken. more is any argument beside them.

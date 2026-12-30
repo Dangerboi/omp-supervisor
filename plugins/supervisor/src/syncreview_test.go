@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -69,10 +70,22 @@ func TestWorkCollectedLateWaitsAndTellsTheParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := newCleanupEnv(t)
-	job := e.uncollected("[write kept.txt]")
-	job.mu.Lock()
-	job.Sync.Land, job.ParentSessionID = "", "parent-session"
-	job.mu.Unlock()
+	// Work that would land by itself, had it come back in time.
+	e.configure(map[string]any{"land": nil})
+	syncCollectLimit = 500 * time.Millisecond
+	e.cut("sync_collect", "connection reset")
+	args := e.args("[write kept.txt]")
+	args["parent_session_id"] = "parent-session"
+	res, receipt := callTool(t, handleRun, args)
+	if res.IsError {
+		t.Fatalf("run: %v", receipt)
+	}
+	job := e.job(receipt)
+	if view := syncOf(t, e.final(job)); view["error"] == nil || view["branch"] != nil {
+		t.Fatalf("the work was collected: %v", view)
+	}
+	e.uncut("sync_collect")
+	syncCollectLimit = time.Minute
 
 	globalStore.cleanCheckouts()
 
@@ -82,33 +95,30 @@ func TestWorkCollectedLateWaitsAndTellsTheParent(t *testing.T) {
 		t.Fatalf("view: %v", view)
 	}
 	queue := registry.get(parent.ID).Queue
-	if len(queue) != 1 || !strings.Contains(queue[0].Text, "supervisor/"+job.ID) || !strings.Contains(queue[0].Text, job.ID) {
+	told := slices.DeleteFunc(slices.Clone(queue), func(sent *Delivery) bool { return !strings.Contains(sent.Text, "supervisor/"+job.ID) })
+	if len(told) != 1 {
 		t.Fatalf("the parent was not told: %v", queue)
 	}
 }
 
-func TestRemovingACheckCheckoutKeepsTheRepoOfAnArrivingJob(t *testing.T) {
+func TestRemovingACheckoutKeepsTheRepoOfAnArrivingJob(t *testing.T) {
 	e := newCleanupEnv(t)
 	old := e.finished("[write old.txt]")
 	release := e.gate("sync_receive")
 	writeRepoFile(t, e.repo, "newer.txt", "x\n")
 	arriving := e.run("[write arriving.txt]")
 	e.heldAt("sync_receive")
-	target, err := resolveRemoteMachine(e.host.Alias)
-	if err != nil {
-		t.Fatal(err)
+
+	// The only checkout the host has of this repository goes, and with the last one the copy would.
+	if res, out := callTool(t, handleCheckouts, map[string]any{"remove": old.ID}); res.IsError {
+		t.Fatalf("remove: %v", out)
 	}
 
-	if err := globalStore.removeFromHost(context.Background(), target, old, landCheckStem+old.ID); err != nil {
-		t.Fatal(err)
-	}
-
-	requests, _ := os.ReadFile(filepath.Join(e.host.Dir, "requests"))
-	if !strings.Contains(string(requests), `"job_id":"`+landCheckStem+old.ID+`","hub_id"`) || !strings.Contains(string(requests), `"keep_repo":true`) {
-		t.Errorf("requests: %s", requests)
-	}
 	release()
-	e.final(arriving)
+	// Its bundle builds on the host's copy of the repository, which the removal had to leave.
+	if result := e.final(arriving); result["status"] != "done" || e.branchFile(arriving, "arriving.txt") != "arriving.txt" {
+		t.Fatalf("the arriving job: %v", result)
+	}
 }
 
 func TestQuotaResumeRefusedByPolicyEndsAtOnce(t *testing.T) {

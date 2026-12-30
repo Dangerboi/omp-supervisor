@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -345,8 +346,10 @@ case "$line" in *'"op":"` + op + `"'*) ` + action + ` ;; esac
 	e.write(script, strings.Replace(strings.TrimPrefix(string(data), "#!/bin/sh\n"), "exec env", wait, 1))
 }
 
-// slow makes a host take its time over one op.
-func (e *placeEnv) slow(script, op string) { e.intercept(script, op, "sleep 2") }
+// holds makes a host wait with one op for as long as the file gate is there.
+func (e *placeEnv) holds(script, op, gate string) {
+	e.intercept(script, op, "while [ -e "+shellQuote(gate)+" ]; do sleep 0.02; done")
+}
 
 func TestBurstOfAutoLaunchesCannotOverbook(t *testing.T) {
 	e := newPlaceEnv(t)
@@ -354,11 +357,16 @@ func TestBurstOfAutoLaunchesCannotOverbook(t *testing.T) {
 	e.addHost("zweite", map[string]any{"limits": map[string]any{"agents": 2}})
 	// The chosen host is asked about the model again before the job exists: in that time only the
 	// reservations say that the places are taken.
-	e.slow(filepath.Join(e.host.Dir, "ssh.real"), "model_access")
-	e.slow(filepath.Join(e.bin, "zweite"), "model_access")
+	gate := filepath.Join(e.bin, "gate")
+	if err := os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.holds(filepath.Join(e.host.Dir, "ssh.real"), "model_access", gate)
+	e.holds(filepath.Join(e.bin, "zweite"), "model_access", gate)
 
 	var burst sync.WaitGroup
 	results := make([]map[string]any, 10)
+	var answered atomic.Int32
 	for i := range results {
 		args := e.args("[hold]")
 		args["machine"], args["model"] = "auto", placeModel
@@ -366,7 +374,16 @@ func TestBurstOfAutoLaunchesCannotOverbook(t *testing.T) {
 		go func() {
 			defer burst.Done()
 			_, results[i] = callTool(t, handleRun, args)
+			answered.Add(1)
 		}()
+	}
+	// The four refusals answer while the six that hold the places wait at their hosts. Without the
+	// reservations nothing answers, and the hosts are let go after a while.
+	for deadline := time.Now().Add(20 * time.Second); answered.Load() < 4 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := os.Remove(gate); err != nil {
+		t.Fatal(err)
 	}
 	burst.Wait()
 	counts := map[string]int{}
@@ -385,10 +402,17 @@ func TestBurstOfAutoLaunchesCannotOverbook(t *testing.T) {
 	}
 }
 
-func subagentFrame(job *Job, id, status string) {
-	job.mu.Lock()
-	defer job.mu.Unlock()
-	job.noteSubagentLocked(subagentPayload{ID: id, Status: status}, true, time.Now())
+// agentsOn waits until the machines tool counts n agents on a host.
+func (e *placeEnv) agentsOn(alias string, n int) {
+	e.t.Helper()
+	e.until(fmt.Sprintf("%d agents on %s", n, alias), func() bool {
+		_, out := callTool(e.t, handleMachines, nil)
+		return slices.ContainsFunc(out["machines"].([]any), func(item any) bool {
+			view := item.(map[string]any)
+			state, _ := view["placement"].(map[string]any)
+			return view["id"] == alias && state["agents"] == float64(n)
+		})
+	})
 }
 
 func TestSubagentsOfAJobTakePlacesUntilTheyEnd(t *testing.T) {
@@ -396,21 +420,22 @@ func TestSubagentsOfAJobTakePlacesUntilTheyEnd(t *testing.T) {
 	e.limit(3)
 	job, _ := e.launched("[write a.txt] [hold]", nil)
 	e.holding(job, 1)
-	subagentFrame(job, "one", "started")
-	subagentFrame(job, "two", "started")
+	e.steer(job, "[sub one started] [sub two started] [hold]")
+	e.agentsOn(e.host.Alias, 3)
 	e.refused(nil, "agent limit reached (3 of 3 in use)")
-	subagentFrame(job, "two", "completed")
+	e.steer(job, "[sub two completed] [hold]")
+	e.agentsOn(e.host.Alias, 2)
 
 	// A lost connection ends the omp and its subagents, which never says so.
 	job.mu.RLock()
 	pid := job.PID
 	job.mu.RUnlock()
-	probes := e.ops("host_load")
+	probes, sent := e.ops("host_load"), len(e.prompts())
 	if err := os.WriteFile(filepath.Join(e.host.Home, "stay"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
 	killProcessGroup(pid)
-	e.until("the job to be resumed", func() bool { return len(e.prompts()) >= 2 })
+	e.until("the job to be resumed", func() bool { return len(e.prompts()) > sent })
 	e.until("the job to work again", func() bool {
 		_, phase := syncState(job)
 		return phase == syncWorking
@@ -522,19 +547,37 @@ func TestHostsThatDoNotAnswerDoNotSlowEachOther(t *testing.T) {
 	}
 }
 
+// localSubagentOmp starts one subagent on its prompt and stays at work.
+const localSubagentOmp = `#!/usr/bin/env node
+const send = frame => process.stdout.write(JSON.stringify(frame) + "\n");
+send({ type: "ready" });
+require("readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, type } = JSON.parse(line);
+  send({ type: "response", id, command: type, success: true, data: { sessionId: "fake", isStreaming: true } });
+  if (type === "prompt") send({ type: "subagent_lifecycle", payload: { id: "one", status: "started" } });
+});
+`
+
 func TestAGroupSharedWithThisMachine(t *testing.T) {
 	e := newPlaceEnv(t)
 	e.private["groups"] = map[string]any{"rack": map[string]any{"agents": 2}}
 	e.private["local"] = map[string]any{"group": "rack"}
 	e.setMachine(e.host.Alias, e.host.Home, map[string]any{"group": "rack"})
-	globalStore.add(&Job{ID: "sub_here", Machine: "hub-test", Status: "running", PID: os.Getpid(), Subagents: []subagentRecord{{ID: "s", Status: "running"}}})
+	// A job of this machine with one subagent: two agents.
+	omp := filepath.Join(t.TempDir(), "omp")
+	writeFake(t, omp, localSubagentOmp)
+	t.Setenv("OMP_BIN", omp)
+	res, receipt := callTool(t, handleRun, map[string]any{"prompt": "work", "cwd": e.repo, "steerable": true})
+	if res.IsError {
+		t.Fatalf("local run: %v", receipt)
+	}
+	local := e.job(receipt)
+	e.agentsOn("hub-test", 2)
 	e.refused(nil, `agent limit of group "rack" reached (2 of 2 in use)`)
 	// The settings are no repository entries to a launch.
 	e.final(e.run("[write named.txt]"))
-	local := globalStore.get("sub_here")
-	local.mu.Lock()
-	local.Status = "done"
-	local.mu.Unlock()
+	callTool(t, handleCancel, map[string]any{"job_id": local.ID})
+	e.final(local)
 	e.launched("[hold]", nil)
 }
 
@@ -613,19 +656,18 @@ func TestMachinesShowsTheHostsPlaces(t *testing.T) {
 
 func TestPlacingKeepsMeasuringForAWhile(t *testing.T) {
 	e := newPlaceEnv(t)
-	placementSampleEvery, placementSampleFor = 200*time.Millisecond, time.Hour
+	placementSampleEvery, placementSampleFor = 100*time.Millisecond, time.Hour
 	e.launched("[hold]", nil)
 	// The launch measured once; a busy CPU shows only in readings over time.
 	e.until("more measurements", func() bool { return e.ops("host_load") >= 3 })
-	e.until("this machine's", func() bool { return len(globalStore.placing().loads.of("hub-test")) > 0 })
-
-	p := globalStore.placing()
-	p.mu.Lock()
-	p.until = time.Now()
-	p.mu.Unlock()
+	// Once nothing has been placed for a while, the hosts are left alone: no new reading for a second.
+	placementSampleFor = 500 * time.Millisecond
+	e.launched("[hold]", nil)
+	seen, since := 0, time.Now()
 	e.until("the measuring to end", func() bool {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return !p.sampling && len(p.busy) == 0
+		if n := e.ops("host_load"); n != seen {
+			seen, since = n, time.Now()
+		}
+		return time.Since(since) > time.Second
 	})
 }

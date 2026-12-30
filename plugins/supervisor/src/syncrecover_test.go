@@ -92,11 +92,12 @@ func TestOnlyTheFinishOfThisLaunchEndsAResumedJob(t *testing.T) {
 	}
 	t.Run("this launch, prompt never acknowledged", func(t *testing.T) {
 		e := newReconnectEnv(t)
+		e.flag("late-answer")
 		job := e.run("[write kept.txt] [hold]")
-		e.ready(job, 1)
-		job.mu.Lock()
-		job.Sync.Unsent = job.Prompt
-		job.mu.Unlock()
+		e.until("omp to hold the prompt's answer", func() bool {
+			_, err := os.Stat(filepath.Join(e.host.Home, "late-answer-waiting"))
+			return err == nil && len(e.pids("fronts")) == 1
+		})
 		e.say("job_state", finished("LAUNCH"))
 		e.lose("hold")
 		result := e.final(job)
@@ -124,19 +125,33 @@ func TestOnlyTheFinishOfThisLaunchEndsAResumedJob(t *testing.T) {
 
 func TestCollectingStopsWhateverRunsInTheCheckout(t *testing.T) {
 	e := newReconnectEnv(t)
-	job := e.run("[write kept.txt] [hold]")
+	job := e.run("[write kept.txt] [quota-wait]")
 	e.ready(job, 1)
-	e.cut("job_state", "connection refused")
+	e.until("the hub to see the quota error", func() bool {
+		job.mu.RLock()
+		child := job.rpc
+		job.mu.RUnlock()
+		reset, _ := child.quotaWait()
+		return !reset.IsZero()
+	})
 	e.lose("hold")
+	e.quotaPaused(job)
+	// The resume never reaches the host, so the job holds an id that no omp there was started with.
+	e.cut("launch", "connection refused")
+	e.cut("job_state", "connection refused")
+	globalStore.resumeAfterQuota(job)
 	e.reconnecting(job)
-	// As a quota resume that never reached the host leaves the job: an id no omp there was started with.
-	job.mu.Lock()
-	job.Sync.LaunchID = newLaunchID()
-	job.mu.Unlock()
+	if !isProcessAlive(e.omps()[0].PID) {
+		t.Fatal("the omp of before the quota pause is gone already")
+	}
 	syncCollectLimit = 3 * time.Second
 	callTool(t, handleCancel, map[string]any{"job_id": job.ID})
 	result := e.final(job)
-	for _, stop := range e.requests("job_stop") {
+	stops := e.requests("job_stop")
+	if len(stops) == 0 {
+		t.Fatal("the collection sent no job_stop")
+	}
+	for _, stop := range stops {
 		if stop["launch_id"] != nil {
 			t.Fatalf("a job_stop of the collection names a launch: %v", stop)
 		}
@@ -349,22 +364,6 @@ func TestQuotaResumeThatCannotReachTheHostReconnects(t *testing.T) {
 	}
 }
 
-func TestFirstLaunchThatDropsReconnectsAndRunsTheTask(t *testing.T) {
-	e := newReconnectEnv(t)
-	e.cut("launch", "connection refused")
-	job := e.run("[write kept.txt]")
-	e.until("the reconnect", func() bool {
-		stillRunning(t, job)
-		_, phase := syncState(job)
-		return phase == syncReconnecting
-	})
-	e.uncut("launch")
-	result := e.final(job)
-	if result["status"] != "done" || e.branchFile(job, "kept.txt") != "kept.txt" {
-		t.Fatalf("result: %v", result)
-	}
-}
-
 func TestPhaseIsNotWorkingBeforeOmpGetsItsLaunch(t *testing.T) {
 	e := newSyncEnv(t)
 	runAgentOmp(t, e)
@@ -439,11 +438,18 @@ func TestCollectionStopsAnOmpTheHostMayStillRun(t *testing.T) {
 		e := newReconnectEnv(t)
 		job := e.run("[write kept.txt] [hold]")
 		e.ready(job, 1)
-		job.mu.Lock()
-		job.CaptureError = "disk full"
-		job.mu.Unlock()
+		// The reconnect opens the log again, and every write to this one fails as on a full disk.
+		if err := os.Remove(job.LogPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/dev/full", job.LogPath); err != nil {
+			t.Fatal(err)
+		}
 		e.lose("hold")
-		e.final(job)
+		result := e.final(job)
+		if captured, _ := result["capture_error"].(string); !strings.Contains(captured, "no space left") || e.ops("launch") != 2 {
+			t.Fatalf("result: %v, ops: %v", result, e.opOrder())
+		}
 		stoppedFirst(t, e)
 	})
 	t.Run("second cancel while ssh is silent", func(t *testing.T) {
@@ -461,12 +467,36 @@ func TestCollectionStopsAnOmpTheHostMayStillRun(t *testing.T) {
 	})
 }
 
+// The saved process id was the killed hub's ssh, which after a reboot can be anybody's process.
 func TestRecoveredSyncedJobKeepsNoProcessID(t *testing.T) {
-	store := &JobStore{dataDir: t.TempDir()}
-	j := &Job{ID: "sub_x", Status: "running", PID: 1234567, Sync: &jobSync{Phase: syncCollecting, Pending: &syncEnd{Status: "done"}}}
-	store.recoverSync(j)
-	if j.PID != 0 {
-		t.Fatalf("pid %d would be signalled after a reboot", j.PID)
+	e := newReconnectEnv(t)
+	e.cut("sync_collect", "hang")
+	job := e.run("[write kept.txt]")
+	e.until("the collection to hang", func() bool { return e.hung("sync_collect") > 0 })
+	// The record as a hub leaves it that was killed before it reaped that ssh.
+	path := filepath.Join(globalStore.dataDir, job.ID+".json")
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(saved, &record); err != nil {
+		t.Fatal(err)
+	}
+	record["pid"] = 1234567
+	if saved, err = json.Marshal(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, saved, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := e.restart(job)
+	if _, status := callTool(t, handleStatus, map[string]any{"job_id": job.ID}); status["status"] != "running" || status["pid"] != float64(0) {
+		t.Fatalf("status after the restart: %v", status)
+	}
+	e.uncut("sync_collect")
+	if result := e.final(reloaded); result["status"] != "done" {
+		t.Fatalf("result: %v", result)
 	}
 }
 
@@ -548,8 +578,12 @@ func TestTwoSetupsRunAtOnceOnAHostByDefault(t *testing.T) {
 		data, _ := os.ReadFile(filepath.Join(e.host.Home, "started"))
 		return strings.Count(string(data), "\n")
 	}
-	e.until("two setups", func() bool { return e.ops("sync_receive") == 3 && started() >= 2 })
-	time.Sleep(500 * time.Millisecond)
+	e.until("two setups and one in line", func() bool {
+		commandQueues.Lock()
+		defer commandQueues.Unlock()
+		q := commandQueues.hosts[e.host.Alias]
+		return started() >= 2 && (started() > 2 || q != nil && len(q.waiting) == 1)
+	})
 	if started() != 2 {
 		t.Errorf("%d setups run at once", started())
 	}

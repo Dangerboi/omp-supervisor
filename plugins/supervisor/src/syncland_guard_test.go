@@ -43,10 +43,13 @@ func TestLandingSendsNothingItDidNotScanAndMeasure(t *testing.T) {
 }
 
 func TestLandingRunsNoHookTheJobChanged(t *testing.T) {
-	for name, c := range map[string]struct{ link, target, changed string }{
-		"file":        {"", "", ".githooks/pre-commit"},
-		"linked hook": {".githooks/pre-commit", "../scripts/hook", "scripts/hook"},
-		"linked dir":  {".githooks", "scripts", "scripts/pre-commit"},
+	for name, c := range map[string]struct{ link, target, changed, holder string }{
+		"file":        {"", "", ".githooks/pre-commit", ""},
+		"linked hook": {".githooks/pre-commit", "../scripts/hook", "scripts/hook", ""},
+		"linked dir":  {".githooks", "scripts", "scripts/pre-commit", ""},
+		// core.hooksPath names the folder by its full path, in this worktree or in a linked one.
+		"absolute":                {"", "", ".githooks/pre-commit", "main"},
+		"absolute, linked folder": {"", "", ".githooks/pre-commit", "linked"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			repo := newTestRepo(t)
@@ -62,11 +65,20 @@ func TestLandingRunsNoHookTheJobChanged(t *testing.T) {
 				}
 			}
 			base := commitAll(t, repo, "hooks")
+			hooks := ".githooks"
+			if c.holder != "" {
+				folder := repo
+				if c.holder == "linked" {
+					folder = filepath.Join(t.TempDir(), "linked")
+					syncRepoGit(t, repo, "worktree", "add", "-q", "-b", "linked", folder)
+				}
+				hooks = filepath.Join(folder, hooks)
+			}
 			result := jobResult(t, repo, base, func(dir string) {
 				writeScript(t, filepath.Join(dir, real), ": > "+shellQuote(ran)+"\n")
 			})
 			// Only now, so that the commits made here run no hook.
-			syncRepoGit(t, repo, "config", "core.hooksPath", ".githooks")
+			syncRepoGit(t, repo, "config", "core.hooksPath", hooks)
 			at := mustTarget(t, repo, "main")
 			_, err := commitLanding(context.Background(), landOpts(t, at, mustMerge(t, repo, base, at.Tip, result)))
 			if _, statErr := os.Stat(ran); statErr == nil {
@@ -89,7 +101,11 @@ func TestLandingWaitsForALockThatPasses(t *testing.T) {
 func TestLandingReasonKeepsTheHooksLastWords(t *testing.T) {
 	e := newLandEnv(t)
 	repoHook(t, e.repo, "pre-commit", "i=0; while [ $i -lt 100 ]; do echo \"file $i is not formatted as it should be\"; i=$((i+1)); done\necho last words\nexit 1\n")
+	tip := e.git("rev-parse", "main")
 	e.waits(e.run("[write new.txt]"), "pre-commit", "last words")
+	if e.git("rev-parse", "main") != tip {
+		t.Fatal("main moved")
+	}
 }
 
 func TestLandingFindsTheHooksOfARemovedWorktree(t *testing.T) {

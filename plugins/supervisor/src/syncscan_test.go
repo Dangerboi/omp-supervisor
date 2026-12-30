@@ -453,21 +453,24 @@ func repoObjects(t *testing.T, repo string) []string {
 }
 
 func TestRefusedLaunchWritesNothingIntoTheRepository(t *testing.T) {
-	for name, keys := range map[string]map[string]any{
-		"not turned on":  {"enabled": false},
-		"over the limit": {"enabled": true, "secret_scan": false, "max_new_mb": 1},
-		"scanner fails":  {"enabled": true},
+	for name, c := range map[string]struct {
+		keys            map[string]any
+		scanner, reason string
+	}{
+		"not turned on":  {map[string]any{"enabled": false}, "exit 0", "sync is not turned on"},
+		"over the limit": {map[string]any{"enabled": true, "secret_scan": false, "max_new_mb": 1}, "exit 0", "(max_new_mb)"},
+		"scanner fails":  {map[string]any{"enabled": true}, "exit 3", "the secret scan failed"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			e := scanEnv(t, keys)
-			fakeGitleaks(t, "#!/bin/sh\nexit 3\n")
+			e := scanEnv(t, c.keys)
+			fakeGitleaks(t, c.scanner)
 			writeRepoFile(t, e.repo, "big", strings.Repeat("0123456789abcdef", 1<<17))
 			before := repoObjects(t, e.repo)
 
 			res, receipt := callTool(t, handleRun, e.args("hello"))
 
-			if !res.IsError {
-				t.Fatalf("accepted: %v", receipt)
+			if reason, _ := receipt["__error_text"].(string); !res.IsError || !strings.Contains(reason, c.reason) {
+				t.Fatalf("receipt: %v", receipt)
 			}
 			if after := repoObjects(t, e.repo); !slices.Equal(after, before) {
 				t.Errorf("objects before %v, after %v", before, after)
