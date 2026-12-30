@@ -163,7 +163,10 @@ test("with the feature off, in a plain folder or without a hub, task is untouche
 test("a hub that is down or slow leaves the call as it is within the hook's limit", async () => {
   const down = await harness(() => { throw new Error("refused"); });
   await unchanged(down);
-  const slow = await harness((name, _args, signal) => name === "place" ? new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))) : {});
+  const slow = await harness((name, _args, signal) => name !== "place" ? {} : new Promise((resolve, reject) => {
+    const answer = setTimeout(resolve, 6000, { spawns: [there(1), there(2), there(3)] });
+    signal.addEventListener("abort", () => { clearTimeout(answer); reject(signal.reason); });
+  }));
   const started = Date.now();
   await unchanged(slow);
   expect(Date.now() - started).toBeLessThan(5000);

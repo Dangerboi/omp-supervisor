@@ -346,6 +346,9 @@ func TestAttachedWorkIsAppliedOnlyWhileItsSessionReads(t *testing.T) {
 	})
 	t.Run("ended", func(t *testing.T) {
 		e, job := start(t)
+		// Its last read stays recent: only that it said it is ending counts.
+		applyWatchFresh = time.Minute
+		t.Cleanup(func() { applyWatchFresh = 500 * time.Millisecond })
 		read(t, job, "parent", false)
 		read(t, job, "parent", true)
 		e.release(job)
@@ -358,7 +361,8 @@ func TestAttachedWorkIsAppliedOnlyWhileItsSessionReads(t *testing.T) {
 		e, job := start(t)
 		e.release(job)
 		// The first look comes only after the work is back, as after a restart of the hub.
-		e.until("the apply to wait for a look", func() bool { _, phase := syncState(job); return phase == syncLanding })
+		e.until("the work to be back", func() bool { status, phase := syncState(job); return phase == syncLanding || status != "running" })
+		time.Sleep(300 * time.Millisecond)
 		read(t, job, "parent", false)
 		e.lands(job)
 		if e.read("new.txt") != "new.txt\n" {
