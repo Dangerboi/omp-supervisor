@@ -779,3 +779,18 @@ func TestTipCheckAnswersAreBounded(t *testing.T) {
 		t.Fatalf("%d answers kept", kept)
 	}
 }
+
+func TestRepairAfterAFailedSetupIsGivenTheSetupCommand(t *testing.T) {
+	e := newRepairEnv(t)
+	setup := `test ! -e new.txt || test -e extra.txt || exit 3`
+	e.configure(map[string]any{"setup": setup, "check": "true"})
+	e.onRepair(`echo more > extra.txt`)
+
+	job := e.run("[write new.txt]")
+	e.lands(job)
+
+	prompt := e.repairPrompts()[0]
+	if !strings.Contains(prompt, "The setup of the check is this command:\n"+setup+"\n") || strings.Contains(prompt, "The check is this command") {
+		t.Fatalf("repair prompt: %s", prompt)
+	}
+}

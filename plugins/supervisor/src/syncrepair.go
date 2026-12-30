@@ -29,6 +29,8 @@ type repairFailure struct {
 	// tip and tree are the branch tip and the merged tree the author gets.
 	tip, tree string
 	conflicts bool
+	// task gives the author the command that failed; empty for a conflict.
+	task string
 	// markerless are conflicted files that hold one side and no markers.
 	markerless []string
 }
@@ -218,7 +220,7 @@ func conflictFailure(ctx context.Context, root, branch, tip, tree string, confli
 }
 
 // apply means that the job writes into the caller's folder, so that f.tip is a snapshot of it.
-func repairPrompt(branch, check string, apply bool, f *repairFailure, try, of int) string {
+func repairPrompt(branch string, apply bool, f *repairFailure, try, of int) string {
 	var b strings.Builder
 	if apply {
 		branch = applyFolder
@@ -226,9 +228,7 @@ func repairPrompt(branch, check string, apply bool, f *repairFailure, try, of in
 	} else {
 		fmt.Fprintf(&b, "Your work could not be landed on %s: %s\n\n", branch, f.detail)
 	}
-	if !f.conflicts && check != "" {
-		fmt.Fprintf(&b, "The check is this command:\n%s\n\n", check)
-	}
+	b.WriteString(f.task)
 	has, edits := fmt.Sprintf("the tip of %s, with what was committed there since you started,", branch), "Uncommitted edits the user had when you started are not there"
 	if apply {
 		has, edits = "the files of the folder you were started from as they are now,", "Uncommitted edits there are included"
@@ -367,7 +367,7 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	cur.Repair = &handover
 	l.State, l.Reason = landRepairing, hostNote{machine, cutReason(sanitizeSecretString(f.reason))}
 	cur.Pending, cur.Unfinished, cur.Resumes, cur.syncLink = nil, nil, 0, syncLink{}
-	j.beginTurnLocked(newLaunchID(), repairPrompt(cur.Branch, cur.Check, cur.Land == landApply, f, handover.Try, limit), true)
+	j.beginTurnLocked(newLaunchID(), repairPrompt(cur.Branch, cur.Land == landApply, f, handover.Try, limit), true)
 	j.EndTime, j.reportPinned = time.Time{}, false
 	// Only what the author says from here on answers this repair; next holds what was said before.
 	j.setSaidLocked(said{})
