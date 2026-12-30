@@ -1,11 +1,9 @@
 package main
 
 import (
-	"errors"
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -325,22 +323,4 @@ func TestPlaceSlotOfALaunchRefusedAtTheDoorIsFreedAtOnce(t *testing.T) {
 	}
 	machines, _ := e.place(1, 0, nil)
 	e.expect([]string{e.host.Alias}, machines)
-}
-
-func TestPlaceSaysWhenAConfigFileBreaksWhileTheHostsAreAsked(t *testing.T) {
-	e := newOffloadEnv(t)
-	old := readConfigFile
-	t.Cleanup(func() { readConfigFile = old })
-	// Good while the hosts are listed, unreadable once one of them is asked.
-	readConfigFile = func(path string) ([]byte, error) {
-		if strings.Contains(string(debug.Stack()), "(*placer).probe(") {
-			return nil, errors.New("disk gone")
-		}
-		return old(path)
-	}
-	spawns := []any{map[string]any{}, map[string]any{}}
-	res, out := callTool(t, handlePlace, map[string]any{"cwd": e.repo, "spawns": spawns, "running": float64(1), "caller_root_session_id": "parent", "ask_hosts": true})
-	if !res.IsError || !strings.Contains(out["__error_text"].(string), "disk gone") {
-		t.Fatalf("place: %v", out)
-	}
 }

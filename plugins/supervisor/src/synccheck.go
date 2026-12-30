@@ -32,8 +32,8 @@ func dropCheckRef(ctx context.Context, root, jobID string) {
 
 // checkLanding runs setup and check in a checkout of the combined commit on the job's host. nil
 // means both passed. A failure is the author's to fix only when the branch tip passes by itself.
-// distrusted says instead that the check failed by itself and was proposed by the hub, so it is not
-// asked.
+// distrusted says instead that a command the hub proposed failed by itself: st no longer runs it,
+// and the change has to be merged anew.
 func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, tip, tree, combined string) (failed *landOutcome, distrusted bool) {
 	fail := func(format string, args ...any) (*landOutcome, bool) {
 		out := landWait(format, args...)
@@ -42,6 +42,7 @@ func (s *JobStore) checkLanding(ctx context.Context, j *Job, st *jobSync, root, 
 	j.mu.RLock()
 	machine := j.Machine
 	j.mu.RUnlock()
+	s.setLanding(j, landChecking)
 	target, err := s.sendCheckCommit(ctx, j, st, root, combined)
 	if err != nil {
 		return fail("the combined commit could not be sent to %s: %v", machine, err)
@@ -120,7 +121,6 @@ func (s *JobStore) sendCheckCommit(ctx context.Context, j *Job, st *jobSync, roo
 		if err := s.removeLandCheckout(sendCtx, j); err != nil {
 			return fmt.Errorf("the earlier check checkout on %s stays: %w", machine, err)
 		}
-		s.setLanding(j, landChecking)
 		j.mu.Lock()
 		j.Sync.LandCheckout = true
 		j.mu.Unlock()

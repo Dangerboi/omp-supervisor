@@ -1298,12 +1298,3 @@ func landedOn(root, branch, commit string) (on bool, err error) {
 	defer cancel()
 	return containsLanding(ctx, root, branch, commit)
 }
-
-func namedPaths(paths []string) string {
-	named := paths[:min(len(paths), maxNamedWarnings)]
-	text := strings.Join(named, ", ")
-	if more := len(paths) - len(named); more > 0 {
-		text += fmt.Sprintf(" and %d more", more)
-	}
-	return text
-}

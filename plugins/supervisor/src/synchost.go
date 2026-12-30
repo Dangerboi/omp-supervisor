@@ -119,6 +119,8 @@ type hostHello struct {
 	Protocol int    `json:"protocol"`
 	Platform string `json:"platform"`
 	Omp      string `json:"omp"`
+	// TakesSessionID says the launcher passes a session id the hub picks on to omp.
+	TakesSessionID bool `json:"takes_session_id"`
 	// Tools are the asked ones found on the host's PATH.
 	Tools []string `json:"tools"`
 }
@@ -406,6 +408,15 @@ func oldLauncher(alias string, target *remoteMachine) error {
 		message += `. That rewrites the entry without its "policy": copy it from machines.json first and put it back`
 	}
 	return &hostError{Op: "hello", Code: "old_launcher", Message: message}
+}
+
+// remoteConnectLimit is how long ssh gets to connect and set up a forward.
+func remoteConnectLimit(target *remoteMachine) time.Duration {
+	connect := 10 * time.Second
+	if target.ProxyCommand != "" || target.FactoryComputer != "" {
+		connect = 90 * time.Second
+	}
+	return connect + hostHelloTimeout
 }
 
 func probeHost(ctx context.Context, alias string, target *remoteMachine, tools ...string) (*hostHello, error) {

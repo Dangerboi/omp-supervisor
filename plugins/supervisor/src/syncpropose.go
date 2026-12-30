@@ -76,6 +76,24 @@ func (k *configKeys) untrusted(platform, step, command string) bool {
 	return trusted != nil && !*trusted && k.wrote(platform, step, command)
 }
 
+// trusted returns the setup and check to run. A proposal that failed on the unchanged branch is run
+// no more, the other half of it neither; what the user wrote stays.
+func (k *configKeys) trusted(platform, setup, check string) (string, string) {
+	if k.untrusted(platform, "check", check) {
+		check = ""
+		if k.wrote(platform, "setup", setup) {
+			setup = ""
+		}
+	}
+	if k.untrusted(platform, "setup", setup) {
+		setup = ""
+		if k.wrote(platform, "check", check) {
+			check = ""
+		}
+	}
+	return setup, check
+}
+
 var proposing sync.Mutex
 
 // proposalLaunching holds the repositories whose proposal has no job record yet.
@@ -499,7 +517,7 @@ func (s *JobStore) dropProposalWork(j *Job) {
 }
 
 // distrust marks the proposed command that failed on the branch without the job's change. It
-// reports whether the job's check is not to be believed.
+// reports whether that changes what st is to run, which it then does.
 func (s *JobStore) distrust(j *Job, st *jobSync, step string) bool {
 	command := st.Check
 	if step == stepSetup {
@@ -511,13 +529,16 @@ func (s *JobStore) distrust(j *Job, st *jobSync, step string) bool {
 			return false, nil
 		}
 		untrusted = true
-		if keys.untrusted(st.Platform, step, command) {
+		marked = !keys.untrusted(st.Platform, step, command)
+		if marked {
+			record := keys.proposals[st.Platform]
+			record.Trusted = new(bool)
+			keys.proposals[st.Platform] = record
+		}
+		st.Setup, st.Check = keys.trusted(st.Platform, st.Setup, st.Check)
+		if !marked {
 			return false, nil
 		}
-		record := keys.proposals[st.Platform]
-		record.Trusted = new(bool)
-		keys.proposals[st.Platform] = record
-		marked = true
 		return true, setEntryKey(entry, "proposals", keys.proposals)
 	})
 	if err != nil {
@@ -526,7 +547,7 @@ func (s *JobStore) distrust(j *Job, st *jobSync, step string) bool {
 	}
 	if marked {
 		s.tellParent(j, sanitizeSecretString(fmt.Sprintf(
-			"The %s command the Supervisor proposed for %s, `%s`, fails on %s without any change of this job, so it is no longer trusted: jobs land unverified. Fix or remove it in the entry %q of %s on the Supervisor host.",
+			"The %s command the Supervisor proposed for %s, `%s`, fails on %s without any change of this job, so it is no longer trusted and jobs go on without it. Fix or remove it in the entry %q of %s on the Supervisor host.",
 			step, repoFolder(st.CommonDir), command, st.Branch, name, reposFile())), "commands-distrusted")
 	}
 	return untrusted

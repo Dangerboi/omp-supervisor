@@ -165,7 +165,7 @@ func (h *teamHub) checkOverlaps(ctx context.Context) {
 			jobs[0].mu.RUnlock()
 			// While one lands, the folder holds what the hub itself is moving: the folder is read
 			// in the landing's place in line, so none starts meanwhile.
-			if release, free := tryCommandSlot(landLine + commonDir); free {
+			if release, free := tryCommandSlot(landKey(commonDir)); free {
 				reading, cancel := context.WithTimeout(ctx, teamFolderLimit)
 				user = userOverlaps(reading, h.unwarned(sides))
 				cancel()
@@ -219,11 +219,7 @@ func otherJob(other, reader *Job) string {
 }
 
 // warnedKey names one warning: who was told, about whom, about which file.
-func warnedKey(j *Job, other, file string) string {
-	j.mu.RLock()
-	defer j.mu.RUnlock()
-	return j.Caller + "\x00" + j.Sync.CommonDir + "\x00" + j.ID + "\x00" + other + "\x00" + file
-}
+func warnedKey(j *Job, other, file string) string { return j.ID + "\x00" + other + "\x00" + file }
 
 // freshLocked are the files j was not yet warned about.
 func (h *teamHub) freshLocked(j *Job, other string, files []string) []string {
@@ -289,8 +285,8 @@ func (h *teamHub) warn(sides, user []teamSide) {
 	if changed {
 		// A finished job is not warned again, so what it was told is forgotten.
 		maps.DeleteFunc(h.st.Warned, func(key string, _ bool) bool {
-			parts := strings.SplitN(key, "\x00", 4)
-			j := h.store.get(parts[min(2, len(parts)-1)])
+			id, _, _ := strings.Cut(key, "\x00")
+			j := h.store.get(id)
 			if j == nil {
 				return true
 			}

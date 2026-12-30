@@ -392,20 +392,7 @@ func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*
 			cfg.MaxNewMB = *keys.maxNewMB
 		}
 	}
-	cfg.Setup, cfg.Check = platformCommand(setup, platform), platformCommand(check, platform)
-	// A proposal that failed on the unchanged branch is run no more, its setup neither.
-	if private.untrusted(platform, "check", cfg.Check) {
-		cfg.Check = ""
-		if private.wrote(platform, "setup", cfg.Setup) {
-			cfg.Setup = ""
-		}
-	}
-	if private.untrusted(platform, "setup", cfg.Setup) {
-		cfg.Setup = ""
-		if private.wrote(platform, "check", cfg.Check) {
-			cfg.Check = ""
-		}
-	}
+	cfg.Setup, cfg.Check = private.trusted(platform, platformCommand(setup, platform), platformCommand(check, platform))
 	return cfg, nil
 }
 

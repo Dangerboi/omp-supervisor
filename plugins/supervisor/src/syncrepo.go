@@ -856,3 +856,29 @@ func dropSnapshot(ctx context.Context, root, jobID string) error {
 	}
 	return runGit(ctx, root, nil, strings.NewReader(refs+"\n"), nil, "update-ref", "--stdin")
 }
+
+// pathsIn returns those of paths that tree holds.
+func pathsIn(ctx context.Context, root, tree string, paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	// The names are matched here: as arguments, many of them would pass the command line's limit.
+	out, err := gitOutput(ctx, root, nil, "ls-tree", "-r", "-z", "--name-only", "--full-tree", tree)
+	if err != nil {
+		return nil, err
+	}
+	held := map[string]bool{}
+	for _, path := range splitNUL(out) {
+		held[path] = true
+	}
+	return slices.DeleteFunc(slices.Clone(paths), func(path string) bool { return !held[path] }), nil
+}
+
+func namedPaths(paths []string) string {
+	named := paths[:min(len(paths), maxNamedWarnings)]
+	text := strings.Join(named, ", ")
+	if more := len(paths) - len(named); more > 0 {
+		text += fmt.Sprintf(" and %d more", more)
+	}
+	return text
+}

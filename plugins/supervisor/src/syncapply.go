@@ -176,6 +176,12 @@ func (j *Job) noSession() string {
 	return landSessionEnded
 }
 
+// landingOverLocked reports a landing that was canceled, or whose job has nothing to land any more.
+func (j *Job) landingOverLocked(ctx context.Context) bool {
+	st := j.Sync
+	return ctx.Err() != nil || st.Landing.cancelAsked || j.Status != "running" || st.Pending == nil || st.Pending.Status != "done"
+}
+
 // applyStop says why nothing may be written any more, "" when it may. It is asked right before the
 // write.
 func (j *Job) applyStop(ctx context.Context) string {
@@ -183,7 +189,7 @@ func (j *Job) applyStop(ctx context.Context) string {
 	defer j.mu.RUnlock()
 	st := j.Sync
 	switch {
-	case ctx.Err() != nil || st.Landing.cancelAsked || j.Status != "running" || st.Pending == nil || st.Pending.Status != "done":
+	case j.landingOverLocked(ctx):
 		return landCanceledBy
 	case st.Attached && st.gone:
 		return landSessionEnded

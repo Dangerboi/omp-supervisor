@@ -113,8 +113,11 @@ func landWait(format string, args ...any) landOutcome {
 
 func landDir() string { return filepath.Join(syncDataDir(), "landing") }
 
+// landKey names a repository's landing line: whoever holds its one slot has the folder to itself.
+func landKey(commonDir string) string { return landLine + commonDir }
+
 func landLineOf(commonDir string) func(context.Context) (func(), error) {
-	return reserveCommandSlot(landLine+commonDir, 1)
+	return reserveCommandSlot(landKey(commonDir), 1)
 }
 
 // startLandingLocked takes a collected job into landing. The returned func lands it and ends the job.
@@ -254,9 +257,7 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		return landWait("the result holds conflict markers in %s", namedPaths(marked))
 	}
 
-	if private.untrusted(st.Platform, "check", st.Check) || private.untrusted(st.Platform, "setup", st.Setup) {
-		st.Check = ""
-	}
+	st.Setup, st.Check = private.trusted(st.Platform, st.Setup, st.Check)
 	// What no one decided about, of an earlier repair's markerless conflicts.
 	untouched, err := s.pruneUndecided(ctx, j, root, l.FrameResult)
 	if err != nil {
@@ -369,7 +370,6 @@ func (s *JobStore) landOnBranch(ctx context.Context, j *Job, st *jobSync, t *tar
 		failed, distrusted := s.checkLanding(ctx, j, st, root, t.Tip, tree, combined)
 		dropCheckRef(ctx, root, j.ID)
 		if distrusted {
-			st.Check = ""
 			return landOutcome{}, true
 		}
 		if failed != nil {
@@ -406,7 +406,6 @@ func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync,
 		if err != nil {
 			return landWait("the conflict could not be read: %v", err)
 		}
-		f.folder = true
 		return repairable(f)
 	}
 	paths := make([]string, len(conflicts))
@@ -433,10 +432,7 @@ func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync,
 
 func (s *JobStore) setLanding(j *Job, state string) {
 	j.mu.Lock()
-	// A proposal job sends a commit to check too, and never lands.
-	if j.Sync.Landing != nil {
-		j.Sync.Landing.State = state
-	}
+	j.Sync.Landing.State = state
 	j.mu.Unlock()
 	s.save(j)
 }
@@ -446,7 +442,7 @@ func (s *JobStore) moveLanding(ctx context.Context, j *Job, t *target, commit st
 	j.mu.Lock()
 	st := j.Sync
 	l := st.Landing
-	if ctx.Err() != nil || j.Status != "running" || st.Pending == nil || st.Pending.Status != "done" {
+	if j.landingOverLocked(ctx) {
 		j.mu.Unlock()
 		return landWait("%s", landCanceledBy), false
 	}
