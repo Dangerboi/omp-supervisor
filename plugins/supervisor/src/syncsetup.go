@@ -52,6 +52,27 @@ func acquireCommandSlot(ctx context.Context, host string, limit int) (release fu
 	return reserveCommandSlot(host, limit)(ctx)
 }
 
+// tryCommandSlot takes the one place of a queue when nothing runs or waits in it.
+func tryCommandSlot(host string) (release func(), free bool) {
+	commandQueues.Lock()
+	defer commandQueues.Unlock()
+	q := commandQueues.hosts[host]
+	if q == nil {
+		q = &commandQueue{limit: 1}
+		commandQueues.hosts[host] = q
+	}
+	if q.running > 0 || len(q.waiting) > 0 {
+		return nil, false
+	}
+	q.running++
+	return func() {
+		commandQueues.Lock()
+		defer commandQueues.Unlock()
+		q.running--
+		q.grantLocked()
+	}, true
+}
+
 // reserveCommandSlot takes a place in line at once; the returned func waits for its turn and must be
 // called.
 func reserveCommandSlot(host string, limit int) func(context.Context) (func(), error) {

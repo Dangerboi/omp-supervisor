@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -537,5 +538,27 @@ func TestPolicyAllowsSubagentActionsOneByOne(t *testing.T) {
 	}
 	if !knownOp("subagents") || !knownOp("subagents:cancel") || knownOp("subagents:kill") || knownOp("status:list") {
 		t.Error("policy validation knows the wrong subagents ops")
+	}
+}
+
+func TestTheTeamToolNameIsHandledOnlyWithSync(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		sync       bool
+		cap, asked []string
+		granted    []string
+	}{
+		{"plain job naming its own tool", false, nil, []string{"read", "team"}, []string{"read", "team"}},
+		{"plain job with only that tool", false, nil, []string{"team"}, []string{"team"}},
+		{"plain job under a cap written for synced ones", false, []string{"read", "team"}, nil, []string{"read"}},
+		{"synced job", true, nil, []string{"read", "team"}, []string{"read"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			policy := &accessPolicy{}
+			grant, err := policy.authorize(launchCheck{Machine: "m", Policy: &machinePolicy{Tools: c.cap}, Tools: c.asked, Sync: c.sync})
+			if err != nil || !slices.Equal(grant.Tools, c.granted) {
+				t.Fatalf("granted %v, %v", grant.Tools, err)
+			}
+		})
 	}
 }

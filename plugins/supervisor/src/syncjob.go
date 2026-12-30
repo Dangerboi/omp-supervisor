@@ -163,6 +163,9 @@ type jobSync struct {
 	Notice hostNote `json:"notice"`
 	// Mail holds the job's messages for a parent session that is not registered.
 	Mail []string `json:"team_mail,omitempty"`
+	// MailBytes is what the job's agent wrote of them, MailLeftOut how many did not fit.
+	MailBytes   int `json:"team_mail_bytes,omitempty"`
+	MailLeftOut int `json:"team_mail_left_out,omitempty"`
 	// NoTeam is set when a tool cap of the access policy leaves the job without the team tool.
 	NoTeam bool `json:"no_team,omitempty"`
 	// CollectedLate marks work that came back after the job's end was reported.
@@ -361,8 +364,8 @@ func (j *Job) syncViewLocked() map[string]any {
 	if st.Extras > 0 {
 		view["extras"] = st.Extras
 	}
-	if len(st.Mail) > 0 {
-		view["messages"] = slices.Clone(st.Mail)
+	if n := len(st.Mail) + st.MailLeftOut; n > 0 {
+		view["message_count"] = n
 	}
 	if st.Unstarted {
 		view["unstarted"] = true

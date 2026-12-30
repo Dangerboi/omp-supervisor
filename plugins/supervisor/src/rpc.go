@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -55,6 +56,10 @@ type rpcChild struct {
 	// teamOpened says team messages may be sent; calls are the open host tool calls.
 	teamOpened bool
 	calls      map[string]context.CancelFunc
+	// aside says the turn answers a message that was not from the parent; asideBase is the report
+	// from before it.
+	aside     bool
+	asideBase string
 }
 
 func (c *rpcChild) signalTerminal() {
@@ -331,6 +336,9 @@ var (
 	rpcPollInterval = 500 * time.Millisecond
 )
 
+// errAckTimeout marks a command that was written and not answered in time.
+var errAckTimeout = errors.New("timed out waiting for")
+
 func startRPCChild(store *JobStore, job *Job, stdin io.WriteCloser, stdout io.ReadCloser, logFile *os.File, prompt string) *rpcChild {
 	if job.captureDone == nil {
 		job.captureDone = make(chan struct{})
@@ -464,7 +472,7 @@ func (c *rpcChild) command(cmd map[string]any, timeout time.Duration, initialPro
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
-		return rpcFrame{}, fmt.Errorf("timed out waiting for %v response", cmd["type"])
+		return rpcFrame{}, fmt.Errorf("%w %v response", errAckTimeout, cmd["type"])
 	}
 }
 
@@ -860,6 +868,9 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 		var message rpcMessage
 		if json.Unmarshal(frame.Message, &message) == nil {
 			c.noteOutcome(message)
+			if frame.Type == "message_end" && message.Role == "user" {
+				c.noteAsked(message)
+			}
 		}
 		c.noteReport(assistantTextFromMessage(frame.Message))
 		if frame.Type == "message_end" && bytes.Contains(frame.Message, []byte(teamHeader)) {
@@ -888,7 +899,10 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 					break
 				}
 			}
-			c.noteReport(lastAssistantText(frame.Messages))
+			// After a message that asked nothing of the task, the last text may be the task's own.
+			if !c.answeringAside() {
+				c.noteReport(lastAssistantText(frame.Messages))
+			}
 		}
 		if frame.IsTerminal == nil || *frame.IsTerminal {
 			c.noteTurn(false)
@@ -1268,6 +1282,7 @@ func (c *rpcChild) noteReport(text string) {
 	if text == "" {
 		return
 	}
+	text = c.reportWith(text)
 	c.job.mu.Lock()
 	if !c.job.reportPinned {
 		c.job.Report = text

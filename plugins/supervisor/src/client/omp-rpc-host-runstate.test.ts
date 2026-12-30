@@ -335,3 +335,16 @@ test("a cost refusal and a move of the session are recorded", async () => {
 	await until("the move", () => host.record()?.forked);
 	expect(await host.op({ op: "job_state" })).toMatchObject({ state: "finished", code: "cost_cap", forked: "session-persistence warning" });
 });
+
+test("the record keeps the task's report while a team message is answered, and takes a parent's", async () => {
+	const host = newHost();
+	const run = host.launch();
+	await host.started();
+	const user = (text: string) => ({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
+	const turn = (...frames: unknown[]) => run.send({ type: "emit", frames: [{ type: "agent_start" }, ...frames, { type: "agent_end", messages: [] }] });
+	turn(message("done"), user("[Team message tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"), message("Noted."));
+	await until("the finished turn", () => host.record()?.finished);
+	expect(host.record().report).toBe("done");
+	turn(user("[Team message tm_2 from the session that started you, sent while you could not take it.]\nalso this"), message("done too"));
+	await until("the next turn", () => host.record()?.report === "done too");
+});

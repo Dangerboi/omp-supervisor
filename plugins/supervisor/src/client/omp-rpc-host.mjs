@@ -2238,16 +2238,21 @@ export function runState(jobId, home = os.homedir()) {
     };
     return { state: record.finished ? "finished" : alive() ? "running" : "stopped", launch_id, session_id, report, stop_reason, error, code, forked, exit_code };
 }
+const TEAM_ASIDE = /^\[Team message \S+ from (?!the session that started you)/;
 function assistantText(message) {
     return messageText(message.content).slice(0, WATCH_TEXT_LIMIT);
 }
 // Follows omp's frames as they pass and keeps the session id and the last finished turn in the record.
 function frameWatcher(record, save, stopping, finished) {
-    let parts = [], size = 0, skipping = false, endChunk = "", report = "", stopReason = "", failure = "";
+    let parts = [], size = 0, skipping = false, endChunk = "", report = "", stopReason = "", failure = "", aside = false;
     const note = message => {
+        // What is said after a message of another job or of the hub is not the task's report.
+        if (message?.role === "user")
+            aside = TEAM_ASIDE.test(messageText(message.content));
         if (message?.role !== "assistant")
             return;
-        report = assistantText(message) || report;
+        if (!aside)
+            report = assistantText(message) || report;
         stopReason = message.stopReason || "";
         failure = stopReason === "error" || stopReason === "aborted"
             ? String(message.errorMessage || `Inference ended with ${stopReason}`).slice(0, WATCH_TEXT_LIMIT) : "";

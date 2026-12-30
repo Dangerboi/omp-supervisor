@@ -337,7 +337,10 @@ func (s *JobStore) finishFromRecordLocked(j *Job, state hostRun) {
 			j.Report = sanitizeSecretString(state.Error)
 		}
 	case state.Report != "" && !j.reportPinned:
-		j.Report = sanitizeSecretString(state.Report)
+		// The hub may already hold the report with an answer to a message below it.
+		if report := sanitizeSecretString(state.Report); !strings.HasPrefix(j.Report, report+"\n\n"+teamAsideLine) {
+			j.Report = report
+		}
 	}
 	s.endSyncLocked(j, end)
 }

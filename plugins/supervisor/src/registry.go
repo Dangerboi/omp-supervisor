@@ -577,8 +577,12 @@ func (r *AgentRegistry) enqueueEvent(id, text, mode, from string, source *Prompt
 }
 
 func (r *AgentRegistry) enqueueEventWithReply(id, text, mode, from string, source *PromptSource, eventID string, replyRequested bool) (delivery *Delivery, duplicate bool, err error) {
-	if len(text) > maxDeliveryTextBytes {
-		return nil, false, fmt.Errorf("text is %d bytes; limit is %d", len(text), maxDeliveryTextBytes)
+	return r.enqueueSized(maxDeliveryTextBytes, id, text, mode, from, source, eventID, replyRequested)
+}
+
+func (r *AgentRegistry) enqueueSized(limit int, id, text, mode, from string, source *PromptSource, eventID string, replyRequested bool) (delivery *Delivery, duplicate bool, err error) {
+	if len(text) > limit {
+		return nil, false, fmt.Errorf("text is %d bytes; limit is %d", len(text), limit)
 	}
 	r.mu.Lock()
 	ag, ok := r.agents[id]

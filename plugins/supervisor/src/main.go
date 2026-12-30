@@ -2520,6 +2520,11 @@ func handleResult(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 		"files_changed": job.FilesChanged,
 	}
 	job.addExecutionMetadataLocked(respData)
+	if view, ok := respData["sync"].(map[string]any); ok {
+		if mail := job.mailLocked(); mail != nil {
+			view["messages"] = mail
+		}
+	}
 	job.mu.RUnlock()
 	view := viewFor(callerFrom(ctx))
 	view.show(respData)

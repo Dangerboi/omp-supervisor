@@ -29,12 +29,22 @@ const (
 	teamKeptPerReceiver = 20
 	teamLimitWindow     = 10 * time.Minute
 	teamReportChars     = 8000
-	teamHeader          = "[Team message "
-	teamNoToolWarning   = "this host's omp has no RPC host tools, so the job has no team tool and cannot message anyone"
+	// teamQueuedBytes allows for the header and the quoting the hub adds to what a sender wrote,
+	// which is what the size limit is on.
+	teamQueuedBytes = 4*maxDeliveryTextBytes + 1024
+	// teamAsideChars bounds what an answer to a message adds to a report.
+	teamAsideChars    = 500
+	teamHeader        = "[Team message "
+	teamNoToolWarning = "this host's omp has no RPC host tools, so the job has no team tool and cannot message anyone"
 )
 
 // teamSecond is what one second of wait_seconds lasts.
 var teamSecond = time.Second
+
+// teamAckTimeout bounds the wait for omp to say it took a message.
+var teamAckTimeout = rpcAckTimeout
+
+const teamAsideLine = "--- added while answering a message that was not from the parent ---"
 
 const teamToolDescription = `Talk to the session that started you (to: "parent") and to the other jobs it started. ` +
 	`list shows who that is. send delivers a message and does not wait. ask waits for an answer (wait_seconds, 120 by default, 600 at most). ` +
@@ -110,14 +120,12 @@ type teamHub struct {
 	store *JobStore
 	path  string
 
-	mu      sync.Mutex
-	st      teamState
-	sentOn  map[string]*rpcChild
-	pumping map[string]bool
-	again   map[string]bool
-	waiters map[string]chan string
-	// watched are the parent's questions whose reply a task waits for.
-	watched  map[string]bool
+	mu       sync.Mutex
+	st       teamState
+	sentOn   map[string]*rpcChild
+	pumping  map[string]bool
+	again    map[string]bool
+	waiters  map[string]chan string
 	watching bool
 	// launchers is what each host's launcher was last seen to offer.
 	launchers map[string]launcherKnows
@@ -130,7 +138,7 @@ func (s *JobStore) teamHub() *teamHub {
 		h := &teamHub{
 			store: s, path: filepath.Join(s.dataDir, "team", "state.json"),
 			sentOn: map[string]*rpcChild{}, pumping: map[string]bool{}, again: map[string]bool{},
-			waiters: map[string]chan string{}, watched: map[string]bool{}, ended: make(chan struct{}, 1), launchers: map[string]launcherKnows{},
+			waiters: map[string]chan string{}, ended: make(chan struct{}, 1), launchers: map[string]launcherKnows{},
 		}
 		data, err := os.ReadFile(h.path)
 		if err == nil {
@@ -349,6 +357,68 @@ func (s *JobStore) parentAgent(j *Job) *Agent {
 	return ag
 }
 
+const teamFromParent = " from the session that started you"
+
+// teamAside reports a message the hub sent that asks nothing of the job's task: from a sibling, or of
+// the hub's own.
+func teamAside(text string) bool {
+	rest, ok := strings.CutPrefix(text, teamHeader)
+	id, from, _ := strings.Cut(rest, " ")
+	return ok && id != "" && !strings.HasPrefix(" "+from, teamFromParent)
+}
+
+// noteAsked records what the turn now answers: what it says after such a message goes below the
+// report, never over it.
+func (c *rpcChild) noteAsked(message rpcMessage) {
+	aside := teamAside(userText(message.Content))
+	c.job.mu.RLock()
+	report := c.job.Report
+	c.job.mu.RUnlock()
+	c.mu.Lock()
+	c.aside, c.asideBase = aside, report
+	c.mu.Unlock()
+}
+
+// reportWith is the report once the turn said text.
+func (c *rpcChild) reportWith(text string) string {
+	c.mu.Lock()
+	aside, base := c.aside, c.asideBase
+	c.mu.Unlock()
+	if !aside {
+		return text
+	}
+	short, cut := headCut(text, teamAsideChars)
+	if cut {
+		short += " [cut]"
+	}
+	if base != "" {
+		base += "\n\n"
+	}
+	return base + teamAsideLine + "\n" + short
+}
+
+func (c *rpcChild) answeringAside() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.aside
+}
+
+func userText(content json.RawMessage) string {
+	var text string
+	if json.Unmarshal(content, &text) == nil {
+		return text
+	}
+	var blocks []rpcContent
+	if json.Unmarshal(content, &blocks) != nil {
+		return ""
+	}
+	parts := make([]string, len(blocks))
+	for i, block := range blocks {
+		parts[i] = block.Text
+	}
+	return strings.Join(parts, "\n")
+}
+
 func teamSource(from teamPeer) *PromptSource {
 	return &PromptSource{Kind: "agent", From: "job " + from.job.ID, Name: from.name, Route: "omp"}
 }
@@ -367,6 +437,7 @@ func (c *rpcChild) teamRegister() {
 	}
 	log.Printf("job %s: set_host_tools: %v", c.job.ID, err)
 	c.job.mu.Lock()
+	c.job.Sync.NoTeam = true
 	before := len(c.job.Sync.Warnings)
 	c.job.Sync.addWarningsLocked("", teamNoToolWarning)
 	added := len(c.job.Sync.Warnings) != before
@@ -461,16 +532,7 @@ func (c *rpcChild) teamSeen(message json.RawMessage) {
 		return
 	}
 	found := map[string]bool{}
-	var text string
-	if json.Unmarshal(msg.Content, &text) == nil {
-		teamMessageIDs(text, found)
-	}
-	var blocks []rpcContent
-	if json.Unmarshal(msg.Content, &blocks) == nil {
-		for _, block := range blocks {
-			teamMessageIDs(block.Text, found)
-		}
-	}
+	teamMessageIDs(userText(msg.Content), found)
 	if len(found) == 0 {
 		return
 	}
@@ -512,14 +574,18 @@ func (h *teamHub) pump(jobID string) {
 				h.mu.Unlock()
 				command := child.promptCommand(next.Text, nil)
 				command["streamingBehavior"] = "followUp"
-				_, err := child.command(command, rpcAckTimeout, false)
+				_, err := child.command(command, teamAckTimeout, false)
 				h.mu.Lock()
-				if sent = err == nil; sent {
+				// Written but not yet acknowledged, it is on this omp's input, so it is not sent to this
+				// omp again: the next one is asked what it holds.
+				if sent = err == nil || errors.Is(err, errAckTimeout); sent {
 					h.sentOn[next.ID] = child
+				}
+				if err == nil {
 					next.Acked = true
 					h.saveLocked()
 				} else {
-					log.Printf("job %s: team message %s was not taken: %v", jobID, next.ID, err)
+					log.Printf("job %s: team message %s was not acknowledged: %v", jobID, next.ID, err)
 				}
 			}
 		}
@@ -555,18 +621,19 @@ func (h *teamHub) waitingLocked(jobID string) int {
 	return n
 }
 
-// noticeLocked queues what the hub has to tell a job.
-func (h *teamHub) noticeLocked(jobID, format string, args ...any) {
+// noticeLocked queues what the hub has to tell a job, and reports whether it did.
+func (h *teamHub) noticeLocked(jobID, format string, args ...any) bool {
 	j := h.store.get(jobID)
 	if j == nil {
-		return
+		return false
 	}
 	if standing, _ := j.teamStanding(); standing == "finished" || standing == "deaf" || h.waitingLocked(jobID) >= teamKeptPerReceiver {
-		return
+		return false
 	}
 	id := teamID("tm_")
 	text := teamHeader + id + " from the Supervisor hub. Not written by the user or by an agent.]\n" + fmt.Sprintf(format, args...)
 	h.st.Messages = append(h.st.Messages, &teamMessage{ID: id, To: jobID, Text: text})
+	return true
 }
 
 // teamEnded settles what was open with a job that takes no more input.
@@ -580,16 +647,7 @@ func (s *JobStore) teamEnded(j *Job) {
 	}
 	id := j.ID
 	unread := map[string]int{}
-	before := len(h.st.Messages) + len(h.st.Questions) + len(h.st.Sent) + len(h.st.Asked) + len(h.st.Warned)
-	delete(h.st.Sent, id)
-	delete(h.st.Asked, id)
-	maps.DeleteFunc(h.st.Warned, func(key string, _ bool) bool { return strings.Contains(key, "\x00"+id+"\x00") })
-	asked := map[string]bool{}
-	for _, q := range h.st.Questions {
-		if q.From == id {
-			asked[q.ID] = true
-		}
-	}
+	before := len(h.st.Messages)
 	var missed []string
 	h.st.Messages = slices.DeleteFunc(h.st.Messages, func(m *teamMessage) bool {
 		if m.To == id {
@@ -603,24 +661,9 @@ func (s *JobStore) teamEnded(j *Job) {
 			}
 			return true
 		}
-		return asked[m.Question]
+		return false
 	})
 	var touched []string
-	h.st.Questions = slices.DeleteFunc(h.st.Questions, func(q *teamQuestion) bool {
-		switch {
-		case q.From == id:
-			return true
-		case q.To != id:
-			return false
-		}
-		if ch := h.waiters[q.ID]; ch != nil {
-			// The asker's own wait sees the end and tells it.
-			return false
-		}
-		h.noticeLocked(q.From, "%s finished without answering your question %s.", peer.label(), q.ID)
-		touched = append(touched, q.From)
-		return true
-	})
 	if len(missed) > 0 {
 		j.mu.Lock()
 		j.Sync.addWarningsLocked("", missed...)
@@ -631,7 +674,7 @@ func (s *JobStore) teamEnded(j *Job) {
 		h.noticeLocked(from, "%s finished before it read %d of your messages.", peer.label(), n)
 		touched = append(touched, from)
 	}
-	if before != len(h.st.Messages)+len(h.st.Questions)+len(h.st.Sent)+len(h.st.Asked)+len(h.st.Warned) {
+	if before != len(h.st.Messages) {
 		h.saveLocked()
 	}
 	for _, to := range touched {
@@ -722,6 +765,8 @@ func takeLocked(used *map[string][]time.Time, jobID, what string, limit int) (te
 	if *used == nil {
 		*used = map[string][]time.Time{}
 	}
+	// What is older than the window counts for nothing, so a job that is gone leaves nothing behind.
+	maps.DeleteFunc(*used, func(_ string, at []time.Time) bool { return len(at) == 0 || now.Sub(at[len(at)-1]) >= teamLimitWindow })
 	recent := slices.DeleteFunc((*used)[jobID], func(at time.Time) bool { return now.Sub(at) >= teamLimitWindow })
 	if len(recent) >= limit {
 		(*used)[jobID] = recent
@@ -826,6 +871,13 @@ func (c *rpcChild) serveTeam(ctx context.Context, frame rpcFrame) teamReply {
 	return reply
 }
 
+// canBeAsked reports a job that has the tool to answer with, or has not started to say otherwise.
+func (j *Job) canBeAsked() bool {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return j.teamToolLocked()
+}
+
 func (s *JobStore) teamList(sender *Job) teamReply {
 	var out strings.Builder
 	if s.parentAgent(sender) != nil {
@@ -848,6 +900,9 @@ func (s *JobStore) teamList(sender *Job) teamReply {
 			state = "running (" + phase + "); a message is kept until it works"
 		case "deaf":
 			state = "running; it takes no messages"
+		}
+		if (standing == "live" || standing == "kept") && !peer.job.canBeAsked() {
+			state += "; it has no team tool and cannot be asked"
 		}
 		fmt.Fprintf(&out, "- %s %q: %s\n", peer.job.ID, peer.name, state)
 	}
@@ -910,7 +965,7 @@ func (s *JobStore) teamSend(sender *Job, args teamArgs) teamReply {
 			return refused
 		}
 		id := teamID("tm_")
-		return s.teamToParent(from, id, teamCompose(id, from, "", args.Message))
+		return s.teamToParent(from, id, teamCompose(id, from, "", args.Message), len(args.Message))
 	}
 	peer, err := s.teamTarget(sender, args.To)
 	if err != nil {
@@ -946,30 +1001,66 @@ func (s *JobStore) teamSend(sender *Job, args teamArgs) teamReply {
 }
 
 // teamToParent queues a message for the session that started the job, or keeps it with the job.
-func (s *JobStore) teamToParent(from teamPeer, id, text string) teamReply {
+// written is how much of it the sender wrote.
+func (s *JobStore) teamToParent(from teamPeer, id, text string, written int) teamReply {
+	why := "the parent session is not registered"
 	if ag := s.parentAgent(from.job); ag != nil {
 		mode := "follow_up"
 		if slices.Contains(ag.Capabilities, "aside") {
 			mode = "aside"
 		}
-		_, _, err := globalAgents.enqueueEvent(ag.ID, text, mode, "job "+from.job.ID, teamSource(from), id)
+		_, _, err := globalAgents.enqueueSized(teamQueuedBytes, ag.ID, text, mode, "job "+from.job.ID, teamSource(from), id, false)
 		if err == nil {
 			return teamText("sent to the parent session.")
 		}
+		why = fmt.Sprintf("the parent session's queue did not take it (%v)", err)
 		log.Printf("job %s: team message for the parent session was not queued: %v", from.job.ID, err)
 	}
-	if !s.keepForParent(from.job, text) {
-		return teamRefuse("not sent: %d messages for the parent session are already kept with this job", teamKeptPerReceiver)
+	if err := s.keepForParent(from.job, text, written); err != nil {
+		return teamRefuse("not sent: %s, and %v", why, err)
 	}
-	return teamText("the parent session is not registered; the message is kept with your job and shown with its result.")
+	return teamText("%s; the message is kept with your job and shown with its result.", why)
 }
 
-func (s *JobStore) keepForParent(j *Job, text string) bool {
+// keepForParent keeps a message with the job, of what its agent wrote no more in total than one
+// message may hold. What does not fit is counted, so the result can say so.
+func (s *JobStore) keepForParent(j *Job, text string, written int) error {
 	j.mu.Lock()
-	full := j.Sync == nil || len(j.Sync.Mail) >= teamKeptPerReceiver
-	if !full {
-		j.Sync.Mail = append(j.Sync.Mail, text)
+	st := j.Sync
+	if st == nil {
+		j.mu.Unlock()
+		return errors.New("this job keeps no messages")
 	}
+	if len(st.Mail) >= teamKeptPerReceiver || st.MailBytes+written > maxDeliveryTextBytes {
+		st.MailLeftOut++
+		j.mu.Unlock()
+		s.save(j)
+		return fmt.Errorf("it cannot be kept: a job keeps at most %d messages of %d bytes in total for the parent session", teamKeptPerReceiver, maxDeliveryTextBytes)
+	}
+	st.Mail = append(st.Mail, text)
+	st.MailBytes += written
 	j.mu.Unlock()
-	return !full && s.save(j) == nil
+	if err := s.save(j); err != nil {
+		j.mu.Lock()
+		if i := slices.Index(st.Mail, text); i >= 0 {
+			st.Mail = slices.Delete(st.Mail, i, i+1)
+			st.MailBytes -= written
+		}
+		j.mu.Unlock()
+		return fmt.Errorf("it could not be saved: %w", err)
+	}
+	return nil
+}
+
+// mailLocked is what the job's result shows of its messages for the parent session. j.mu is held.
+func (j *Job) mailLocked() []string {
+	st := j.Sync
+	if st == nil || len(st.Mail) == 0 && st.MailLeftOut == 0 {
+		return nil
+	}
+	mail := slices.Clone(st.Mail)
+	if st.MailLeftOut > 0 {
+		mail = append(mail, fmt.Sprintf("(%d more messages of the job were left out: it keeps %d bytes in total for this session.)", st.MailLeftOut, maxDeliveryTextBytes))
+	}
+	return mail
 }

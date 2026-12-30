@@ -259,20 +259,21 @@ A synced job can message the session that started it and the other jobs that ses
 | Call | What happens |
 | --- | --- |
 | `{"op": "list"}` | The parent and the jobs, with their state. |
-| `{"op": "send", "to": "parent", "message": "..."}` | Queued for your session as an aside, or as a follow-up where the session takes no asides. If your session is not registered, the message stays with the job and `result` shows it as `sync.messages`. |
+| `{"op": "send", "to": "parent", "message": "..."}` | Queued for your session as an aside, or as a follow-up where the session takes no asides. If your session is not registered, or its queue does not take the message, it stays with the job: `result` shows it as `sync.messages`, and `status` only `sync.message_count`. A job keeps at most 20 such messages with 32 KiB of text in total and counts the rest. |
 | `{"op": "send", "to": "<job id or name>", "message": "..."}` | Sent as a follow-up. For a job that is still preparing, in setup, reconnecting or paused it is kept, also across a hub restart, and delivered when the job works. |
-| `{"op": "ask", "to": "...", "message": "...", "wait_seconds": 60}` | Waits for the answer, 120 seconds by default and 600 at most. A question that would close a ring of jobs waiting for each other is refused. |
+| `{"op": "ask", "to": "...", "message": "...", "wait_seconds": 60}` | Waits for the answer, 120 seconds by default and 600 at most. A question that would close a ring of jobs waiting for each other is refused, as is one to a job without the tool: a job without `sync`, one a tool cap leaves without `team`, or one whose host has no host tools. |
 | `{"op": "answer", "question": "q_...", "message": "..."}` | The reply to a question. Your session answers a job's question with its normal reply. An answer that comes after the limit arrives as a message. |
 
 - Every message starts with a line that names the sender and says that an agent wrote it, not you. The sender's text is quoted line by line below, so it cannot imitate that line.
 - A job that has finished is not woken by a sibling, which gets its status, report and branch instead. Only you can wake it, with `steer`.
-- A question ends when it is answered, when its limit passes, or when the job asked finishes (the asker is told, with the result). If the asker is cancelled it is dropped. If the asker's connection drops or the hub restarts, the answer arrives as a message.
-- A job may send 30 messages and ask 10 questions in 10 minutes (`SUPERVISOR_TEAM_LIMIT`, `messages/questions`). A receiver holds at most 20 messages that it has not read. A message is at most 32 KiB.
+- A question ends when it is answered, when its limit passes, or when the job asked finishes (the asker is told, with the result, also when it has stopped waiting). If the asker is cancelled it is dropped. If the asker's connection drops or the hub restarts, the answer arrives as a message.
+- A job may send 30 messages and ask 10 questions in 10 minutes (`SUPERVISOR_TEAM_LIMIT`, `messages/questions`). A receiver holds at most 20 messages that it has not read. A message is at most 32 KiB of your text; the line and quoting the hub adds come on top.
 - A continued job stays in the same family: its old id and name reach the new one.
+- A message never replaces a job's report. What the agent says after a message of another job or of the hub is added below the report, under a line of its own and cut to 500 characters. What it says after a message of yours is its report.
 
 **Messages from you to a job that cannot take them yet.** `steer` on a synced job that is preparing, in setup, waiting for a host or reconnecting answers `kept: true`. The message is delivered once, after the job's first prompt and in order with other kept messages, also across a hub restart. If the job ends first, its `sync.warnings` say that it was not delivered. While the job's work is collected or landed, `steer` is refused.
 
-**Edits to the same files.** While two or more synced jobs of one caller work on one repo, whichever session started them, the hub compares their changed files every minute, and with the uncommitted edits of the folder each was started from. Each side is told once per file, as a follow-up that interrupts nothing; a notice names the other job by title and id, and another session by its name. This lets no job list or message a job of another session. Nothing is blocked or landed by it.
+**Edits to the same files.** While two or more synced jobs of one caller work on one repo, whichever session started them, the hub compares their changed files every minute, and with the uncommitted edits of the folder each was started from. Nothing is compared while only one such job runs, nor the folder while a landing into the repo is under way. Each side is told once per file, as a follow-up that interrupts nothing; a notice names the other job by title and id, and another session by its name. This lets no job list or message a job of another session. Nothing is blocked or landed by it.
 
 #### Let the hub choose the host
 
@@ -352,7 +353,7 @@ These spawns always stay on this machine:
 
 An extension that handles `tool_call` after this plugin and blocks a `task` call, or replaces its input, does so after the moved spawns have started.
 
-A message to a moved subagent that is still preparing its checkout or running setup is refused; send it again once it works.
+A message to a moved subagent that is still preparing its checkout or running setup [is kept](#messages-between-jobs) and delivered once it works; do not send it again.
 
 ##### How the work comes back into the folder
 
@@ -528,7 +529,7 @@ If the connection drops or the hub restarts while the agent works, or a quota pa
 - **The agent finished in the meantime:** the job ends with that result.
 - **It did not:** the hub makes sure the old `omp` has stopped, then resumes the same session in the same checkout. The interrupted command may have half run. The agent is told to check that, and to message its interrupted subagents.
 
-The deadline and `cancel` work as before during this time. Messages are refused until the job is `working` again. After 3 resumes in a row without a finished step, the job ends as an error.
+The deadline and `cancel` work as before during this time. A message you send meanwhile [is kept](#messages-between-jobs) and delivered when the job is `working` again. After 3 resumes in a row without a finished step, the job ends as an error.
 
 Two cases cannot be resumed:
 

@@ -223,7 +223,7 @@ git fetch <sshHost>:<folder> HEAD:refs/heads/recovered
 - **The agent's `team` call is denied**: the host's `tools.approvalMode` asks before tools run. The hub answers every prompt with no, so set it to `yolo` there or launch with `yolo: true`.
 - **`not sent: a job may send ...`**: the sender reached its limit; the message says when it is free again. `SUPERVISOR_TEAM_LIMIT` sets it.
 - **`already has 20 messages waiting`**: the receiver has not read them, usually because it is reconnecting or paused.
-- **A message for you is not in your session**: your session was not registered when it was sent. Read `sync.messages` in the job's `result`.
+- **A message for you is not in your session**: your session was not registered, or its queue was full. Read `sync.messages` in the job's `result`.
 - **No warning about two jobs editing one file**: both must be synced jobs of one caller and repo that are working, and the host's launcher must be current (`/supervisor target add` updates it).
 
 ## Delivery is not proof of completed work

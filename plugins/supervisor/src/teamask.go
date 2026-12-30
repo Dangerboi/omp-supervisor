@@ -36,7 +36,9 @@ func (h *teamHub) questionLocked(id string) *teamQuestion {
 	return nil
 }
 
+// dropQuestionLocked forgets a question, and its message when that still waits.
 func (h *teamHub) dropQuestionLocked(id string) {
+	h.st.Messages = slices.DeleteFunc(h.st.Messages, func(m *teamMessage) bool { return m.Question == id })
 	h.st.Questions = slices.DeleteFunc(h.st.Questions, func(q *teamQuestion) bool { return q.ID == id })
 }
 
@@ -54,7 +56,7 @@ func (h *teamHub) ringLocked(from, to string) []string {
 		}
 		seen[at] = true
 		for _, q := range h.st.Questions {
-			if q.From == at && h.waiters[q.ID] != nil && q.To != "parent" {
+			if q.From == at && q.Answer == "" && h.waiters[q.ID] != nil && q.To != "parent" {
 				if rest := walk(q.To); rest != nil {
 					return append([]string{at}, rest...)
 				}
@@ -99,8 +101,9 @@ func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) team
 		switch standing, _ := peer.job.teamStanding(); standing {
 		case "finished":
 			return teamFinished(peer, teamWakeRule, caller)
-		case "deaf":
-			return teamRefuse("%s runs in print mode and takes no messages", peer.label())
+		}
+		if !peer.job.canBeAsked() {
+			return teamRefuse("not asked: %s has no team tool, so it cannot answer. Use send.", peer.label())
 		}
 		q.To, who = peer.job.ID, peer.label()
 	}
@@ -152,55 +155,19 @@ func (s *JobStore) teamAsk(ctx context.Context, sender *Job, args teamArgs) team
 		goSync(func() { h.pump(q.To) })
 	}
 
+	goSync(func() { h.follow(q.ID) })
+
 	limitReached := time.NewTimer(time.Duration(wait) * teamSecond)
 	defer limitReached.Stop()
-	tick := time.NewTicker(teamPoll)
-	defer tick.Stop()
-	for {
-		select {
-		case answer := <-answered:
-			return h.hand(q.ID, teamReply{text: answer})
-		case <-ctx.Done():
-			h.leave(q.ID)
-			return teamRefuse("canceled")
-		case <-limitReached.C:
-			h.leave(q.ID)
-			return teamRefuse("No answer within %s. A later answer arrives as a message.", seconds(wait))
-		case <-tick.C:
-		}
-		if parent != nil {
-			d := globalAgents.findDelivery(q.Agent, q.Delivery)
-			switch {
-			case d == nil:
-				h.forget(q.ID)
-				return teamRefuse("the parent session is gone, so it cannot answer")
-			case d.Status == "failed":
-				h.forget(q.ID)
-				return teamRefuse("the parent session could not answer: %s", sanitizeSecretString(d.Error))
-			case d.Status == "acked":
-				h.mu.Lock()
-				q.Answer = teamAnswerText(who, d.Result)
-				h.saveLocked()
-				h.mu.Unlock()
-				return h.hand(q.ID, teamReply{text: q.Answer})
-			}
-		} else if standing, _ := peer.job.teamStanding(); standing == "finished" {
-			// A synced job's work is still being collected; the result is told once it is there.
-			peer.job.mu.RLock()
-			final := peer.job.Status != "running"
-			peer.job.mu.RUnlock()
-			if !final {
-				continue
-			}
-			h.mu.Lock()
-			late := q.Answer
-			h.mu.Unlock()
-			if late != "" {
-				return h.hand(q.ID, teamReply{text: late})
-			}
-			h.forget(q.ID)
-			return teamFinished(peer, "finished without answering.", caller)
-		}
+	select {
+	case answer := <-answered:
+		return h.hand(q.ID, teamReply{text: answer})
+	case <-ctx.Done():
+		h.leave(q.ID)
+		return teamRefuse("canceled")
+	case <-limitReached.C:
+		h.leave(q.ID)
+		return teamRefuse("No answer within %s. A later answer arrives as a message.", seconds(wait))
 	}
 }
 
@@ -209,7 +176,7 @@ func (h *teamHub) queueLocked(q *teamQuestion, from teamPeer) error {
 	if globalAgents == nil {
 		return errors.New("the session registry is not there")
 	}
-	d, _, err := globalAgents.enqueueEventWithReply(q.Agent, q.Text, "follow_up", "job "+q.From, teamSource(from), q.Event, true)
+	d, _, err := globalAgents.enqueueSized(teamQueuedBytes, q.Agent, q.Text, "follow_up", "job "+q.From, teamSource(from), q.Event, true)
 	if err == nil {
 		q.Delivery = d.ID
 	}
@@ -220,7 +187,7 @@ func seconds(n int) string {
 	return (time.Duration(n) * time.Second).String()
 }
 
-// forget drops a question and, when it was not read yet, the message that carries it.
+// forget drops a question whose end its asker has.
 func (h *teamHub) forget(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -241,38 +208,109 @@ func (h *teamHub) hand(id string, reply teamReply) teamReply {
 	return reply
 }
 
-// leave stops waiting for a question that stays open, so that its answer arrives as a message.
+// leave stops waiting for a question; what it ends with arrives as a message.
 func (h *teamHub) leave(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.waiters, id)
-	q := h.questionLocked(id)
-	if q == nil {
-		return
-	}
-	if q.Answer != "" {
-		h.lateLocked(q, q.Answer)
-	} else if q.To == "parent" {
-		h.watchLocked(q.ID)
+	if q := h.questionLocked(id); q != nil {
+		h.settleLocked(q)
 	}
 }
 
-// lateLocked turns an answer nobody waits for into a message to the asker, and closes the question.
-func (h *teamHub) lateLocked(q *teamQuestion, answer string) {
+// follow looks at an open question until it has ended.
+func (h *teamHub) follow(id string) {
+	for delay := teamPoll; ; delay = min(delay*2, 20*teamPoll) {
+		time.Sleep(delay)
+		h.mu.Lock()
+		q := h.questionLocked(id)
+		ended := q == nil || h.settleLocked(q)
+		h.mu.Unlock()
+		if ended {
+			return
+		}
+	}
+}
+
+// settleLocked is the one place a question ends, whatever ends it. It drops it when its asker has
+// finished, else gives an end that is known to the call that waits, or to the asker as a message. It
+// reports whether the question has ended.
+func (h *teamHub) settleLocked(q *teamQuestion) bool {
 	asker := h.store.get(q.From)
-	h.dropQuestionLocked(q.ID)
-	if asker == nil {
+	finished := asker == nil
+	if !finished {
+		standing, _ := asker.teamStanding()
+		finished = standing == "finished"
+	}
+	if finished {
+		h.dropQuestionLocked(q.ID)
 		h.saveLocked()
-		return
+		return true
 	}
-	if standing, _ := asker.teamStanding(); standing != "finished" {
-		id := teamID("tm_")
-		h.st.Messages = append(h.st.Messages, &teamMessage{ID: id, To: q.From,
-			Text: teamHeader + id + " from the Supervisor hub. Not written by the user. You had stopped waiting for question " + q.ID + ".]\n" + answer})
+	if q.Answer == "" {
+		if q.Answer = h.endLocked(q, asker); q.Answer == "" {
+			return false
+		}
+		h.saveLocked()
 	}
+	if waiting := h.waiters[q.ID]; waiting != nil {
+		select {
+		case waiting <- q.Answer:
+		default:
+		}
+		return true
+	}
+	h.dropQuestionLocked(q.ID)
+	id := teamID("tm_")
+	h.st.Messages = append(h.st.Messages, &teamMessage{ID: id, To: q.From,
+		Text: teamHeader + id + " from the Supervisor hub. Not written by the user. You had stopped waiting for question " + q.ID + ".]\n" + q.Answer})
 	h.saveLocked()
 	to := q.From
 	goSync(func() { h.pump(to) })
+	return true
+}
+
+// endLocked is how an unanswered question has ended, or "" while it is open.
+func (h *teamHub) endLocked(q *teamQuestion, asker *Job) string {
+	if q.To == "parent" {
+		if q.Delivery == "" && h.queueLocked(q, peerOf(asker)) == nil {
+			h.saveLocked()
+		}
+		var d *Delivery
+		if globalAgents != nil {
+			d = globalAgents.findDelivery(q.Agent, q.Delivery)
+		}
+		switch {
+		case d == nil:
+			return "The parent session did not answer: it is gone."
+		case d.Status == "failed":
+			return "The parent session did not answer: " + sanitizeSecretString(firstNonEmpty(d.Error, "it could not be injected")) + "."
+		case d.Status == "acked":
+			return teamAnswerText("the parent session", d.Result)
+		}
+		return ""
+	}
+	receiver := h.store.get(q.To)
+	if receiver == nil {
+		return "Job " + q.To + " is gone, so it cannot answer."
+	}
+	receiver.mu.RLock()
+	final := receiver.Status != "running"
+	receiver.mu.RUnlock()
+	// Until its work is collected and landed there is no result to tell.
+	if standing, _ := receiver.teamStanding(); standing == "finished" {
+		if !final {
+			return ""
+		}
+		asker.mu.RLock()
+		caller := asker.Caller
+		asker.mu.RUnlock()
+		return teamFinished(peerOf(receiver), "finished without answering your question "+q.ID+".", caller).text
+	}
+	if !receiver.canBeAsked() {
+		return peerOf(receiver).label() + " has no team tool, so it cannot answer."
+	}
+	return ""
 }
 
 func (s *JobStore) teamAnswer(sender *Job, question, answer string) teamReply {
@@ -291,98 +329,24 @@ func (s *JobStore) teamAnswer(sender *Job, question, answer string) teamReply {
 		}
 	}
 	if asker == nil {
-		h.dropQuestionLocked(q.ID)
-		h.saveLocked()
+		h.settleLocked(q)
 		return teamRefuse("not sent: the job that asked has finished")
 	}
-	text := teamAnswerText(from.label(), answer)
-	h.st.Messages = slices.DeleteFunc(h.st.Messages, func(m *teamMessage) bool { return m.Question == q.ID })
-	if waiting := h.waiters[q.ID]; waiting != nil {
-		q.Answer = text
-		if err := h.saveLocked(); err != nil {
-			q.Answer = ""
-			return teamRefuse("not sent: the Supervisor could not save it: %v", err)
-		}
-		delete(h.waiters, q.ID)
-		waiting <- text
-	} else {
-		h.lateLocked(q, text)
+	q.Answer = teamAnswerText(from.label(), answer)
+	if err := h.saveLocked(); err != nil {
+		q.Answer = ""
+		return teamRefuse("not sent: the Supervisor could not save it: %v", err)
 	}
+	h.settleLocked(q)
 	return teamText("answer sent.")
 }
 
-// watchLocked waits for the parent's reply to a question whose asker stopped waiting.
-func (h *teamHub) watchLocked(id string) {
-	if h.watched[id] {
-		return
-	}
-	h.watched[id] = true
-	goSync(func() {
-		defer func() {
-			h.mu.Lock()
-			delete(h.watched, id)
-			h.mu.Unlock()
-		}()
-		for delay := teamPoll; ; delay = min(delay*2, 20*teamPoll) {
-			time.Sleep(delay)
-			if done := h.watchStep(id); done {
-				return
-			}
-		}
-	})
-}
-
-func (h *teamHub) watchStep(id string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	q := h.questionLocked(id)
-	if q == nil {
-		return true
-	}
-	asker := h.store.get(q.From)
-	if asker == nil {
-		return true
-	}
-	if standing, _ := asker.teamStanding(); standing == "finished" {
-		h.dropQuestionLocked(id)
-		h.saveLocked()
-		return true
-	}
-	if q.Delivery == "" {
-		if err := h.queueLocked(q, peerOf(asker)); err == nil {
-			h.saveLocked()
-		}
-	}
-	var d *Delivery
-	if globalAgents != nil {
-		d = globalAgents.findDelivery(q.Agent, q.Delivery)
-	}
-	if d != nil && d.Status != "acked" && d.Status != "failed" {
-		return false
-	}
-	why := errors.New("the parent session is gone")
-	if d != nil && d.Status == "acked" {
-		h.lateLocked(q, teamAnswerText("the parent session", d.Result))
-		return true
-	}
-	if d != nil {
-		why = errors.New("it could not be injected")
-	}
-	h.lateLocked(q, "The parent session did not answer: "+why.Error()+".")
-	return true
-}
-
-// resumeQuestions takes up the questions a restart interrupted: no call waits for any of them.
+// resumeQuestions takes up the questions a restart interrupted.
 func (h *teamHub) resumeQuestions() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, q := range slices.Clone(h.st.Questions) {
-		switch {
-		case h.waiters[q.ID] != nil:
-		case q.Answer != "":
-			h.lateLocked(q, q.Answer)
-		case q.To == "parent":
-			h.watchLocked(q.ID)
-		}
+	for _, q := range h.st.Questions {
+		id := q.ID
+		goSync(func() { h.follow(id) })
 	}
 }

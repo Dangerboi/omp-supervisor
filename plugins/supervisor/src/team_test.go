@@ -109,7 +109,12 @@ require("readline").createInterface({ input: process.stdin }).on("line", line =>
         return;
       }
       send(response);
+      // The turn that did the task reports, and only then takes the message up and answers it.
+      const reply = flag("reply-" + name);
+      if (reply) say("task report of " + name);
       userEntry(command.message);
+      if (reply) say("Noted.");
+      if (reply && !flag("open-" + name)) { streaming = false; send({ type: "agent_end", messages: [] }); }
       return;
     }
     send(response);
@@ -605,25 +610,21 @@ func TestTeamParentMessageForAJobThatIsNotThereYetIsKept(t *testing.T) {
 	if text, failed := e.call("one", map[string]any{"op": "send", "to": "two", "message": "from one"}); failed {
 		t.Fatal(text)
 	}
-	phases := []string{syncWaiting, syncPreparing, syncReconnecting, syncSetup}
-	for _, phase := range phases {
-		two.mu.Lock()
-		two.Sync.Phase = phase
-		two.mu.Unlock()
-		out := e.steer(two, "while "+phase)
-		if out["kept"] != true || out["delivered"] != false || !strings.Contains(out["note"].(string), phase) {
-			t.Fatalf("%s: %v", phase, out)
+	for _, text := range []string{"while in setup", "and another"} {
+		out := e.steer(two, text)
+		if out["kept"] != true || out["delivered"] != false || !strings.Contains(out["note"].(string), syncSetup) {
+			t.Fatalf("%s: %v", text, out)
 		}
 	}
 	release()
-	e.until("the messages", func() bool { return len(e.received("two")) >= 5 })
+	e.until("the messages", func() bool { return len(e.received("two")) >= 3 })
 	time.Sleep(200 * time.Millisecond)
 	got := e.received("two")
-	if len(got) != 5 || !strings.HasSuffix(got[0], "> from one") {
+	if len(got) != 3 || !strings.HasSuffix(got[0], "> from one") {
 		t.Fatalf("delivered = %q", got)
 	}
-	for i, phase := range phases {
-		if !strings.HasSuffix(got[i+1], "\nwhile "+phase) || !strings.Contains(got[i+1], "from the session that started you") {
+	for i, text := range []string{"while in setup", "and another"} {
+		if !strings.HasSuffix(got[i+1], "\n"+text) || !strings.Contains(got[i+1], "from the session that started you") {
 			t.Errorf("message %d = %q", i+1, got[i+1])
 		}
 	}

@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -141,11 +144,7 @@ func (h *teamHub) lists(ctx context.Context, machine string, target *remoteMachi
 func (h *teamHub) checkOverlaps(ctx context.Context) {
 	for _, jobs := range h.store.teamGroups() {
 		var sides []teamSide
-		landing := false
 		for _, j := range jobs {
-			j.mu.RLock()
-			landing = landing || j.Sync.Phase == syncLanding
-			j.mu.RUnlock()
 			machine, checkout, base, ok := j.working()
 			if !ok {
 				continue
@@ -175,9 +174,16 @@ func (h *teamHub) checkOverlaps(ctx context.Context) {
 			}
 		}
 		var user []teamSide
-		// While one lands, the folder holds what the hub itself is moving.
-		if !landing && len(sides) > 0 {
-			user = userOverlaps(ctx, sides)
+		if len(sides) > 0 {
+			jobs[0].mu.RLock()
+			commonDir := jobs[0].Sync.CommonDir
+			jobs[0].mu.RUnlock()
+			// While one lands, the folder holds what the hub itself is moving: the folder is read
+			// in the landing's place in line, so none starts meanwhile.
+			if release, free := tryCommandSlot(landLine + commonDir); free {
+				user = userOverlaps(ctx, h.unwarned(sides))
+				release()
+			}
 		}
 		h.warn(sides, user)
 	}
@@ -256,11 +262,37 @@ func differing(ctx context.Context, root, snapshot string, files []string) []str
 			before[path] = meta[strings.LastIndexByte(meta, ' ')+1:]
 		}
 	}
-	return slices.DeleteFunc(files, func(file string) bool {
-		// A file that is gone reads as "", like one the snapshot does not hold.
-		now, _ := gitOutput(ctx, root, nil, "hash-object", "--", file)
-		return before[file] == now
-	})
+	// A file that is gone reads as "", like one the snapshot does not hold.
+	now := map[string]string{}
+	var regular []string
+	for _, file := range files {
+		info, err := os.Lstat(filepath.Join(root, file))
+		switch {
+		case err != nil:
+		case info.Mode()&os.ModeSymlink != 0:
+			// git holds a link's target, while hash-object of its path reads what it points to.
+			target, err := os.Readlink(filepath.Join(root, file))
+			if err == nil {
+				var id strings.Builder
+				if runGit(ctx, root, nil, strings.NewReader(target), &id, "hash-object", "--stdin") == nil {
+					now[file] = strings.TrimSuffix(id.String(), "\n")
+				}
+			}
+		case info.Mode().IsRegular():
+			regular = append(regular, file)
+		}
+	}
+	if len(regular) > 0 {
+		ids, err := gitOutput(ctx, root, nil, append([]string{"hash-object", "--"}, regular...)...)
+		if err != nil {
+			log.Printf("the files in %s could not be read: %v", root, err)
+			return nil
+		}
+		for i, id := range strings.Split(ids, "\n") {
+			now[regular[i]] = id
+		}
+	}
+	return slices.DeleteFunc(files, func(file string) bool { return before[file] == now[file] })
 }
 
 func fileList(files []string) string {
@@ -305,37 +337,61 @@ func otherJob(other, reader *Job) string {
 	return label
 }
 
-// freshLocked keeps the files of a pair that were not warned about, and marks them.
-func (h *teamHub) freshLocked(j *Job, a, b string, files []string) []string {
+// warnedKey names one warning: who was told, about whom, about which file.
+func warnedKey(j *Job, other, file string) string {
 	j.mu.RLock()
-	scope := j.Caller + "\x00" + j.Sync.CommonDir
-	j.mu.RUnlock()
+	defer j.mu.RUnlock()
+	return j.Caller + "\x00" + j.Sync.CommonDir + "\x00" + j.ID + "\x00" + other + "\x00" + file
+}
+
+// freshLocked are the files j was not yet warned about.
+func (h *teamHub) freshLocked(j *Job, other string, files []string) []string {
+	return slices.DeleteFunc(slices.Clone(files), func(file string) bool { return h.st.Warned[warnedKey(j, other, file)] })
+}
+
+func (h *teamHub) markLocked(j *Job, other string, files []string) {
 	if h.st.Warned == nil {
 		h.st.Warned = map[string]bool{}
 	}
-	var out []string
 	for _, file := range files {
-		key := scope + "\x00" + a + "\x00" + b + "\x00" + file
-		if !h.st.Warned[key] {
-			h.st.Warned[key] = true
-			out = append(out, file)
-		}
+		h.st.Warned[warnedKey(j, other, file)] = true
+	}
+}
+
+// unwarned leaves out what a job was already told of the folder, so git is not asked about it again.
+func (h *teamHub) unwarned(sides []teamSide) []teamSide {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := slices.Clone(sides)
+	for i := range out {
+		out[i].files = h.freshLocked(out[i].job, teamUserSide, out[i].files)
 	}
 	return out
 }
 
 func (h *teamHub) warn(sides, user []teamSide) {
 	h.mu.Lock()
+	changed := false
+	// A warning counts as given only once it is queued: one that did not fit is given later.
+	tell := func(to *Job, other string, files []string, format string, args ...any) bool {
+		if len(files) == 0 || !h.noticeLocked(to.ID, format, args...) {
+			return false
+		}
+		h.markLocked(to, other, files)
+		changed = true
+		return true
+	}
 	var told []string
 	for i, a := range sides {
 		for _, b := range sides[i+1:] {
 			common := slices.DeleteFunc(slices.Clone(a.files), func(file string) bool { return !slices.Contains(b.files, file) })
-			if common = h.freshLocked(a.job, a.job.ID, b.job.ID, common); len(common) == 0 {
-				continue
+			for _, pair := range [2][2]*Job{{a.job, b.job}, {b.job, a.job}} {
+				to, other := pair[0], pair[1]
+				fresh := h.freshLocked(to, other.ID, common)
+				if tell(to, other.ID, fresh, "%s also changes %s. Nothing is blocked; expect a conflict unless one of you leaves it alone.", otherJob(other, to), fileList(fresh)) {
+					told = append(told, to.ID)
+				}
 			}
-			h.noticeLocked(a.job.ID, "%s also changes %s. Nothing is blocked; expect a conflict unless one of you leaves it alone.", otherJob(b.job, a.job), fileList(common))
-			h.noticeLocked(b.job.ID, "%s also changes %s. Nothing is blocked; expect a conflict unless one of you leaves it alone.", otherJob(a.job, b.job), fileList(common))
-			told = append(told, a.job.ID, b.job.ID)
 		}
 	}
 	type note struct {
@@ -344,19 +400,29 @@ func (h *teamHub) warn(sides, user []teamSide) {
 	}
 	var notes []note
 	for _, side := range user {
-		files := h.freshLocked(side.job, teamUserSide, side.job.ID, side.files)
-		if len(files) == 0 {
-			continue
-		}
 		folder := "the user's folder"
 		if name := sessionName(side.job); name != "" {
 			folder = fmt.Sprintf("the folder of session %q", name)
 		}
-		h.noticeLocked(side.job.ID, "%s has uncommitted edits in %s, which you change too. Your work cannot see them and may conflict with them.", folder, fileList(files))
-		told = append(told, side.job.ID)
-		notes = append(notes, note{side.job, files})
+		if tell(side.job, teamUserSide, side.files, "%s has uncommitted edits in %s, which you change too. Your work cannot see them and may conflict with them.", folder, fileList(side.files)) {
+			told = append(told, side.job.ID)
+			notes = append(notes, note{side.job, side.files})
+		}
 	}
-	h.saveLocked()
+	if changed {
+		// A finished job is not warned again, so what it was told is forgotten.
+		maps.DeleteFunc(h.st.Warned, func(key string, _ bool) bool {
+			parts := strings.SplitN(key, "\x00", 4)
+			j := h.store.get(parts[min(2, len(parts)-1)])
+			if j == nil {
+				return true
+			}
+			j.mu.RLock()
+			defer j.mu.RUnlock()
+			return j.Status != "running"
+		})
+		h.saveLocked()
+	}
 	h.mu.Unlock()
 	for _, id := range told {
 		goSync(func() { h.pump(id) })
@@ -364,7 +430,8 @@ func (h *teamHub) warn(sides, user []teamSide) {
 	for _, n := range notes {
 		peer := peerOf(n.job)
 		id := teamID("tm_")
-		h.store.teamToParent(peer, id, teamHeader+id+" from the Supervisor hub. Not written by the user or by an agent.]\n"+
-			fmt.Sprintf("%s changes %s, which you have uncommitted edits in. Nothing is blocked; its landing may conflict.", peer.label(), fileList(n.files)))
+		text := teamHeader + id + " from the Supervisor hub. Not written by the user or by an agent.]\n" +
+			fmt.Sprintf("%s changes %s, which you have uncommitted edits in. Nothing is blocked; its landing may conflict.", peer.label(), fileList(n.files))
+		h.store.teamToParent(peer, id, text, len(text))
 	}
 }

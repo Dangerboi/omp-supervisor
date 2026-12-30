@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -192,20 +193,30 @@ func TestTeamLeavesTheFolderAloneWhileAJobLands(t *testing.T) {
 	t.Cleanup(func() { teamOverlapEvery = old })
 	e := newTeamEnv(t)
 	parent := e.parent("aside")
-	e.startWith("one", "[write mine.txt]", nil)
-	two := e.startWith("two", "[write other.txt]", nil)
+	one := e.startWith("one", "[write mine.txt]", nil)
+	e.startWith("two", "[write other.txt]", nil)
+	// A third job is really landing: its check is held.
+	gate := filepath.Join(e.host.Home, "check-done")
+	entry, _ := json.Marshal(map[string]any{e.repo: map[string]any{"enabled": true, "secret_scan": false,
+		"check": "while [ ! -e " + gate + " ]; do sleep 0.02; done"}})
+	if err := os.WriteFile(os.Getenv("SUPERVISOR_REPOS_FILE"), entry, 0600); err != nil {
+		t.Fatal(err)
+	}
+	third := e.startWith("third", "[write land.txt]", nil)
+	e.flag("end-third")
+	e.until("the landing", func() bool { _, phase := syncState(third); return phase == syncLanding })
 	if err := os.WriteFile(filepath.Join(e.repo, "mine.txt"), []byte("moved by the hub\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	two.mu.Lock()
-	two.Sync.Phase = syncLanding
-	two.mu.Unlock()
 	globalStore.teamHub().checkOverlaps(context.Background())
-	two.mu.Lock()
-	two.Sync.Phase = syncWorking
-	two.mu.Unlock()
 	if got := globalAgents.claimQueue(parent); len(got) != 0 {
-		t.Fatalf("warned about files in motion: %+v", got)
+		t.Fatalf("warned about files in motion: %+v", got[0].Text)
+	}
+	e.flag("check-done")
+	e.final(third)
+	globalStore.teamHub().checkOverlaps(context.Background())
+	if got := globalAgents.claimQueue(parent); len(got) != 1 || !strings.Contains(got[0].Text, one.ID) {
+		t.Fatalf("after the landing the session was told %d times", len(got))
 	}
 }
 

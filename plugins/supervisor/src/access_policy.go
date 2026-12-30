@@ -665,6 +665,8 @@ func (p *callerModelPolicy) modelIDs() []string {
 }
 
 type launchCheck struct {
+	// Sync marks a synced launch, the only one that can have the team tool.
+	Sync    bool
 	Caller  callerIdentity
 	Machine string
 
@@ -738,8 +740,9 @@ func (policy *accessPolicy) authorize(check launchCheck) (launchGrant, error) {
 	}
 	grant.Team = (check.Policy == nil || check.Policy.Tools == nil || containsString(check.Policy.Tools, teamToolName)) &&
 		(rule == nil || rule.Tools == nil || containsString(rule.Tools, teamToolName))
-	// A cap names team like omp's tools, but the hub registers it: omp refuses it in --tools.
-	if containsString(grant.Tools, teamToolName) {
+	// A cap names team like omp's tools, but the hub registers it: omp refuses it in --tools. A plain
+	// job has no such tool, so there the name is its own when the call itself asks for it.
+	if containsString(grant.Tools, teamToolName) && (check.Sync || !containsString(check.Tools, teamToolName)) {
 		grant.Tools = slices.DeleteFunc(slices.Clone(grant.Tools), func(tool string) bool { return tool == teamToolName })
 		if len(grant.Tools) == 0 {
 			return grant, fmt.Errorf("team is the Supervisor's own tool: the job needs at least one tool of omp beside it")
@@ -990,7 +993,7 @@ func authorizeOmpLaunch(spec jobSpec, remote *remoteMachine, rawModel string) (l
 	return authorizeLaunch(launchCheck{
 		Caller: spec.Caller, Machine: spec.Machine, Policy: mpol,
 		Selector: rawModel, Thinking: spec.Thinking, Fallback: spec.Fallback,
-		Tools: spec.Tools, CallerModels: spec.CallerModels,
+		Tools: spec.Tools, CallerModels: spec.CallerModels, Sync: spec.Sync != nil,
 		Role: func(role string) (string, bool) {
 			policy := policyForMachine(spec.Machine, remote)
 			if policy == nil {
@@ -1019,7 +1022,7 @@ func preflightLaunch(spec jobSpec) error {
 	}
 	check := launchCheck{
 		Caller: spec.Caller, Selector: spec.RawModel, Thinking: spec.Thinking, Fallback: spec.Fallback,
-		Tools: spec.Tools, CallerModels: spec.CallerModels,
+		Tools: spec.Tools, CallerModels: spec.CallerModels, Sync: spec.Sync != nil,
 	}
 	if b != nil {
 		check.Machine, check.Backend = alias, b
