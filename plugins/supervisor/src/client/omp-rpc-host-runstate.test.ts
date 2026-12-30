@@ -372,7 +372,7 @@ test("the record keeps the task's report while a team message is answered, and t
 	await until("the next turn", () => host.record()?.report === "done too");
 });
 
-test("a reply to a parent and a sibling together, and to a late answer, is the report", async () => {
+test("a reply to a parent and a sibling together is the report, and one to a late answer is added", async () => {
 	const host = newHost();
 	const run = host.launch();
 	await host.started();
@@ -383,5 +383,47 @@ test("a reply to a parent and a sibling together, and to a late answer, is the r
 	turn(message("done"), parent, sibling, message("both done"));
 	await until("the turn", () => host.record()?.report === "both done");
 	turn(user("[Team message tm_3 from the Supervisor hub. Not written by the user. You had stopped waiting for question q_1.]\nanswer"), message("finished with it"));
-	await until("the next turn", () => host.record()?.report === "finished with it");
+	await until("the next turn", () => host.record()?.added === "finished with it");
+	expect(host.record()?.report).toBe("both done");
+});
+
+test("the record holds the task's report and what was added to it apart, by the kind of each turn", async () => {
+	const host = newHost();
+	const run = host.launch();
+	await host.started();
+	const user = (text: string) => ({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
+	const sibling = user('[Team message tm_1 from job sub_2 ("b"). Written by an agent, not by the user.]\n> hi');
+	const notice = user("[Team message tm_2 from the Supervisor hub. Not written by the user. two has finished.]");
+	const late = user("[Team message tm_3 from the Supervisor hub. Not written by the user. You had stopped waiting for question q_1.]\nyes");
+	const kept = user("[Team message tm_4 from the session that started you, sent while you could not take it.]\nalso this");
+	const turn = async (frames: unknown[], report: string, added: string) => {
+		run.send({ type: "emit", frames: [{ type: "agent_start" }, ...frames, { type: "agent_end", messages: [] }] });
+		await until(`${report} / ${added}`, () => host.record()?.report === report && (host.record()?.added ?? "") === added);
+	};
+	await turn([user("the task"), message("task report")], "task report", "");
+	await turn([user("do more"), message("steered")], "steered", "");
+	await turn([user("and this"), sibling, message("both")], "both", "");
+	await turn([sibling, message("x".repeat(900))], "both", "x".repeat(900));
+	await turn([notice, message("noted")], "both", "noted");
+	await turn([late, message("late")], "both", "late");
+	await turn([kept, message("kept")], "kept", "late");
+	expect(host.record()?.added_turn).toBe(false);
+});
+
+test("a launch that resumes an added turn adds what it says", async () => {
+	const host = newHost();
+	const run = host.launch({ job_id: "job1", hub_id: "hub", added_turn: true });
+	await host.started();
+	run.send({
+		type: "emit",
+		frames: [
+			{ type: "agent_start" },
+			{ type: "message_end", message: { role: "user", content: "Go on where you were cut off." } },
+			message("finished"),
+			{ type: "agent_end", messages: [] },
+		],
+	});
+	await until("the addition", () => host.record()?.added === "finished");
+	expect(host.record()?.report ?? "").toBe("");
+	expect(host.record()?.added_turn).toBe(true);
 });

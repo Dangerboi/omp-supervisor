@@ -906,7 +906,7 @@ func (c *rpcChild) handleFrame(frame rpcFrame) {
 				}
 			}
 			// After a message that asked nothing of the task, the last text may be the task's own.
-			if !c.answeringAside() {
+			if !c.job.turnAdded() {
 				c.noteReport(lastAssistantText(frame.Messages))
 			}
 		}
@@ -1169,11 +1169,11 @@ func (c *rpcChild) forceFinish() {
 			end := syncEnd{Status: "done"}
 			if policy {
 				end = syncEnd{Status: "error", ExitCode: 1, TerminationReason: providerPolicyReason}
-				c.job.Report, c.job.reportPinned = providerPolicyReport(terminalError), true
+				c.job.noteFailureLocked(providerPolicyReport(terminalError), true)
 				c.job.Retry = nil
 			} else if terminalError != "" {
 				end = syncEnd{Status: "error", ExitCode: 1}
-				c.job.Report = terminalError
+				c.job.noteFailureLocked(terminalError, false)
 			}
 			if c.job.Sync != nil {
 				c.store.endSyncLocked(c.job, end)
@@ -1289,9 +1289,11 @@ func (c *rpcChild) noteReport(text string) {
 	if text == "" {
 		return
 	}
-	text = c.reportWith(text)
 	c.job.mu.Lock()
-	if !c.job.reportPinned {
+	switch {
+	case c.job.TurnAdded:
+		c.job.Added = text
+	case !c.job.reportPinned:
 		c.job.Report = text
 	}
 	c.job.mu.Unlock()
@@ -1317,7 +1319,7 @@ func (c *rpcChild) noteReportIfEmpty(text string) {
 		return
 	}
 	c.job.mu.Lock()
-	if c.job.Report == "" {
+	if c.job.Report == "" && !c.job.TurnAdded {
 		c.job.Report = text
 	}
 	c.job.mu.Unlock()

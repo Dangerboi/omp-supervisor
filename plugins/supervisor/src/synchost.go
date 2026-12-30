@@ -515,9 +515,12 @@ func hostModelAccess(ctx context.Context, target *remoteMachine, models []string
 
 // hostRun is what the host recorded about the omp it last started for a checkout.
 type hostRun struct {
-	State      string `json:"state"`
-	SessionID  string `json:"session_id"`
-	Report     string `json:"report"`
+	State     string `json:"state"`
+	SessionID string `json:"session_id"`
+	Report    string `json:"report"`
+	// Added is the last text of a turn nothing of the task started, and AddedTurn says the last turn was one.
+	Added      string `json:"added"`
+	AddedTurn  bool   `json:"added_turn"`
 	StopReason string `json:"stop_reason"`
 	Error      string `json:"error"`
 	// Code is the error code of the last refused prompt, and Forked the notice that omp moved sessions.

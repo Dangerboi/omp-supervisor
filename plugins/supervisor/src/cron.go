@@ -482,7 +482,7 @@ func (s *CronStore) finalizeLocked(c *Cron, now time.Time) {
 	} else {
 		job.mu.RLock()
 		status, exitCode, termination := job.Status, job.ExitCode, job.TerminationReason
-		report, run.SessionID, run.ReportFrom = job.Report, job.SessionID, job.ReportFrom
+		report, run.SessionID, run.ReportFrom = job.shownReportLocked(), job.SessionID, job.ReportFrom
 		if !job.EndTime.IsZero() {
 			run.EndedAt = job.EndTime
 		}

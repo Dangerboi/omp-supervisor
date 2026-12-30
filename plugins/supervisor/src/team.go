@@ -31,9 +31,7 @@ const (
 	teamReportChars     = 8000
 	// teamQueuedBytes allows for the header and the quoting the hub adds to what a sender wrote,
 	// which is what the size limit is on.
-	teamQueuedBytes = 4*maxDeliveryTextBytes + 1024
-	// teamAsideChars bounds what an answer to a message adds to a report.
-	teamAsideChars    = 500
+	teamQueuedBytes   = 4*maxDeliveryTextBytes + 1024
 	teamHeader        = "[Team message "
 	teamNoToolWarning = "this host's omp has no RPC host tools, so the job has no team tool and cannot message anyone"
 )
@@ -44,7 +42,7 @@ var teamSecond = time.Second
 // teamAckTimeout bounds the wait for omp to say it took a message.
 var teamAckTimeout = rpcAckTimeout
 
-const teamAsideLine = "--- added while answering a message that was not from the parent ---"
+const teamAddedLine = "--- added while answering a message that was not from the parent ---"
 
 const teamToolDescription = `Talk to the session that started you (to: "parent") and to the other jobs it started. ` +
 	`list shows who that is. send delivers a message and does not wait. ask waits for an answer (wait_seconds, 120 by default, 600 at most). ` +
@@ -357,19 +355,13 @@ func (s *JobStore) parentAgent(j *Job) *Agent {
 	return ag
 }
 
-const (
-	teamFromParent = " from the session that started you"
-	// teamLateAnswer starts the line over the answer to a question whose asker had stopped waiting.
-	teamLateAnswer = " from the Supervisor hub. Not written by the user. You had stopped waiting for question "
-)
+const teamFromParent = " from the session that started you"
 
-// teamAside reports a message the hub sent that asks nothing of the job's task: from a sibling, or of
-// the hub's own, other than the answer to the job's own question.
+// teamAside reports a message the hub sent that asks nothing of the job's task: any but the parent's.
 func teamAside(text string) bool {
 	rest, ok := strings.CutPrefix(text, teamHeader)
 	id, from, _ := strings.Cut(rest, " ")
-	from = " " + from
-	return ok && id != "" && !strings.HasPrefix(from, teamFromParent) && !strings.HasPrefix(from, teamLateAnswer)
+	return ok && id != "" && !strings.HasPrefix(" "+from, teamFromParent)
 }
 
 // resumes reports the hub's prompt that only takes a cut off turn up again.
@@ -377,9 +369,8 @@ func resumes(text string) bool {
 	return !strings.HasPrefix(text, teamHeader) && (strings.HasSuffix(text, syncResumePrompt) || strings.HasSuffix(text, quotaResumePrompt))
 }
 
-// noteAsked records on the job what the turn now answers: what it says after a message that asked
-// nothing of the task goes below the report, never over it. One reply to such a message and to a
-// prompt together is the report.
+// noteAsked records on the job whether what it answers now is of its task. What is said to anything
+// else is kept beside the report. One reply to such a message and to a prompt together is the report.
 func (c *rpcChild) noteAsked(message rpcMessage) {
 	text := userText(message.Content)
 	// A resumed turn answers what the cut off one did.
@@ -387,16 +378,12 @@ func (c *rpcChild) noteAsked(message rpcMessage) {
 		return
 	}
 	c.mu.Lock()
-	aside := teamAside(text) && !c.taskAsked
-	c.taskAsked = !aside
+	added := teamAside(text) && !c.taskAsked
+	c.taskAsked = !added
 	c.mu.Unlock()
 	c.job.mu.Lock()
-	changed := aside || c.job.AsideBase != nil
-	c.job.AsideBase = nil
-	if aside {
-		report := c.job.Report
-		c.job.AsideBase = &report
-	}
+	changed := c.job.TurnAdded != added
+	c.job.TurnAdded = added
 	c.job.mu.Unlock()
 	if changed && c.store != nil {
 		c.store.save(c.job)
@@ -410,32 +397,33 @@ func (c *rpcChild) noteReplied() {
 	c.mu.Unlock()
 }
 
-// asideReport is a report with what the agent said in answer to a message below it.
-func asideReport(base, text string) string {
-	short, cut := headCut(text, teamAsideChars)
-	if cut {
-		short += " [cut]"
+// noteFailureLocked records why a turn failed, where that turn's text goes. pin keeps a report as it
+// is from then on.
+func (j *Job) noteFailureLocked(text string, pin bool) {
+	if j.TurnAdded {
+		j.Added = text
+		return
 	}
-	if base != "" {
-		base += "\n\n"
-	}
-	return base + teamAsideLine + "\n" + short
+	j.Report, j.reportPinned = text, j.reportPinned || pin
 }
 
-// reportWith is the report once the turn said text.
-func (c *rpcChild) reportWith(text string) string {
-	c.job.mu.RLock()
-	defer c.job.mu.RUnlock()
-	if c.job.AsideBase == nil {
-		return text
+// withAdded is a report with what was said beside it below.
+func withAdded(report, added string) string {
+	if added == "" {
+		return report
 	}
-	return asideReport(*c.job.AsideBase, text)
+	if report != "" {
+		report += "\n\n"
+	}
+	return report + teamAddedLine + "\n" + added
 }
 
-func (c *rpcChild) answeringAside() bool {
-	c.job.mu.RLock()
-	defer c.job.mu.RUnlock()
-	return c.job.AsideBase != nil
+func (j *Job) shownReportLocked() string { return withAdded(j.Report, j.Added) }
+
+func (j *Job) turnAdded() bool {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return j.TurnAdded
 }
 
 func userText(content json.RawMessage) string {

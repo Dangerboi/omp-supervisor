@@ -181,11 +181,13 @@ type Job struct {
 	TodosOpen        int           `json:"todos_open"`
 	FilesChanged     []string      `json:"files_changed"`
 	Report           string        `json:"report"`
-	// AsideBase is set while the agent answers a team message, to the report from before it.
-	AsideBase                *string `json:"aside_base,omitempty"`
-	Steerable                bool    `json:"steerable"`
-	SessionMetadataFinalized bool    `json:"session_metadata_finalized,omitempty"`
-	CaptureError             string  `json:"capture_error,omitempty"`
+	// Added is the last text of a turn that nothing of the task started, kept beside the report.
+	Added string `json:"added,omitempty"`
+	// TurnAdded says the turn goes on for such a message.
+	TurnAdded                bool   `json:"turn_added,omitempty"`
+	Steerable                bool   `json:"steerable"`
+	SessionMetadataFinalized bool   `json:"session_metadata_finalized,omitempty"`
+	CaptureError             string `json:"capture_error,omitempty"`
 
 	CaptureAcknowledged bool        `json:"capture_acknowledged,omitempty"`
 	CaptureAck          *CaptureAck `json:"capture_ack,omitempty"`
@@ -1021,13 +1023,16 @@ func (j *Job) getReport(maxChars int) (string, bool) {
 	effectiveCWD := j.CWD
 	logPath := j.LogPath
 	status := j.Status
-	finalText := j.Report
+	finalText, added := j.Report, j.Added
 	remote := j.Machine != "" && j.Machine != localMachineName()
 	rpc := j.Steerable
 	j.mu.RUnlock()
 
 	if rpc {
-		return headCut(sanitizeSecretString(finalText), maxChars)
+		report, truncated := headCut(sanitizeSecretString(finalText), maxChars)
+		// Each has the limit, so that a long report never hides what was said beside it.
+		more, cut := headCut(sanitizeSecretString(added), maxChars)
+		return withAdded(report, more), truncated || cut
 	}
 
 	if effectiveCWD == "" {
@@ -2015,6 +2020,9 @@ func startJob(spec jobSpec) (*Job, error) {
 		if spec.attach != nil && spec.Sync != nil {
 			if err := store.beginLaunch(spec.attach, launch["launch_id"].(string), spec.childPrompt()); err != nil {
 				return abandon(err)
+			}
+			if spec.attach.job.turnAdded() {
+				launch["added_turn"] = true
 			}
 		}
 		line, err := json.Marshal(launch)

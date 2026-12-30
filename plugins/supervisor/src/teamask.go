@@ -287,7 +287,7 @@ func (h *teamHub) settleLocked(q *teamQuestion) bool {
 	h.dropQuestionLocked(q.ID)
 	id := teamID("tm_")
 	h.st.Messages = append(h.st.Messages, &teamMessage{ID: id, To: q.From,
-		Text: teamHeader + id + teamLateAnswer + q.ID + ".]\n" + q.Answer})
+		Text: teamHeader + id + " from the Supervisor hub. Not written by the user. You had stopped waiting for question " + q.ID + ".]\n" + q.Answer})
 	h.saveLocked()
 	to := q.From
 	goSync(func() { h.pump(to) })

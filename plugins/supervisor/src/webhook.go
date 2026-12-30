@@ -486,7 +486,7 @@ func completionAgentText(job *Job, eventID string) string {
 
 // completionReportLocked is what a completion notice reports, the parts a host had words in marked.
 func (j *Job) completionReportLocked() []hostNote {
-	parts := []hostNote{{Machine: j.ReportFrom, Text: j.Report}}
+	parts := []hostNote{{Machine: j.ReportFrom, Text: j.shownReportLocked()}}
 	if j.Sync != nil && j.Sync.Notice.Text != "" {
 		parts = append([]hostNote{j.Sync.Notice}, parts...)
 	}

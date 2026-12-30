@@ -294,6 +294,10 @@ func differing(ctx context.Context, root, snapshot string, files []string) []str
 				now[regular[i]] = id
 			}
 		} else {
+			if ctx.Err() != nil {
+				log.Printf("the files in %s could not be read: %v", root, err)
+				return nil
+			}
 			// One file that cannot be read fails them all, so each is read alone.
 			for _, file := range regular {
 				id, err := gitOutput(ctx, root, nil, "hash-object", "--", file)

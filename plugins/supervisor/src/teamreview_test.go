@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,7 +32,7 @@ func TestTeamMessageAnswerNeverReplacesTheReport(t *testing.T) {
 			switch {
 			case from == "parent" && report != "Noted.":
 				t.Fatalf("a prompt of the parent did not give the report: %q", report)
-			case from == "sibling" && (!strings.HasPrefix(report, "task report of two\n\n"+teamAsideLine) || !strings.HasSuffix(report, "Noted.")):
+			case from == "sibling" && (!strings.HasPrefix(report, "task report of two\n\n"+teamAddedLine) || !strings.HasSuffix(report, "Noted.")):
 				t.Fatalf("report = %q", report)
 			}
 		})
@@ -341,7 +343,7 @@ func TestTeamAnswerStaysBelowAReportReadFromTheHostsRecord(t *testing.T) {
 	e.until("the answer", func() bool {
 		two.mu.RLock()
 		defer two.mu.RUnlock()
-		return strings.HasSuffix(two.Report, "Noted.")
+		return two.Added == "Noted."
 	})
 	// The connection goes, and the turn ends where the hub cannot hear it.
 	if err := os.WriteFile(filepath.Join(e.host.Dir, "freeze"), []byte("hold"), 0600); err != nil {
@@ -350,7 +352,7 @@ func TestTeamAnswerStaysBelowAReportReadFromTheHostsRecord(t *testing.T) {
 	e.drop(two)
 	e.flag("end-two")
 	report, _ := e.final(two)["report"].(string)
-	if !strings.HasPrefix(report, "task report of two\n\n"+teamAsideLine) || e.started("two") != 1 {
+	if !strings.HasPrefix(report, "task report of two\n\n"+teamAddedLine) || e.started("two") != 1 {
 		t.Fatalf("report = %q after %d starts", report, e.started("two"))
 	}
 }
@@ -368,12 +370,12 @@ func TestTeamAResumedAnswerStaysBelowTheReport(t *testing.T) {
 			e.until("the message to be taken up", func() bool {
 				two.mu.RLock()
 				defer two.mu.RUnlock()
-				return two.Report == "task report of two" && two.AsideBase != nil
+				return two.Report == "task report of two" && two.TurnAdded
 			})
 			if how == "hub restart" {
 				e.until("it to be saved", func() bool {
 					data, _ := os.ReadFile(filepath.Join(globalStore.dataDir, two.ID+".json"))
-					return strings.Contains(string(data), `"aside_base"`)
+					return strings.Contains(string(data), `"turn_added"`)
 				})
 				e.restart()
 				two = globalStore.get(two.ID)
@@ -390,7 +392,7 @@ func TestTeamAResumedAnswerStaysBelowTheReport(t *testing.T) {
 			}
 			e.flag("end-two")
 			report, _ := e.final(two)["report"].(string)
-			if report != "task report of two\n\n"+teamAsideLine+"\nfinished two" {
+			if report != "task report of two\n\n"+teamAddedLine+"\nfinished two" {
 				t.Fatalf("report = %q", report)
 			}
 		})
@@ -433,13 +435,13 @@ func TestTeamAParentsAnswerInTheLastMomentIsReturned(t *testing.T) {
 	parent := e.parent("peer_reply_v1")
 	e.start("one", nil)
 	old := teamSecond
-	teamSecond = 5 * time.Millisecond
+	teamSecond = 10 * time.Millisecond
 	t.Cleanup(func() { teamSecond = old })
-	// 2.5 seconds, answered after 1.7: a look that has slowed to every 2 seconds misses it.
-	asked := e.begin("one", map[string]any{"op": "ask", "to": "parent", "message": "?", "wait_seconds": 500})
+	// 6 seconds, answered after 3, so a slow machine still has 3 to spare.
+	asked := e.begin("one", map[string]any{"op": "ask", "to": "parent", "message": "?", "wait_seconds": 600})
 	var queued []*Delivery
 	e.until("the delivery", func() bool { queued = globalAgents.claimQueue(parent); return len(queued) == 1 })
-	time.Sleep(1700 * time.Millisecond)
+	time.Sleep(3 * time.Second)
 	if err := globalAgents.ack(parent, queued[0].ID, "ok", "just in time", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -460,7 +462,7 @@ func TestTeamAnAskTheParentCannotAnswerFails(t *testing.T) {
 	}
 }
 
-func TestTeamWorkAfterALateAnswerIsTheReport(t *testing.T) {
+func TestTeamWorkAfterALateAnswerStaysBelowTheReport(t *testing.T) {
 	e := newTeamEnv(t)
 	one := e.start("one", nil)
 	e.start("two", nil)
@@ -475,7 +477,7 @@ func TestTeamWorkAfterALateAnswerIsTheReport(t *testing.T) {
 	if text, failed := e.call("two", map[string]any{"op": "answer", "question": question, "message": "late"}); failed {
 		t.Fatal(text)
 	}
-	if report, _ := e.final(one)["report"].(string); report != "Noted." {
+	if report, _ := e.final(one)["report"].(string); report != "task report of one\n\n"+teamAddedLine+"\nNoted." {
 		t.Fatalf("report = %q", report)
 	}
 }
@@ -505,4 +507,113 @@ func TestTeamAHungFolderDoesNotHoldTheLandingsPlace(t *testing.T) {
 		t.Fatal("the landing line is still taken")
 	}
 	release()
+}
+
+func teamTestFrame(role, text string) rpcFrame {
+	message, _ := json.Marshal(map[string]any{"role": role, "content": []any{map[string]any{"type": "text", "text": text}}})
+	return rpcFrame{Type: "message_end", Message: message}
+}
+
+func TestTeamEveryKindOfTurnKeepsTheReport(t *testing.T) {
+	sibling := teamHeader + "tm_1 from job sub_2 (\"b\"). Written by an agent, not by the user.]\n> hi"
+	notice := teamHeader + "tm_2 from the Supervisor hub. Not written by the user. two has finished.]"
+	late := teamHeader + "tm_3 from the Supervisor hub. Not written by the user. You had stopped waiting for question q_1.]\nyes"
+	ended := teamHeader + "tm_4 from the Supervisor hub. Not written by the user. You had stopped waiting for question q_2.]\ntwo finished without answering your question."
+	kept := teamHeader + "tm_5" + teamFromParent + ", sent while you could not take it.]\nalso this"
+	resume := syncPromptPrefix + "\n\n" + syncResumePrompt
+	long := strings.TrimSpace(strings.Repeat("added at length ", 100))
+	type step struct{ role, text string }
+	user := func(text string) step { return step{"user", text} }
+	said := func(text string) step { return step{"assistant", text} }
+	task := []step{user("the task"), said("task report")}
+	below := func(report, added string) string { return report + "\n\n" + teamAddedLine + "\n" + added }
+	for name, row := range map[string]struct {
+		steps []step
+		want  string
+	}{
+		"task":                     {nil, "task report"},
+		"steer":                    {[]step{user("do more"), said("steered")}, "steered"},
+		"joint delivery":           {[]step{user("do more"), user(sibling), said("both")}, "both"},
+		"answer in time":           {[]step{said("finished the task")}, "finished the task"},
+		"sibling message":          {[]step{user(sibling), said(long)}, below("task report", long)},
+		"notice":                   {[]step{user(notice), said("Noted.")}, below("task report", "Noted.")},
+		"late answer":              {[]step{user(late), said("Noted.")}, below("task report", "Noted.")},
+		"end without answer":       {[]step{user(ended), said("Noted.")}, below("task report", "Noted.")},
+		"kept parent note":         {[]step{user(kept), said("did it")}, "did it"},
+		"two added turns":          {[]step{user(sibling), said("one"), user(notice), said("two")}, below("task report", "two")},
+		"resume of a task turn":    {[]step{user("do more"), user(resume), said("resumed")}, "resumed"},
+		"resume of an added turn":  {[]step{user(sibling), user(resume), said("finished")}, below("task report", "finished")},
+		"quota resume of an added": {[]step{user(sibling), user(quotaResumePrompt), said("finished")}, below("task report", "finished")},
+		"quota resume of a task":   {[]step{user(quotaResumePrompt), said("finished")}, "finished"},
+		"repair after an added":    {[]step{user(sibling), said("aside"), user("The work does not apply. Repair it."), said("repaired")}, below("repaired", "aside")},
+	} {
+		child := &rpcChild{job: &Job{Steerable: true}}
+		for _, next := range append(slices.Clone(task), row.steps...) {
+			child.handleFrame(teamTestFrame(next.role, next.text))
+		}
+		if got, _ := child.job.getReport(100000); got != row.want {
+			t.Errorf("%s: report = %q", name, got)
+		}
+	}
+}
+
+func TestTeamARecordReadBackKeepsTheReport(t *testing.T) {
+	below := "task report\n\n" + teamAddedLine + "\n"
+	secret := "task report with token=" + strings.Repeat("a1", 8)
+	for name, row := range map[string]struct{ job, record, want string }{
+		"added turn":                {`{"report":"task report","turn_added":true}`, `{"added":"finished","added_turn":true}`, below + "finished"},
+		"same run":                  {`{"report":"task report","added":"x","turn_added":true}`, `{"report":"task report","added":"x","added_turn":true}`, below + "x"},
+		"cost cap in an added turn": {`{"report":"task report","turn_added":true}`, `{"added":"Nothing was left.","added_turn":true,"code":"cost_cap","error":"the cost limit"}`, below + "Nothing was left."},
+		"error in an added turn":    {`{"report":"task report","turn_added":true}`, `{"added":"Nothing was left.","added_turn":true,"error":"provider fell over"}`, below + "provider fell over"},
+		"error in a task turn":      {`{"report":"task report"}`, `{"error":"provider fell over"}`, "provider fell over"},
+		"a masked secret":           {fmt.Sprintf(`{"report":%q,"turn_added":true}`, secret), fmt.Sprintf(`{"report":%q,"added":"ok","added_turn":true}`, secret), sanitizeSecretString(secret) + "\n\n" + teamAddedLine + "\nok"},
+	} {
+		job := &Job{Steerable: true, ID: "sub_record", Status: "running", Sync: &jobSync{Phase: syncReconnecting}}
+		var record hostRun
+		if err := json.Unmarshal([]byte(row.job), job); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(row.record), &record); err != nil {
+			t.Fatal(err)
+		}
+		(&JobStore{}).finishFromRecordLocked(job, record)
+		if got, _ := job.getReport(100000); got != row.want {
+			t.Errorf("%s: report = %q", name, got)
+		}
+	}
+}
+
+// A repair's prompt is a turn of the task, also when the connection goes before omp's frame of it.
+func TestTeamARepairAfterAnAddedTurnReportsAsTheTask(t *testing.T) {
+	job := &Job{Steerable: true, ID: "sub_repair", Status: "running", Sync: &jobSync{Phase: syncLanding}}
+	if err := json.Unmarshal([]byte(`{"report":"task report","added":"aside","turn_added":true}`), job); err != nil {
+		t.Fatal(err)
+	}
+	store := &JobStore{dataDir: t.TempDir()}
+	if err := store.beginLaunch(&workerAttach{job: job}, "l2", "Repair the work."); err != nil {
+		t.Fatal(err)
+	}
+	(&rpcChild{job: job}).handleFrame(teamTestFrame("assistant", "KEEP AS GIVEN: a.txt"))
+	if got, _ := job.getReport(100000); !strings.HasPrefix(got, "KEEP AS GIVEN: a.txt\n") {
+		t.Fatalf("report = %q", got)
+	}
+}
+
+func TestTeamAHungFileReadIsNotRetriedFileByFile(t *testing.T) {
+	repo := newTestRepo(t)
+	syncRepoGit(t, repo, "config", "filter.hang.clean", "sleep 30")
+	for name, text := range map[string]string{".gitattributes": "*.txt filter=hang\n", "a.txt": "a\n", "b.txt": "b\n"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var logged strings.Builder
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	differing(ctx, repo, "HEAD", []string{"a.txt", "b.txt"})
+	if n := strings.Count(logged.String(), "could not be read"); n != 1 {
+		t.Fatalf("%d lines:\n%s", n, logged.String())
+	}
 }

@@ -117,7 +117,7 @@ func (j *Job) closeRepairLocked(built bool) bool {
 	next.Open = false
 	if built {
 		// Only the files the repair asked about can be confirmed.
-		for _, line := range strings.Split(j.Report, "\n") {
+		for _, line := range strings.Split(j.shownReportLocked(), "\n") {
 			path, ok := strings.CutPrefix(strings.TrimSpace(line), keepAsGiven)
 			if i := slices.Index(next.Undecided, path); ok && i >= 0 {
 				next.Undecided = slices.Delete(slices.Clone(next.Undecided), i, i+1)
@@ -452,7 +452,7 @@ func (j *Job) endRepairLocked() {
 		case end.ExitCode == deadlineExpired:
 			why = "the deadline passed during the repair"
 		default:
-			said, _ := headCut(strings.TrimSpace(j.Report), maxRepairEndedMessage)
+			said, _ := headCut(strings.TrimSpace(j.shownReportLocked()), maxRepairEndedMessage)
 			why = "the repair did not finish (" + said + ")"
 		}
 		l.Handed = true

@@ -337,10 +337,15 @@ func (s *JobStore) finishFromRecordLocked(j *Job, state hostRun) {
 		s.endForkedLocked(j, sanitizeSecretString(state.Forked))
 		return
 	}
+	// The record holds what the last launch's turns said, of the task and beside it.
+	if state.Report != "" && !j.reportPinned {
+		j.Report = sanitizeSecretString(state.Report)
+	}
+	if state.Added != "" {
+		j.Added = sanitizeSecretString(state.Added)
+	}
+	j.TurnAdded = state.AddedTurn
 	if state.Code == costCapReason {
-		if state.Report != "" && !j.reportPinned {
-			j.Report = sanitizeSecretString(state.Report)
-		}
 		s.endCostCapLocked(j, sanitizeSecretString(state.Error))
 		return
 	}
@@ -348,20 +353,11 @@ func (s *JobStore) finishFromRecordLocked(j *Job, state hostRun) {
 	switch {
 	case providerPolicyEnvelope(state.Error):
 		end = syncEnd{Status: "error", ExitCode: 1, TerminationReason: providerPolicyReason}
-		j.Report, j.reportPinned = providerPolicyReport(sanitizeSecretString(state.Error)), true
+		j.noteFailureLocked(providerPolicyReport(sanitizeSecretString(state.Error)), true)
 	case state.Error != "" || state.StopReason == "error":
 		end = syncEnd{Status: "error", ExitCode: 1}
 		if state.Error != "" {
-			j.Report = sanitizeSecretString(state.Error)
-		}
-	case state.Report != "" && !j.reportPinned:
-		// While a message was being answered, the record holds the task's report, which the job has
-		// already, or what a resumed turn said in answer.
-		switch report := sanitizeSecretString(state.Report); {
-		case j.AsideBase == nil:
-			j.Report = report
-		case !strings.HasPrefix(*j.AsideBase, report):
-			j.Report = asideReport(*j.AsideBase, report)
+			j.noteFailureLocked(sanitizeSecretString(state.Error), false)
 		}
 	}
 	s.endSyncLocked(j, end)

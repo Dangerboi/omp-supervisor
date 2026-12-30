@@ -1641,7 +1641,7 @@ export async function runHost() {
                 // A connection lost unnoticed leaves the earlier omp on this session.
                 held = await takeCheckout(paths, jobId, "run", { hub_id: input.hub_id, launch_id: launch }, { stops: ["run", "exec", "collect"] });
                 // The record is there before anything slow, so that a later launch or a question finds this one.
-                run = newRun(runRecord(paths, jobId), held, input.session_id || "", () => closing, stop);
+                run = newRun(runRecord(paths, jobId), held, input.session_id || "", input.added_turn === true, () => closing, stop);
                 process.on("SIGHUP", stop);
             }
             if (options.args.includes("--parent-session-id") && !supportsParentSessionId(binary)) {
@@ -2231,32 +2231,39 @@ export function runState(jobId, home = os.homedir()) {
     const record = HOST_ID.test(jobId) ? readMarker(runRecord(paths, jobId)) : undefined;
     if (!record?.token)
         return { state: "unknown" };
-    const { token, launch_id, session_id, report, stop_reason, error, code, forked, exit_code } = record;
+    const { token, launch_id, session_id, report, added, added_turn, stop_reason, error, code, forked, exit_code } = record;
     const alive = () => {
         const { owner } = lastOwner(paths, jobId);
         return owner?.token === token && ownerAlive(owner);
     };
-    return { state: record.finished ? "finished" : alive() ? "running" : "stopped", launch_id, session_id, report, stop_reason, error, code, forked, exit_code };
+    return { state: record.finished ? "finished" : alive() ? "running" : "stopped", launch_id, session_id, report, added, added_turn, stop_reason, error, code, forked, exit_code };
 }
-const TEAM_ASIDE = /^\[Team message \S+ from (?!the session that started you|the Supervisor hub\. Not written by the user\. You had stopped waiting for question )/;
+const TEAM_ASIDE = /^\[Team message \S+ from (?!the session that started you)/;
 function assistantText(message) {
     return messageText(message.content).slice(0, WATCH_TEXT_LIMIT);
 }
 // Follows omp's frames as they pass and keeps the session id and the last finished turn in the record.
 function frameWatcher(record, save, stopping, finished) {
-    let parts = [], size = 0, skipping = false, endChunk = "", report = "", stopReason = "", failure = "", aside = false, asked = false;
-    const note = message => {
-        // What is said after a message of another job or of the hub is not the task's report, unless one
-        // reply answers it and a prompt together.
+    let parts = [], size = 0, skipping = false, endChunk = "", report = "", stopReason = "", failure = "", added = "", asked = false, resuming = record.added_turn;
+    const note = (message, last) => {
+        // One reply to a message of another job or of the hub and to a prompt together is the report. A
+        // launch that resumes an added turn goes on with it, whatever its prompt says.
         if (message?.role === "user") {
-            aside = !asked && TEAM_ASIDE.test(messageText(message.content));
-            asked = !aside;
+            if (resuming)
+                resuming = false;
+            else {
+                record.added_turn = !asked && TEAM_ASIDE.test(messageText(message.content));
+                asked = !record.added_turn;
+            }
         }
         if (message?.role !== "assistant")
             return;
         asked = false;
-        if (!aside)
-            report = assistantText(message) || report;
+        const text = assistantText(message);
+        if (!record.added_turn)
+            report = text || report;
+        else if (!last) // the last message of a run may be the task's own
+            added = text || added;
         stopReason = message.stopReason || "";
         failure = stopReason === "error" || stopReason === "aborted"
             ? String(message.errorMessage || `Inference ended with ${stopReason}`).slice(0, WATCH_TEXT_LIMIT) : "";
@@ -2265,7 +2272,7 @@ function frameWatcher(record, save, stopping, finished) {
         // A turn cut off because the launcher is ending omp did not finish.
         if (stopReason === "aborted" && stopping())
             return;
-        Object.assign(record, { finished: true, report, stop_reason: stopReason, error: failure });
+        Object.assign(record, { finished: true, report, added, stop_reason: stopReason, error: failure });
         save();
         finished();
     };
@@ -2315,7 +2322,7 @@ function frameWatcher(record, save, stopping, finished) {
         else if (type === "agent_end") {
             if (frame.isTerminal === false)
                 return;
-            note(Array.isArray(frame.messages) ? frame.messages.findLast(message => message?.role === "assistant") : undefined);
+            note(Array.isArray(frame.messages) ? frame.messages.findLast(message => message?.role === "assistant") : undefined, true);
             finish();
         }
         // Only the launch's own prompt ends the record when it is refused, and the cost cap.
@@ -2474,9 +2481,9 @@ export function redaction(secret) {
 // The record of one launch, under the checkout it holds. omp's output goes on to the hub as it is, except
 // that a secret given to omp is masked before it is passed on or recorded; a hub that stops reading, or is
 // gone, does not stop the record. end asks the launcher to stop omp.
-function newRun(file, held, sessionId, stopping, end) {
+function newRun(file, held, sessionId, addedTurn, stopping, end) {
     const token = held.token;
-    const record = { token, launch_id: held.record.launch_id, session_id: sessionId };
+    const record = { token, launch_id: held.record.launch_id, session_id: sessionId, added_turn: addedTurn };
     writeMarker(file, record);
     const save = () => {
         try {

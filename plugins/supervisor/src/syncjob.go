@@ -753,6 +753,10 @@ func (s *JobStore) beginLaunch(attach *workerAttach, launchID, prompt string) er
 		return fmt.Errorf("job %s ended before omp started", j.ID)
 	}
 	j.Sync.LaunchID, j.Sync.Unsent = launchID, prompt
+	// Any prompt but a resume starts a turn of the task, whether or not omp's frame of it is heard.
+	if !resumes(prompt) {
+		j.TurnAdded = false
+	}
 	if !attach.reconnect && attach.attempt == 0 && (j.Sync.Phase == syncPreparing || j.Sync.Phase == syncSetup) {
 		j.Sync.Phase = syncWorking
 	}
