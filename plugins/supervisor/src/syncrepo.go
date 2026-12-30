@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +25,10 @@ type repoSnapshot struct {
 	Base      string // the snapshot commit
 	Clean     bool   // Base == Head
 	Warnings  []string
+
+	jobID   string
+	objects string   // temporary folder of the snapshot's new objects, "" once moved or discarded
+	env     []string // lets git read them
 }
 
 const (
@@ -132,22 +137,35 @@ func gitCommit(ctx context.Context, root, rev string) (string, error) {
 	return id, err
 }
 
-func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (*repoSnapshot, error) {
+// repoCommonDir returns the git common dir of the checkout cwd is in, and refuses a folder a
+// snapshot cannot be taken of.
+func repoCommonDir(ctx context.Context, cwd string) (string, error) {
 	if info, err := os.Stat(cwd); err != nil {
-		return nil, fmt.Errorf("cannot sync from %q: %w", cwd, err)
+		return "", fmt.Errorf("cannot sync from %q: %w", cwd, err)
 	} else if !info.IsDir() {
-		return nil, fmt.Errorf("cannot sync from %q: it is not a directory", cwd)
+		return "", fmt.Errorf("cannot sync from %q: it is not a directory", cwd)
 	}
 	kind, err := gitOutput(ctx, cwd, nil, "rev-parse", "--is-bare-repository", "--is-inside-work-tree")
 	if err != nil {
-		return nil, fmt.Errorf("cannot sync from %q: it must be inside a git repository: %w", cwd, err)
+		return "", fmt.Errorf("cannot sync from %q: it must be inside a git repository: %w", cwd, err)
 	}
 	switch kind {
 	case "false\ntrue":
 	case "true\nfalse":
-		return nil, fmt.Errorf("cannot sync from %q: it is a bare repository; use a worktree of it", cwd)
+		return "", fmt.Errorf("cannot sync from %q: it is a bare repository; use a worktree of it", cwd)
 	default:
-		return nil, fmt.Errorf("cannot sync from %q: it is not inside a working tree; use a directory of the checkout", cwd)
+		return "", fmt.Errorf("cannot sync from %q: it is not inside a working tree; use a directory of the checkout", cwd)
+	}
+
+	return gitOutput(ctx, cwd, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
+}
+
+// takeSnapshot commits the files of the checkout cwd is in without changing the repository: new
+// objects go to a temporary folder until keep, and no ref is written before it.
+func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (_ *repoSnapshot, err error) {
+	commonDir, err := repoCommonDir(ctx, cwd)
+	if err != nil {
+		return nil, err
 	}
 
 	shallow, err := gitOutput(ctx, cwd, nil, "rev-parse", "--is-shallow-repository")
@@ -158,7 +176,12 @@ func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (*rep
 		return nil, fmt.Errorf("cannot sync from %q: this repo is a shallow clone, whose history cannot be copied; run `git fetch --unshallow` first", cwd)
 	}
 
-	snap := &repoSnapshot{}
+	snap := &repoSnapshot{CommonDir: commonDir, jobID: jobID}
+	defer func() {
+		if err != nil {
+			snap.discard()
+		}
+	}()
 	if snap.Root, err = gitOutput(ctx, cwd, nil, "rev-parse", "--show-toplevel"); err != nil {
 		return nil, err
 	}
@@ -167,9 +190,6 @@ func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (*rep
 		return nil, err
 	}
 	snap.Subdir = strings.TrimSuffix(prefix, "/")
-	if snap.CommonDir, err = gitOutput(ctx, snap.Root, nil, "rev-parse", "--path-format=absolute", "--git-common-dir"); err != nil {
-		return nil, err
-	}
 	ref, err := gitOutput(ctx, snap.Root, nil, "symbolic-ref", "-q", "HEAD")
 	if err != nil && gitExitCode(err) != 1 {
 		return nil, err
@@ -198,7 +218,10 @@ func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (*rep
 		if err := copyIndex(ctx, snap.Root, index); err != nil {
 			return nil, err
 		}
-		indexEnv = []string{"GIT_INDEX_FILE=" + index}
+		if err := snap.openObjects(ctx); err != nil {
+			return nil, err
+		}
+		indexEnv = append([]string{"GIT_INDEX_FILE=" + index}, snap.env...)
 		if snap.Base, err = commitWorktree(ctx, snap.Root, jobID, snap.Head, indexEnv); err != nil {
 			return nil, fmt.Errorf("snapshot of %q failed: %w", snap.Root, err)
 		}
@@ -218,10 +241,133 @@ func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (*rep
 		snap.Warnings = append(snap.Warnings, "Git LFS content is not carried: files using the lfs filter arrive as pointers")
 	}
 
-	if _, err := gitOutput(ctx, snap.Root, nil, "update-ref", syncRefPrefix+jobID+"/base", snap.Base); err != nil {
-		return nil, err
-	}
 	return snap, nil
+}
+
+const (
+	snapshotObjectsPrefix = "omp-supervisor-snapshot-"
+	snapshotOwnerFile     = "hub.pid"
+)
+
+// openObjects makes the snapshot's object folder inside the repository's own, so that moving an
+// object in is a rename, and removes what hubs that were killed left there.
+func (s *repoSnapshot) openObjects(ctx context.Context) error {
+	objects, err := gitOutput(ctx, s.Root, nil, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return err
+	}
+	dropLeftObjects(objects)
+	if s.objects, err = os.MkdirTemp(objects, snapshotObjectsPrefix); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(s.objects, snapshotOwnerFile), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		return err
+	}
+	alternate := objects
+	// git splits the list at the path separator unless an entry is quoted.
+	if strings.ContainsRune(alternate, os.PathListSeparator) || strings.HasPrefix(alternate, `"`) {
+		alternate = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(alternate) + `"`
+	}
+	s.env = []string{"GIT_OBJECT_DIRECTORY=" + s.objects, "GIT_ALTERNATE_OBJECT_DIRECTORIES=" + alternate}
+	return nil
+}
+
+func dropLeftObjects(objects string) {
+	found, _ := os.ReadDir(objects)
+	for _, entry := range found {
+		if !strings.HasPrefix(entry.Name(), snapshotObjectsPrefix) {
+			continue
+		}
+		dir := filepath.Join(objects, entry.Name())
+		owner, err := os.ReadFile(filepath.Join(dir, snapshotOwnerFile))
+		if err == nil && len(owner) > 0 {
+			if pid, err := strconv.Atoi(string(owner)); err != nil || isProcessAlive(pid) {
+				continue
+			}
+		} else if info, err := entry.Info(); err != nil || time.Since(info.ModTime()) < time.Hour {
+			// Another launch may be about to write its owner file.
+			continue
+		}
+		_ = os.RemoveAll(dir)
+	}
+}
+
+// keep moves the snapshot's objects into the repository and then writes the ref that names them.
+func (s *repoSnapshot) keep(ctx context.Context) error {
+	if s.objects != "" {
+		if err := moveObjects(s.objects, filepath.Dir(s.objects)); err != nil {
+			return fmt.Errorf("cannot keep the snapshot in %q: %w", s.Root, err)
+		}
+		s.discard()
+		s.env = nil
+	}
+	_, err := gitOutput(ctx, s.Root, nil, "update-ref", syncRefPrefix+s.jobID+"/base", s.Base)
+	return err
+}
+
+// discard removes the objects that were not kept.
+func (s *repoSnapshot) discard() {
+	if s.objects != "" {
+		_ = os.RemoveAll(s.objects)
+		s.objects = ""
+	}
+}
+
+// moveObjects moves the loose objects and packs of one object folder into another, which may hold
+// some of them already. A pack's index goes last, since git reads a pack as soon as it has one.
+func moveObjects(from, to string) error {
+	mode := os.FileMode(0o777)
+	if info, err := os.Stat(to); err == nil {
+		mode = info.Mode() & (os.ModePerm | os.ModeSetgid)
+	}
+	dirs, err := os.ReadDir(from)
+	if err != nil {
+		return err
+	}
+	for _, dir := range dirs {
+		name := dir.Name()
+		if !dir.IsDir() || name != "pack" && (len(name) != 2 || strings.Trim(name, "0123456789abcdef") != "") {
+			continue
+		}
+		files, err := os.ReadDir(filepath.Join(from, name))
+		if err != nil {
+			return err
+		}
+		slices.SortStableFunc(files, func(a, b os.DirEntry) int {
+			return cmp.Compare(boolInt(strings.HasSuffix(a.Name(), ".idx")), boolInt(strings.HasSuffix(b.Name(), ".idx")))
+		})
+		target := filepath.Join(to, name)
+		if err := os.Mkdir(target, 0o777); err == nil {
+			// As the repository's own, so that the users who share it can add objects there.
+			if err := os.Chmod(target, mode); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		for _, file := range files {
+			if strings.HasPrefix(file.Name(), "tmp_") {
+				continue
+			}
+			dst := filepath.Join(target, file.Name())
+			if _, err := os.Lstat(dst); err == nil {
+				continue
+			}
+			if err := os.Rename(filepath.Join(from, name, file.Name()), dst); err != nil {
+				if _, there := os.Lstat(dst); there != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 type anyOutput bool
@@ -310,10 +456,10 @@ func commitWorktree(ctx context.Context, root, jobID, head string, indexEnv []st
 		}
 		args = append(args, "-p", head)
 	}
-	return gitOutput(ctx, root, []string{
+	return gitOutput(ctx, root, append([]string{
 		"GIT_AUTHOR_NAME=omp-supervisor", "GIT_AUTHOR_EMAIL=omp-supervisor@localhost",
 		"GIT_COMMITTER_NAME=omp-supervisor", "GIT_COMMITTER_EMAIL=omp-supervisor@localhost",
-	}, append(args, tree)...)
+	}, indexEnv...), append(args, tree)...)
 }
 
 // submoduleWarnings names submodules with changes a gitlink cannot carry, and

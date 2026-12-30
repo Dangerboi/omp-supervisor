@@ -47,7 +47,7 @@ type sizedPath struct {
 // checkSnapshotSize adds up the files in the commits no remote has. A repo without a remote-tracking
 // branch would count its whole history that way, so there only what HEAD lacks counts.
 func checkSnapshotSize(ctx context.Context, snap *repoSnapshot, maxMB int) error {
-	env := []string{"GIT_NO_REPLACE_OBJECTS=1"}
+	env := append([]string{"GIT_NO_REPLACE_OBJECTS=1"}, snap.env...)
 	remote, err := gitOutput(ctx, snap.Root, nil, "for-each-ref", "--count=1", "--format=x", "refs/remotes")
 	if err != nil {
 		return err
@@ -156,7 +156,7 @@ func scanSnapshot(ctx context.Context, snap *repoSnapshot) error {
 		return err
 	}
 	// git has no remerge diff for an octopus merge and says so on stdout, which reads as clean.
-	octopus, err := gitOutput(ctx, snap.Root, []string{"GIT_NO_REPLACE_OBJECTS=1"}, "rev-list", "--min-parents=3", "--max-count=1", snap.Base, "--not", "--remotes")
+	octopus, err := gitOutput(ctx, snap.Root, append([]string{"GIT_NO_REPLACE_OBJECTS=1"}, snap.env...), "rev-list", "--min-parents=3", "--max-count=1", snap.Base, "--not", "--remotes")
 	if err != nil || octopus == "" {
 		return err
 	}
@@ -178,6 +178,7 @@ func runGitleaks(ctx context.Context, bin, off string, snap *repoSnapshot, merge
 		}
 	}
 	cmd.Env = append(cmd.Env, "GIT_NO_REPLACE_OBJECTS=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = append(cmd.Env, snap.env...)
 	report := &cappedBuffer{max: maxScanReport}
 	var complained anyOutput
 	cmd.Stdout, cmd.Stderr = report, &complained

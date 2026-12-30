@@ -99,6 +99,9 @@ func TestSyncHostRoundTripBringsTheHostsEditBack(t *testing.T) {
 	}
 	const jobID, repoKey = "sub_roundtrip", "repo-roundtrip"
 	snap, err := takeSnapshot(ctx, repo, jobID, false)
+	if err == nil {
+		err = snap.keep(ctx)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

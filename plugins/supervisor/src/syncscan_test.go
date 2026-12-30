@@ -3,9 +3,11 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -434,4 +436,46 @@ func TestSizeCountsOnlyWhatIsNew(t *testing.T) {
 		syncRepoGit(t, e.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
 		e.run("go")
 	})
+}
+
+func repoObjects(t *testing.T, repo string) []string {
+	t.Helper()
+	var found []string
+	root := filepath.Join(repo, ".git", "objects")
+	if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() {
+			found = append(found, strings.TrimPrefix(path, root))
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+func TestRefusedLaunchWritesNothingIntoTheRepository(t *testing.T) {
+	for name, keys := range map[string]map[string]any{
+		"not turned on":  {"enabled": false},
+		"over the limit": {"enabled": true, "secret_scan": false, "max_new_mb": 1},
+		"scanner fails":  {"enabled": true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := scanEnv(t, keys)
+			fakeGitleaks(t, "#!/bin/sh\nexit 3\n")
+			writeRepoFile(t, e.repo, "big", strings.Repeat("0123456789abcdef", 1<<17))
+			before := repoObjects(t, e.repo)
+
+			res, receipt := callTool(t, handleRun, e.args("hello"))
+
+			if !res.IsError {
+				t.Fatalf("accepted: %v", receipt)
+			}
+			if after := repoObjects(t, e.repo); !slices.Equal(after, before) {
+				t.Errorf("objects before %v, after %v", before, after)
+			}
+			if refs := e.refs("refs/omp-supervisor"); refs != "" {
+				t.Errorf("refs left: %s", refs)
+			}
+		})
+	}
 }

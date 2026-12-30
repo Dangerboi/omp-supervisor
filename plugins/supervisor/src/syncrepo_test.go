@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -99,6 +100,9 @@ func snapshotTree(t *testing.T, dir, commit string) map[string]string {
 func mustSnapshot(t *testing.T, cwd, jobID string, fromCommit bool) *repoSnapshot {
 	t.Helper()
 	snap, err := takeSnapshot(context.Background(), cwd, jobID, fromCommit)
+	if err == nil {
+		err = snap.keep(context.Background())
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -699,5 +703,67 @@ func TestResultMustMatchTheReportedCommit(t *testing.T) {
 	}
 	if refs := syncRepoGit(t, repo, "for-each-ref", "refs/heads/supervisor", "refs/omp-supervisor/job1/result"); refs != "" {
 		t.Errorf("refs written: %s", refs)
+	}
+}
+
+func TestSnapshotObjectsReachTheRepositoryOnlyWhenKept(t *testing.T) {
+	ctx := context.Background()
+	origin := newTestRepo(t)
+	shared := filepath.Join(filepath.Dir(initTestRepo(t)), "shared clone")
+	syncRepoGit(t, origin, "clone", "-q", "--shared", origin, shared)
+	linked := filepath.Join(filepath.Dir(initTestRepo(t)), "linked")
+	syncRepoGit(t, shared, "worktree", "add", "-q", linked)
+	writeRepoFile(t, linked, "new", "only in the worktree\n")
+
+	var snaps [2]*repoSnapshot
+	for i, job := range []string{"job1", "job2"} {
+		snap, err := takeSnapshot(ctx, linked, job, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snaps[i] = snap
+	}
+	blob := syncRepoGit(t, linked, "hash-object", "new")
+	if err := exec.Command("git", "-C", shared, "cat-file", "-e", blob).Run(); err == nil {
+		t.Fatal("the repository holds the new file before keep")
+	}
+
+	for _, snap := range snaps {
+		if err := snap.keep(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for i, job := range []string{"job1", "job2"} {
+		if got := syncRepoGit(t, shared, "cat-file", "blob", syncRefPrefix+job+"/base:new"); got != "only in the worktree" {
+			t.Errorf("snapshot %d holds %q", i, got)
+		}
+	}
+	syncRepoGit(t, shared, "fsck", "--connectivity-only")
+	if left, _ := filepath.Glob(filepath.Join(shared, ".git", "objects", snapshotObjectsPrefix+"*")); len(left) > 0 {
+		t.Errorf("temporary folders left: %v", left)
+	}
+}
+
+func TestSnapshotRemovesWhatAKilledHubLeft(t *testing.T) {
+	repo := newTestRepo(t)
+	gone := exec.Command("git", "version")
+	if err := gone.Run(); err != nil {
+		t.Fatal(err)
+	}
+	leftover := func(name string, pid int) string {
+		dir := filepath.Join(repo, ".git", "objects", snapshotObjectsPrefix+name)
+		writeRepoFile(t, dir, snapshotOwnerFile, strconv.Itoa(pid))
+		return dir
+	}
+	dead, alive := leftover("dead", gone.Process.Pid), leftover("alive", os.Getpid())
+
+	mustSnapshot(t, repo, "job1", false)
+
+	if _, err := os.Stat(dead); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the folder of a dead hub stayed: %v", err)
+	}
+	if _, err := os.Stat(alive); err != nil {
+		t.Errorf("the folder of a running hub went: %v", err)
 	}
 }

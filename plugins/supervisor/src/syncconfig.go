@@ -224,7 +224,7 @@ func privateEntry(file, folder string) (*configKeys, error) {
 // committedEntry reads the file from the snapshot commit, never from the disk.
 func committedEntry(ctx context.Context, snap *repoSnapshot) (*configKeys, error) {
 	where := committedConfigName + " (as committed to the snapshot)"
-	listing, err := gitOutput(ctx, snap.Root, nil, "ls-tree", "-l", snap.Base, "--", committedConfigName)
+	listing, err := gitOutput(ctx, snap.Root, snap.env, "ls-tree", "-l", snap.Base, "--", committedConfigName)
 	if err != nil || listing == "" {
 		return nil, err
 	}
@@ -237,7 +237,7 @@ func committedEntry(ctx context.Context, snap *repoSnapshot) (*configKeys, error
 		return nil, fmt.Errorf("%s is larger than %d KiB", where, maxCommittedConfig>>10)
 	}
 	var data bytes.Buffer
-	if err := runGit(ctx, snap.Root, nil, nil, &data, "cat-file", "blob", fields[2]); err != nil {
+	if err := runGit(ctx, snap.Root, snap.env, nil, &data, "cat-file", "blob", fields[2]); err != nil {
 		return nil, err
 	}
 	if !json.Valid(data.Bytes()) {
@@ -246,10 +246,9 @@ func committedEntry(ctx context.Context, snap *repoSnapshot) (*configKeys, error
 	return parseConfigKeys(data.Bytes(), where, true)
 }
 
-// loadRepoConfig refuses a repository the user has not turned on. A key of the private entry
-// replaces the committed one.
-func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*repoConfig, error) {
-	file, folder := reposFile(), repoFolder(snap.CommonDir)
+// enabledEntry returns the private entry of a repository the user has turned on.
+func enabledEntry(commonDir string) (*configKeys, error) {
+	file, folder := reposFile(), repoFolder(commonDir)
 	private, err := privateEntry(file, folder)
 	if err != nil {
 		return nil, err
@@ -257,6 +256,23 @@ func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*
 	if private == nil || private.enabled == nil || !*private.enabled {
 		return nil, fmt.Errorf(`sync is not turned on for %s. Only the user turns it on, so ask them first. The entry is %q: {"enabled": true} in %s on the Supervisor host; a %s committed to the repository never turns it on`,
 			folder, folder, file, committedConfigName)
+	}
+	return private, nil
+}
+
+// repoEnabled refuses a repository the user has not turned on, before anything of it is read.
+func repoEnabled(commonDir string) error {
+	_, err := enabledEntry(commonDir)
+	return err
+}
+
+// loadRepoConfig refuses a repository the user has not turned on. A key of the private entry
+// replaces the committed one.
+func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*repoConfig, error) {
+	file := reposFile()
+	private, err := enabledEntry(snap.CommonDir)
+	if err != nil {
+		return nil, err
 	}
 	committed, err := committedEntry(ctx, snap)
 	if err != nil {
