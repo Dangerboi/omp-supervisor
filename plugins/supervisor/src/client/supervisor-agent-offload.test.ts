@@ -139,8 +139,6 @@ test("with the feature off, in a plain folder or without a hub, task is untouche
   const cases: [string, () => void | object][] = [
     ["no repo config", () => rmSync(reposFile())],
     ["off", () => configure({ enabled: false })],
-    ["on request", () => configure({ enabled: true, offload: "on_request" })],
-    ["work waits on its branch", () => configure({ enabled: true, land: "branch" })],
     ["plain folder", () => ({ cwd: home })],
     ["no hub here", () => connect({})],
     ["a client of another machine's hub", () => connect({ url: "https://hub.example.test", token: "t" })],
