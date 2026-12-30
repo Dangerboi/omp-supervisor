@@ -17,13 +17,15 @@ import (
 )
 
 type rpcChild struct {
-	terminalError                     string
-	mu                                sync.Mutex
-	writeMu                           sync.Mutex
-	stdin                             io.WriteCloser
-	closed                            bool
-	seq                               int
-	initialPromptID                   string
+	terminalError   string
+	mu              sync.Mutex
+	writeMu         sync.Mutex
+	stdin           io.WriteCloser
+	closed          bool
+	seq             int
+	initialPromptID string
+	// prompted is closed once the initial prompt is on omp's stdin.
+	prompted                          chan struct{}
 	sends                             int
 	pending                           map[string]chan rpcFrame
 	ready                             chan struct{}
