@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -45,6 +46,12 @@ const (
 const (
 	reposLockStale = 30 * time.Second
 	reposLockWait  = 10 * time.Second
+)
+
+// The rules of git check-ref-format --branch, and no full ref.
+var (
+	branchName   = regexp.MustCompile(`^[^\x00-\x20\x7f~^:?*\[\\]+$`)
+	noBranchName = regexp.MustCompile(`^(-|/|refs/|HEAD$|@$)|(^|/)\.|\.\.|//|@\{|\.lock(/|$)|[/.]$`)
 )
 
 var commandPlatforms = append(slices.Clone(osNeeds), "default")
@@ -163,9 +170,7 @@ func parseConfigKeys(raw json.RawMessage, where string, committed bool) (*config
 			}
 			const want = "a list of branch names such as \"main\", without refs/heads/ and without patterns"
 			// A name no branch can have would protect nothing.
-			if err = decodeValue(value, &keys.protected, want); err == nil && slices.ContainsFunc(keys.protected, func(name string) bool {
-				return name == "" || strings.HasPrefix(name, "refs/") || strings.ContainsAny(name, " \t\r\n*?[\\~^:")
-			}) {
+			if err = decodeValue(value, &keys.protected, want); err == nil && slices.ContainsFunc(keys.protected, func(name string) bool { return !branchName.MatchString(name) || noBranchName.MatchString(name) }) {
 				err = fmt.Errorf("must be %s", want)
 			}
 		case "setup":

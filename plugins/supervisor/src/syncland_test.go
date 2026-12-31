@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -628,5 +629,34 @@ func TestABranchProtectedDuringTheCheckDoesNotMove(t *testing.T) {
 				t.Fatalf("main %s, %d repairs", e.git("log", "--oneline", "main"), len(e.repairPrompts()))
 			}
 		})
+	}
+}
+
+func TestWorkOfAProtectedBranchWaitsForNoOtherLanding(t *testing.T) {
+	e := newLandEnv(t)
+	settings := map[string]any{"check": landBlocked, "protected": []string{"main"}}
+	e.configure(settings)
+	e.git("checkout", "-q", "-b", "topic")
+	first := e.run("[write topic.txt]")
+	e.until("the check", func() bool { return e.lines("checks") == 1 })
+	e.git("checkout", "-q", "main")
+	e.waits(e.run("[write new.txt]"), `"main" is in "protected"`)
+	// The place it had taken is free again.
+	e.hostFile("go", "")
+	e.lands(first)
+	e.git("checkout", "-q", "topic")
+	e.lands(e.run("[write more.txt]"))
+}
+
+func TestProtectedTakesOnlyNamesABranchCanHave(t *testing.T) {
+	for name, good := range map[string]bool{
+		"main": true, "release/1.2": true, "feature_x-1": true, "ä": true,
+		"": false, "refs/heads/main": false, "main/": false, "/main": false, "main.": false, "main.lock": false, "a..b": false,
+		"a//b": false, "-main": false, "main@{0}": false, "@": false, "HEAD": false, "a b": false, "a\tb": false, "release/*": false, "a/.b": false,
+	} {
+		raw, _ := json.Marshal(map[string]any{"protected": []string{name}})
+		if _, err := parseConfigKeys(raw, "here", false); (err == nil) != good {
+			t.Errorf("%q: %v", name, err)
+		}
 	}
 }

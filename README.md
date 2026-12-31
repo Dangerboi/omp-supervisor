@@ -423,7 +423,7 @@ Settings come from two files. Both are read again at every launch.
 | `check` | Yes | Yes | None | Command in the same form as `setup`, run before the work [lands](#landing). |
 | `offload` | Yes | No | `when_full` | When `task` [moves subagents](#subagents-on-other-hosts): `when_full`, `remote_first` or `on_request`. |
 | `land` | Yes | `branch` only | `auto` | `branch` keeps the work from landing. A private `auto` overrides a committed `branch`; `sync.land: "branch"` in the call always applies. |
-| `protected` | Yes | No | None | List of branches, such as `["main"]`. Jobs started on one of them are treated as if `land` were `branch`; work of every other branch lands. In an `ovnfs` checkout the name of the checkout's own branch counts. |
+| `protected` | Yes | No | None | List of branches, such as `["main"]`. Jobs started on one of them are treated as if `land` were `branch`, whatever the case of the name; work of every other branch lands. In an `ovnfs` checkout the name of the checkout's own branch counts. |
 | `repair_tries` | Yes | No | `2` | How often the job's agent may [repair](#repair) a failed landing, from `0` to `10`. |
 | `needs` | Yes | Yes | None | What a host must have when [the hub chooses it](#let-the-hub-choose-the-host). Ignored for a named `machine`. |
 | `proposed`, `proposals` | Yes | No | None | Written by the hub with the [commands it worked out](#proposed-commands). |
@@ -489,7 +489,7 @@ A job that failed, was cancelled or passed its deadline never lands. Its work is
 
 The work of a job that ended `done` waits on that branch, with the reason in `sync.landing.reason`, when:
 
-- `land` is `branch`, or the start branch is `protected`, in the private entry when the landing starts.
+- `land` is `branch`, or the start branch is `protected`, in the private entry when the landing starts or right before the branch moves.
 - The merge has a conflict or a check fails, and [repair](#repair) does not solve it.
 - The job moved or deleted a file you had uncommitted edits in when it started.
 - The work was already [put into your folder](#how-the-work-comes-back-into-the-folder), and the folder has left the branch.

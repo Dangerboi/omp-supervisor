@@ -80,7 +80,7 @@ func TestPlaceThatStaysHereAsksNoHost(t *testing.T) {
 		{"room here", nil, 1},
 		{"on request", map[string]any{"offload": "on_request"}, 3},
 		{"work must wait on its branch", map[string]any{"land": "branch"}, 3},
-		{"the branch is protected", map[string]any{"protected": []string{"main"}}, 3},
+		{"the branch is protected", map[string]any{"protected": []string{"other", "Main"}}, 3},
 	} {
 		e.setEntry(c.entry)
 		machines, slots := e.place(c.n, 0, nil)

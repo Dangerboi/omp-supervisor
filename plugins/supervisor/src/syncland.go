@@ -130,10 +130,43 @@ func (s *JobStore) startLandingLocked(j *Job) func() {
 	}
 }
 
+// keptBySettings is the outcome of work the private entry keeps on its own branch, nil for any other.
+func keptBySettings(st *jobSync) (*configKeys, *landOutcome) {
+	private, err := enabledEntry(st.CommonDir)
+	if err != nil {
+		out := landWait("%v", err)
+		return nil, &out
+	}
+	if why := private.keepsFromLanding(st.Branch); why != "" {
+		out := landWait("%s in the private entry of the repository", why)
+		return nil, &out
+	}
+	return private, nil
+}
+
 func (s *JobStore) runLanding(ctx context.Context, j *Job, wait func(context.Context) (func(), error)) {
 	var outcome landOutcome
-	release, err := wait(ctx)
-	if err != nil {
+	j.mu.RLock()
+	st := *j.Sync
+	moving := st.Landing.Move != nil
+	j.mu.RUnlock()
+	// What will not land holds nobody up and waits for nobody. A write a restart cut off is settled first.
+	var kept *landOutcome
+	line := ctx
+	if !moving {
+		if _, kept = keptBySettings(&st); kept != nil {
+			left, leave := context.WithCancel(ctx)
+			leave()
+			line = left
+		}
+	}
+	release, err := wait(line)
+	if kept != nil {
+		outcome = *kept
+		if err == nil {
+			release()
+		}
+	} else if err != nil {
 		outcome = landWait("%s, while waiting for another landing in this repository", landCanceledBy)
 	} else {
 		var taken bool
@@ -215,12 +248,9 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	j.mu.RUnlock()
 
 	// Both may have changed since the launch.
-	private, err := enabledEntry(st.CommonDir)
-	if err != nil {
-		return landWait("%v", err)
-	}
-	if why := private.keepsFromLanding(st.Branch); why != "" {
-		return landWait("%s in the private entry of the repository", why)
+	private, kept := keptBySettings(&st)
+	if kept != nil {
+		return *kept
 	}
 	if len(st.Unfinished) > 0 {
 		out := landWait("the agent left an unfinished %s", strings.Join(st.Unfinished, " and "))
@@ -419,12 +449,8 @@ func (s *JobStore) landOnBranch(ctx context.Context, j *Job, st *jobSync, t *tar
 		return landWait("%s", j.noSession()), false
 	}
 	// The user may have changed the settings since the check started.
-	private, err := enabledEntry(st.CommonDir)
-	if err != nil {
-		return landWait("%v", err), false
-	}
-	if why := private.keepsFromLanding(st.Branch); why != "" {
-		return landWait("%s in the private entry of the repository", why), false
+	if _, kept := keptBySettings(st); kept != nil {
+		return *kept, false
 	}
 	return s.moveLanding(ctx, j, t, commit, verified, verified && landed != tree)
 }
