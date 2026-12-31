@@ -890,7 +890,7 @@ function syncLine(sync, jobId) {
     // Uncut: the commands that finish and undo a half written folder have to stay whole.
     if (landing?.partial) return `${landing.apply ? "Your folder holds part of the change" : "A worktree holds part of the landing"}. ${landing.partial} Its work is on ${sync.branch}${diff}.${beside}`;
     if (landing?.apply && landing.state === "waiting" && landing.reason) {
-        const yours = landing.handed ? " This is yours to solve now: bring what you need from that branch into your folder; if you cannot, ask the user." : "";
+        const yours = landing.handed ? " This is yours to solve now: bring the files you need from that branch into your folder, without a `git merge`: its history can hold older uncommitted edits of the user. If you cannot, ask the user." : "";
         return `Nothing was changed in your folder, because ${oneLine(landing.reason, 1500)}. Its work is on ${sync.branch}${diff}.${beside}${yours}`;
     }
     if (landing?.state === "waiting" && landing.reason) {

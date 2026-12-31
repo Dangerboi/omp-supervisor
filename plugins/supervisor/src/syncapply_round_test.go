@@ -372,7 +372,7 @@ func TestAKilledWriteIsReportedWithCommandsThatStayUntilTheCheckoutGoes(t *testi
 
 // Work of a folder that was switched meanwhile belongs to the branch it was started from.
 func TestAppliedWorkGoesOntoItsStartBranchOnceTheFolderLeftIt(t *testing.T) {
-	const inFolder = "put into the folder or fitted to its files"
+	const inFolder = "may have been put into the folder or fitted to its files"
 	clean := func(t *testing.T) *syncEnv {
 		e := newLandEnv(t)
 		writeRepoFile(t, e.repo, "both.txt", "one\n")
@@ -599,16 +599,34 @@ func TestAppliedWorkGoesOntoItsStartBranchOnceTheFolderLeftIt(t *testing.T) {
 		e.git("checkout", "-q", "-b", "elsewhere")
 		e.waits(e.job(e.steer(job, "[write second.txt]")), inFolder)
 	})
-	t.Run("a follow-up that adds nothing to the branch does not wait", func(t *testing.T) {
+	t.Run("a follow-up with nothing for the branch does not claim that it has the work", func(t *testing.T) {
 		e, job := started(t)
 		e.release(job)
 		e.lands(job)
-		commitAll(t, e.repo, "taken")
 		e.git("checkout", "-q", "-b", "elsewhere")
-		next := e.job(e.steer(job, "a question"))
-		if view, ok := syncOf(t, e.final(next))["landing"].(map[string]any); ok && strings.Contains(fmt.Sprint(view["reason"]), inFolder) {
+		view, _ := syncOf(t, e.final(e.job(e.steer(job, "a question"))))["landing"].(map[string]any)
+		if reason := fmt.Sprint(view["reason"]); strings.Contains(reason, "already holds") || view["state"] == "landed" {
 			t.Fatalf("landing %v", view)
 		}
+	})
+	t.Run("a draft that the job and the branch both moved stays out", func(t *testing.T) {
+		e := clean(t)
+		writeRepoFile(t, e.repo, "d/a.txt", lines(nil))
+		writeRepoFile(t, e.repo, "d/b.txt", lines(map[int]string{1: "b"}))
+		commitAll(t, e.repo, "a folder")
+		writeRepoFile(t, e.repo, "d/x.txt", lines(map[int]string{1: "x", 5: "private"}))
+		job := e.atWork("")
+		if err := os.Rename(filepath.Join(e.hostCheckout(job.ID), "d", "x.txt"), filepath.Join(e.hostCheckout(job.ID), "d", "y.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(e.repo, "d", "x.txt")); err != nil {
+			t.Fatal(err)
+		}
+		e.git("mv", "d", "e")
+		commitAll(t, e.repo, "renamed")
+		e.git("checkout", "-q", "-b", "elsewhere")
+		e.release(job)
+		e.waits(job, "uncommitted edits you had when it started")
 	})
 	t.Run("a draft in a file the branch renamed stays out", func(t *testing.T) {
 		e := clean(t)
