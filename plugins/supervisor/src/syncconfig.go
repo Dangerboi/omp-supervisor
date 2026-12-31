@@ -27,7 +27,9 @@ const (
 type repoConfig struct {
 	Setup, Check, EnvFile string
 	// Land is "branch" for a repository whose work always waits on its branch.
-	Land       string
+	Land string
+	// Protected are branches whose jobs are kept as if Land were "branch".
+	Protected  []string
 	Needs      []string
 	SecretScan bool
 	HostCopies map[string]string
@@ -52,6 +54,7 @@ type configKeys struct {
 	enabled, secretScan *bool
 	setup, check        map[string]string
 	needs               []string
+	protected           []string
 	envFile             *string
 	land                *string
 	hostCopies          map[string]string
@@ -154,6 +157,14 @@ func parseConfigKeys(raw json.RawMessage, where string, committed bool) (*config
 				err = fmt.Errorf("must be %s", want)
 			}
 			keys.land = &land
+		case "protected":
+			if committed {
+				return nil, fmt.Errorf("%s: %q cannot be set by a committed file; it belongs in the private %s", where, name, reposFile())
+			}
+			const want = "a list of branch names"
+			if err = decodeValue(value, &keys.protected, want); err == nil && slices.Contains(keys.protected, "") {
+				err = fmt.Errorf("must be %s", want)
+			}
 		case "setup":
 			keys.setup, err = decodeCommand(value)
 		case "check":
@@ -368,8 +379,29 @@ func committedEntry(ctx context.Context, snap *repoSnapshot) (*configKeys, error
 	return parseConfigKeys(data.Bytes(), where, true)
 }
 
+// keptFromLanding is why work started on branch never leaves its own, or "".
+func keptFromLanding(land string, protected []string, branch string) string {
+	switch {
+	case land == landBranch:
+		return `"land" is "branch"`
+	case slices.Contains(protected, branch):
+		return fmt.Sprintf(`%q is in "protected"`, branch)
+	}
+	return ""
+}
+
+func (cfg *repoConfig) keepsFromLanding(branch string) string {
+	return keptFromLanding(cfg.Land, cfg.Protected, branch)
+}
+
 // The private entry may have changed since the job was launched.
-func (k *configKeys) keepsFromLanding() bool { return k.land != nil && *k.land == landBranch }
+func (k *configKeys) keepsFromLanding(branch string) string {
+	land := ""
+	if k.land != nil {
+		land = *k.land
+	}
+	return keptFromLanding(land, k.protected, branch)
+}
 
 func enabledEntry(commonDir string) (*configKeys, error) {
 	folder, err := entryFolder(commonDir)
@@ -419,7 +451,7 @@ func loadRepoConfig(ctx context.Context, snap *repoSnapshot, platform string) (*
 	if err != nil {
 		return nil, err
 	}
-	cfg := &repoConfig{SecretScan: true, MaxNewMB: defaultMaxNewMB, HostCopies: private.hostCopies}
+	cfg := &repoConfig{SecretScan: true, MaxNewMB: defaultMaxNewMB, HostCopies: private.hostCopies, Protected: private.protected}
 	layers := []*configKeys{private}
 	if committed != nil {
 		layers = []*configKeys{committed, private}

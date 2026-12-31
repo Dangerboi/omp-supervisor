@@ -306,12 +306,12 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Jo
 	}
 	logFile.Close()
 
-	if spec.Sync.Land == landApply && config.Land == landBranch {
-		return nil, fmt.Errorf(`"land" is "branch" for this repository, so no work may be written into the folder; nothing was started`)
-	}
 	land := spec.Sync.Land
-	if config.Land == landBranch {
-		land = config.Land
+	if why := config.keepsFromLanding(snap.Branch); why != "" {
+		if land == landApply {
+			return nil, fmt.Errorf("%s for this repository, so no work may be written into the folder; nothing was started", why)
+		}
+		land = landBranch
 	}
 	agent := spec.Sync.agent
 	var kept *jobAgent

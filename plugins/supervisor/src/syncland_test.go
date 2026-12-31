@@ -576,3 +576,32 @@ func TestCleanerRemovesLandedAndCheckCheckouts(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkOfAProtectedBranchStaysOnItsOwn(t *testing.T) {
+	e := newLandEnv(t)
+	e.configure(map[string]any{"protected": []string{"main"}})
+	tip := e.git("rev-parse", "main")
+	job := e.run("[write new.txt]")
+	if result := e.final(job); syncOf(t, result)["landed"] == true || e.branchFile(job, "new.txt") != "new.txt" {
+		t.Fatalf("result: %v", result)
+	}
+	if res, run := callTool(t, handleRun, e.applyArgs("never")); !res.IsError || !strings.Contains(run["__error_text"].(string), `"main" is in "protected"`) {
+		t.Fatalf("run: %v", run)
+	}
+
+	e.git("checkout", "-q", "-b", "topic")
+	e.lands(e.run("[write topic.txt]"))
+	e.lands(e.applying(e.applyArgs("[write applied.txt]")))
+	if e.git("show", "topic:topic.txt") != "topic.txt" || e.read("applied.txt") != "applied.txt\n" || e.git("rev-parse", "main") != tip {
+		t.Fatalf("topic %s, main %s", e.git("log", "--oneline", "topic"), e.git("log", "--oneline", "main"))
+	}
+	// Where the folder is by then does not count, and neither does what was allowed at the launch.
+	e.configure(map[string]any{"protected": []string{}})
+	e.git("checkout", "-q", "main")
+	later := e.run("[write later.txt] [hold]")
+	e.holding(later, len(e.prompts()))
+	e.git("checkout", "-q", "topic")
+	e.configure(map[string]any{"protected": []string{"main"}})
+	e.release(later)
+	e.waits(later, `"main" is in "protected"`)
+}

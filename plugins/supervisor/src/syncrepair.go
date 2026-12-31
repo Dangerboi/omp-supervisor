@@ -361,13 +361,17 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	if err == nil && private.repairTries != nil {
 		limit = *private.repairTries
 	}
+	kept := ""
+	if err == nil {
+		kept = private.keepsFromLanding(st.Branch)
+	}
 	switch {
 	case ctx.Err() != nil:
 		return canceled()
 	case err != nil:
 		return false, landWait("%v: %s", err, f.reason)
-	case private.keepsFromLanding():
-		return false, landWait(`"land" is "branch" in the private entry of the repository, so no repair was tried: %s`, f.reason)
+	case kept != "":
+		return false, landWait("%s in the private entry of the repository, so no repair was tried: %s", kept, f.reason)
 	case limit == 0:
 		return handed("")
 	case tries >= limit:

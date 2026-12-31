@@ -219,8 +219,8 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	if err != nil {
 		return landWait("%v", err)
 	}
-	if private.keepsFromLanding() {
-		return landWait(`"land" is "branch" in the private entry of the repository`)
+	if why := private.keepsFromLanding(st.Branch); why != "" {
+		return landWait("%s in the private entry of the repository", why)
 	}
 	if len(st.Unfinished) > 0 {
 		out := landWait("the agent left an unfinished %s", strings.Join(st.Unfinished, " and "))
