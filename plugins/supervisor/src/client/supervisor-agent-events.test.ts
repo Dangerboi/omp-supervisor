@@ -25,12 +25,13 @@ async function harness({ sync = undefined as object | undefined, status = "done"
       .then((text: string) => { heard.push("turn over"); return text; }, () => { heard.push("turn over"); });
     return { done, controller };
   };
-  // As omp does: the hook sees the text as written, the tool gets the user's secrets filled in.
-  const spawnFix = async (message = spawn.message, filled = message) => {
-    await omp.hooks.get("tool_call")({ toolName: "remote", toolCallId: "call", input: { ...spawn, message } }, omp.ctx);
-    return omp.run({ ...spawn, message: filled });
+  // As omp does: the hook sees the call as written, the tool gets the user's secrets filled in.
+  const spawnWith = async (seen: object, filled: object) => {
+    await omp.hooks.get("tool_call")({ toolName: "remote", toolCallId: "call", input: { ...spawn, ...seen } }, omp.ctx);
+    return omp.run({ ...spawn, ...filled });
   };
-  return { ...omp, spawnFix, calls, heard, starts, turn, state: (next: string) => { state = next; } };
+  const spawnFix = () => spawnWith({}, {});
+  return { ...omp, spawnFix, spawnWith, calls, heard, starts, turn, state: (next: string) => { state = next; } };
 }
 
 const spawn = { op: "spawn", name: "Fix", machine: "box-a", message: "Work on kata#ab12." };
@@ -102,13 +103,44 @@ test("a cancel tells the end the job really had, once the hub has settled it", a
   expect(await cancel("canceled", {}, true)).toEqual([]);
 });
 
-test("a secret filled into the task text stays out of the journal, omp's agent and the event", async () => {
+test("following a canceled job does not tell the hub that its work is still wanted", async () => {
+  const h = await harness({ status: "running", cancel: { rpc: { error: { code: -1, message: "busy" } } } });
+  await h.spawnFix();
+  const { done, controller } = h.turn();
+  while (!h.calls.some(call => call.name === "events")) await Bun.sleep(2);
+  controller.abort();
+  await done;
+  const read = h.calls.filter(call => call.name === "events").length;
+  while (!h.calls.some(call => call.name === "status")) await Bun.sleep(2);
+  await Bun.sleep(20);
+  expect(h.calls.filter(call => call.name === "events")).toHaveLength(read);
+});
+
+test("a session that closes during a cancel does not go on asking", async () => {
   const h = await harness({ status: "running" });
-  await h.spawnFix("Use $$token$$.", "Use hunter2.");
-  h.turn();
-  expect(JSON.stringify(h.calls.find(call => call.name === "run")!.args)).toContain("hunter2");
-  expect(h.starts[0].spec.task).toBe("Use $$token$$.");
-  expect(JSON.stringify([h.entries, h.heard, h.starts[0].spec])).not.toContain("hunter2");
+  await h.spawnFix();
+  const { done, controller } = h.turn();
+  while (!h.calls.some(call => call.name === "events")) await Bun.sleep(2);
+  controller.abort();
+  await h.hooks.get("session_shutdown")({}, h.ctx);
+  await done;
+  await Bun.sleep(20);
+  expect(h.calls.some(call => call.name === "status")).toBe(false);
+});
+
+test("a secret filled into a spawn stays out of the journal, omp's agent and the event", async () => {
+  for (const [seen, filled] of [
+    [{ message: "$$TOKEN$$ is the password." }, { message: "hunter2 is the password." }],
+    [{ message: "$$TOKEN$$ is the password.", name: undefined }, { message: "hunter2 is the password.", name: undefined }],
+    [{ message: "Log in.", name: "$$TOKEN$$" }, { message: "Log in.", name: "hunter2" }],
+  ]) {
+    const h = await harness({ status: "running" });
+    await h.spawnWith(seen, filled);
+    h.turn();
+    expect(JSON.stringify(h.calls.find(call => call.name === "run")!.args)).toContain(filled.message);
+    expect(h.starts[0].spec.task).toBe(seen.message);
+    expect(JSON.stringify([h.entries, h.heard, h.starts[0].spec])).not.toMatch(/hunter2/i);
+  }
 });
 
 test("a job taken up again after a restart still has its task text", async () => {

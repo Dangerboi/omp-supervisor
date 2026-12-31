@@ -881,8 +881,10 @@ function workState(sync) {
     const beside = sync.extras > 0 ? { extras: sync.extras } : {};
     if (sync.landed && landing?.apply) return { state: "applied", ...beside };
     if (sync.landed && landing?.commit) return { state: "landed", commit: landing.commit, branch: landing.branch, verified: landing.verified === true && !landing.hooks_changed, ...beside };
-    if (sync.unstarted) return { state: "unstarted" };
-    if (!sync.error && !sync.branch && sync.changed === false && !(sync.extras > 0)) return { state: "unchanged" };
+    if (!sync.error && !sync.branch && !(sync.extras > 0)) {
+        if (sync.unstarted) return { state: "unstarted" };
+        if (sync.changed === false) return { state: "unchanged" };
+    }
     const reason = sync.error || landing?.reason;
     return { state: "waiting", ...(sync.branch ? { branch: sync.branch } : {}), ...(reason ? { reason: String(reason) } : {}), ...(landing?.partial ? { partial: String(landing.partial) } : {}), ...beside };
 }
@@ -1164,7 +1166,7 @@ function createJobTracker(pi) {
         // A synced job keeps running without a process until its work is back.
         if (feed.captureError && !(feed.sync?.phase && !isTerminalStatus(feed.status))) {
             const outcome = await finalReport(job, "error", signal, `\n\nThe Supervisor lost the job's event stream: ${feed.captureError}`);
-            return { status: "error", failed: true, ended: outcome.status, work: outcome.work, text: outcome.text };
+            return { status: "error", failed: true, ended: isTerminalStatus(outcome.status) ? outcome.status : "error", work: outcome.work, text: outcome.text };
         }
         if (feed.noLog) {
             const state = await readStatus(job, signal);
@@ -1229,13 +1231,14 @@ function createJobTracker(pi) {
     };
     const tellEnd = (agentId, job, { ended, status, work }) => tell("ended", agentId, job, { status: ended ?? status, ...(work ? { work } : {}) });
 
-    // The hub refuses a cancel that comes too late, and that work still lands: only the job's real end is told.
-    const tellCanceledEnd = async (agentId, job) => {
-        const { signal } = closing;
+    // The hub refuses a cancel that comes too late, and that work still lands. Asked with status: reading the events
+    // of a canceled job would tell the hub that its session still wants the work.
+    const tellCanceledEnd = async (agentId, job, signal) => {
         for (const until = Date.now() + CANCEL_SETTLE_MS; Date.now() < until && !signal.aborted; await abortableSleep(HOOK_POLL_MS, signal)) {
-            const outcome = await observe(job, signal).catch(() => undefined);
+            const { payload, missing } = await readStatus(job, signal).catch(() => ({}));
             if (signal.aborted) return;
-            if (outcome) return tellEnd(agentId, job, outcome);
+            if (missing) return tellEnd(agentId, job, { status: "lost" });
+            if (isTerminalStatus(payload?.status) && !payload.sync?.phase) return tellEnd(agentId, job, { status: payload.status, work: workState(payload.sync) });
         }
         if (!signal.aborted) tellEnd(agentId, job, { status: "unknown" });
     };
@@ -1243,11 +1246,12 @@ function createJobTracker(pi) {
     const runAgent = job => async ({ id, signal, isShutdown, append: record, setActivity }) => {
         let recorded = 0;
         let activity = "";
+        const session = closing.signal;
         tell("started", id, job, taskOf(job) ? { task: taskOf(job) } : {});
         for (;;) {
             if (signal.aborted) {
                 const text = await abandon(job, isShutdown);
-                if (!isShutdown?.()) void tellCanceledEnd(id, job);
+                if (!isShutdown?.()) void tellCanceledEnd(id, job, session);
                 return text;
             }
             const outcome = await observe(job, signal);
@@ -2031,7 +2035,7 @@ function createRemoteTool(pi, tracker, identity, hostQuestions, askedTasks) {
                 try {
                     await ctx.sessionManager.ensureOnDisk?.();
                 } catch { }
-                const name = supervisorAgentName(params.name, task);
+                const name = supervisorAgentName(written ? written.name : params.name, written?.task ?? task);
                 let cwd = params.cwd;
                 let agent;
                 if (sync) {
@@ -2075,7 +2079,7 @@ function createRemoteTool(pi, tracker, identity, hostQuestions, askedTasks) {
                     return { content: [{ type: "text", text: `Replayed ${jobId} without taking ownership. Read it with status or result.` }],
                         details: { op, jobId, status: receipt.status, idempotentReplay: true, payload: receipt } };
                 }
-                const job = followed ?? await tracker.adopt({ jobId, name, machine, model, thinking, startedAt: Date.now(), ...(written ? { task: written } : {}), ...(wave ? { wave } : {}), ...(sync ? { phase: phaseName(receipt.sync) } : {}) }, ctx);
+                const job = followed ?? await tracker.adopt({ jobId, name, machine, model, thinking, startedAt: Date.now(), ...(written ? { task: written.task } : {}), ...(wave ? { wave } : {}), ...(sync ? { phase: phaseName(receipt.sync) } : {}) }, ctx);
                 const next = followed && !tracker.owns(jobId)
                     ? "This session already received its result; read it with op result instead of waiting."
                     : job.tracking === "agent"
@@ -2919,7 +2923,7 @@ export default function supervisorAgent(pi) {
     ompCallerModelPolicy = ctx => readCallerModelPolicy(pi, ctx);
     const tracker = createJobTracker(pi);
     // The text of each spawn as the model wrote it: execute gets the user's saved secrets filled in, and the text
-    // goes into the session journal and to other plugins.
+    // goes into the session journal, to other plugins and into the job's name.
     const askedTasks = new Map();
     const hostQuestions = createHostQuestions(pi);
     let cronOwner = "not registered yet";
@@ -3004,7 +3008,7 @@ export default function supervisorAgent(pi) {
         if (toolName === "remote" && input.op === "spawn" && typeof input.message === "string") {
             // A call blocked after this never executes.
             if (askedTasks.size >= 64) askedTasks.delete(askedTasks.keys().next().value);
-            askedTasks.set(event.toolCallId, input.message);
+            askedTasks.set(event.toolCallId, { name: input.name, task: input.message });
         }
         const { agentId, sessionId: registeredSession } = selfIdentity();
         const sessionId = registeredSession || ctx?.sessionManager?.getSessionId?.() || "";

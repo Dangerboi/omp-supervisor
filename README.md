@@ -381,7 +381,7 @@ A plugin in the lead's session, such as an issue tracker, can follow the jobs th
 | --- | --- | --- |
 | `agentId`, `jobId`, `machine` | Yes | Yes |
 | `task` | The task text as the lead wrote it, with placeholders in place of saved secrets. Missing for a job this session did not start. | No |
-| `status` | No | `done`, `error`, `canceled` or another end of the job; `lost` when the hub no longer knows it, `unknown` when it did not settle within 10 minutes of a cancel |
+| `status` | No | `done`, `error`, `canceled` or another end of the job; `lost` when the hub no longer knows it, `unknown` when it did not settle within 10 minutes of a cancel, after which nothing more is told |
 | `work` | No | For a [synced job](#landing), where its work is |
 
 `work.state` is one of:
@@ -394,7 +394,7 @@ A plugin in the lead's session, such as an issue tracker, can follow the jobs th
 
 `extras` counts commits and stashes of the agent that were kept beside the result.
 
-- **Order:** `started` follows `omp`'s own `task:subagent:lifecycle` start for the same agent, and `ended` comes before its end. After a cancel, `ended` comes later, when the hub has settled the job: a cancel can be too late, and the work lands.
+- **Order:** `started` follows `omp`'s own `task:subagent:lifecycle` start for the same agent, and `ended` comes before its end. After a cancel, `ended` comes later, when the hub has settled the job: a cancel can be too late, and the work lands. If the session closes before that, no `ended` comes.
 - **Repeats:** a session that closes emits no `ended` for a job that goes on. The session that takes it up again emits `started` with the same `jobId`, and can repeat an `ended`.
 - **Continued jobs:** a message to the agent of an ended job starts a new `jobId` under the same agent, with the first `task`. `remote` op `message` to an ended synced job starts a new agent. To an ended plain job it starts one without events.
 - **No events:** jobs that `omp` does not list as subagents, for example at its job limit, emit none.

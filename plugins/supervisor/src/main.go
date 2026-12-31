@@ -1572,6 +1572,11 @@ type jobSpec struct {
 	release *heldRelease
 }
 
+// The hub may have been started from a remote session; what it runs itself is on this host.
+func localEnviron() []string {
+	return slices.DeleteFunc(os.Environ(), func(e string) bool { return strings.HasPrefix(e, "OMP_SUPERVISOR_REMOTE=") })
+}
+
 func startJob(spec jobSpec) (*Job, error) {
 
 	store, schedules := globalStore, globalSchedules
@@ -1882,11 +1887,9 @@ func startJob(spec jobSpec) (*Job, error) {
 	}
 
 	homeDir := homeDir()
-	env := os.Environ()
+	env := localEnviron()
 	hasHome := false
 	hasPath := false
-	// The hub may have been started from a remote session; its own jobs run here.
-	env = slices.DeleteFunc(env, func(e string) bool { return strings.HasPrefix(e, "OMP_SUPERVISOR_REMOTE=") })
 	for _, e := range env {
 		if strings.HasPrefix(e, "HOME=") {
 			hasHome = true

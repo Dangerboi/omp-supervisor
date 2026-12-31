@@ -197,7 +197,7 @@ func (c agentCommand) execCommand() (*exec.Cmd, error) {
 		}
 		return exec.Command("ssh", "-T", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3", "--", c.SSHHost, c.remoteShell()), nil
 	}
-	env := os.Environ()
+	env := localEnviron()
 	if len(c.Path) > 0 {
 		dirs := make([]string, len(c.Path))
 		for i, p := range c.Path {
