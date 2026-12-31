@@ -433,7 +433,7 @@ func draftsAtRisk(ctx context.Context, root string, st *jobSync, tip string, con
 	if head == "" {
 		// The start had no commit yet: every file was uncommitted.
 		var err error
-		if head, err = gitOutput(ctx, root, nil, "hash-object", "-t", "tree", os.DevNull); err != nil {
+		if head, err = gitOutput(ctx, root, nil, "hash-object", "-t", "tree", "--stdin"); err != nil {
 			return nil, err
 		}
 	}
@@ -450,19 +450,18 @@ func draftsAtRisk(ctx context.Context, root string, st *jobSync, tip string, con
 		}
 		return found
 	}
-	result, frame := st.Landing.FrameResult, st.Landing.FrameBase
+	result := st.Landing.FrameResult
 	// What the user had deleted is in no commit, and what they have committed since is on the branch.
 	since := changed(st.Base, tip)
 	drafts := slices.DeleteFunc(within(st.Base, changed(head, st.Base)), func(p string) bool { return !slices.Contains(since, p) })
-	left, before := within(result, drafts), within(frame, drafts)
+	left := within(result, drafts)
 	var touched []string
 	if conflicted {
 		// The second also has what a turn put back as it was at the start.
-		touched = append(changed(firstNonEmpty(st.SetupBase, st.Base), result), changed(frame, result)...)
+		touched = append(changed(st.Base, result), changed(st.Landing.FrameBase, result)...)
 	}
 	return slices.DeleteFunc(drafts, func(p string) bool {
-		gone := !slices.Contains(left, p) && slices.Contains(before, p)
-		return !gone && !slices.Contains(touched, p)
+		return slices.Contains(left, p) && !slices.Contains(touched, p)
 	}), err
 }
 
