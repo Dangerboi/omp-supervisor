@@ -1581,8 +1581,9 @@ async function repoTurnedOn(cwd) {
     const entries = readJsonObject(process.env.SUPERVISOR_REPOS_FILE || path.join(supervisorHome(), "repos.json"));
     if (!entries || !Object.values(entries).some(entry => entry?.enabled === true)) return false;
     // A folder without a repository has no entry.
-    const found = await repoKeys(cwd, entries).catch(() => undefined);
-    return found?.keys.length === 1 && entries[found.keys[0]].enabled === true;
+    const folder = await entryFolder(cwd).catch(() => undefined);
+    const keys = folder ? repoKeys(folder, entries) : [];
+    return keys.length === 1 && entries[keys[0]].enabled === true;
 }
 
 // omp asks for approval after the tool_call handlers, so nothing may start before a call it would ask about.

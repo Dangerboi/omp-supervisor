@@ -343,7 +343,7 @@ func TestHubRestartWhileItAppliesSaysWhatIsLeft(t *testing.T) {
 			}
 			// The record a hub leaves that dies right before it writes.
 			var record []byte
-			onStep(t, "apply", func() {
+			onStep(t, "write", func() {
 				if record == nil {
 					data, err := os.ReadFile(filepath.Join(globalStore.dataDir, job.ID+".json"))
 					if err != nil {
