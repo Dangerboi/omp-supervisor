@@ -324,6 +324,15 @@ func (s *JobStore) landOnce(ctx context.Context, j *Job, st *jobSync, proposed *
 		asked := *st
 		goSync(func() { s.proposeCommands(j, asked, t.Tip) })
 	}
+	if !st.applies() {
+		drafts, err := draftsAtRisk(ctx, root, st, len(conflicts) > 0)
+		if err != nil {
+			return landWait("your uncommitted edits could not be told from the work: %v", err), false
+		}
+		if len(drafts) > 0 {
+			return landWait("the work depends on uncommitted edits you had when it started, in %s", namedPaths(drafts)), false
+		}
+	}
 	if len(conflicts) > 0 {
 		outcome = s.landConflicted(ctx, root, st, tip, tree, conflicts, untouched)
 		if outcome.repair != nil {
@@ -412,6 +421,41 @@ func (s *JobStore) landOnBranch(ctx context.Context, j *Job, st *jobSync, t *tar
 	return s.moveLanding(ctx, j, t, commit, verified, verified && landed != tree)
 }
 
+// draftsAtRisk are files with uncommitted edits the job started with that a landing on the branch could commit. A merge
+// leaves those edits out by itself, but not from a file the job moved away, nor from what an author makes of a conflict.
+// It asks for no renames: git may see them in the merge or not.
+func draftsAtRisk(ctx context.Context, root string, st *jobSync, conflicted bool) ([]string, error) {
+	// A repair starts from the branch tip, which has none of those edits, and so does what builds on it.
+	if st.Repair.based() || st.Head == "" || st.Head == st.Base {
+		return nil, nil
+	}
+	drafts, err := landChangedPaths(ctx, root, st.Head, st.Base)
+	if err != nil {
+		return nil, err
+	}
+	// What the user had deleted is in neither.
+	if drafts, err = pathsIn(ctx, root, st.Base, drafts); err != nil {
+		return nil, err
+	}
+	result := st.Landing.FrameResult
+	left, err := pathsIn(ctx, root, result, drafts)
+	if err != nil {
+		return nil, err
+	}
+	var touched []string
+	if conflicted {
+		// The second also has what a turn put back as it was at the start.
+		for _, from := range []string{st.Base, st.Landing.FrameBase} {
+			changed, err := landChangedPaths(ctx, root, from, result)
+			if err != nil {
+				return nil, err
+			}
+			touched = append(touched, changed...)
+		}
+	}
+	return slices.DeleteFunc(drafts, func(p string) bool { return slices.Contains(left, p) && !slices.Contains(touched, p) }), nil
+}
+
 func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync, tip, tree string, conflicts []landConflict, undecided []string) landOutcome {
 	if st.applies() {
 		// The folder's snapshot, which a repair starts from, has the user's uncommitted edits.
@@ -420,34 +464,6 @@ func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync,
 			return landWait("the conflict could not be read: %v", err)
 		}
 		return repairable(f)
-	}
-	paths := make([]string, len(conflicts))
-	for i, c := range conflicts {
-		paths[i] = c.Path
-	}
-	// A repair starts from the branch tip, which has none of those edits, and so does what builds on it.
-	if !st.Repair.based() && st.Head != "" && st.Head != st.Base {
-		uncommitted, err := landChangedPaths(ctx, root, st.Head, st.Base)
-		if err != nil {
-			return landWait("the conflict could not be read: %v", err)
-		}
-		// Such an edit can also be in a conflict under a name the start did not have: the job, the branch or git moved
-		// the file, and only the job's touching it can have brought the edit there.
-		touched, err := landChangedPaths(ctx, root, st.Base, st.Landing.FrameResult)
-		if err != nil {
-			return landWait("the conflict could not be read: %v", err)
-		}
-		known, err := pathsIn(ctx, root, st.Base, paths)
-		if err != nil {
-			return landWait("the conflict could not be read: %v", err)
-		}
-		moved := slices.ContainsFunc(uncommitted, func(p string) bool { return slices.Contains(touched, p) })
-		both := slices.DeleteFunc(slices.Clone(paths), func(p string) bool {
-			return !slices.Contains(uncommitted, p) && !(moved && !slices.Contains(known, p))
-		})
-		if len(both) > 0 {
-			return landWait("the work depends on uncommitted edits you had when it started, in %s", namedPaths(both))
-		}
 	}
 	f, err := conflictFailure(ctx, root, st.Branch, tip, tree, conflicts, undecided)
 	if err != nil {

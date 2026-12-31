@@ -639,7 +639,7 @@ func TestAppliedWorkGoesOntoItsStartBranchOnceTheFolderLeftIt(t *testing.T) {
 		commitAll(t, e.repo, "renamed")
 		e.git("checkout", "-q", "-b", "elsewhere")
 		e.release(job)
-		e.waits(job, "uncommitted edits you had when it started", "moved.txt")
+		e.waits(job, "uncommitted edits you had when it started", "both.txt")
 	})
 	t.Run("a draft in a file the job renamed stays out", func(t *testing.T) {
 		e := clean(t)
@@ -654,7 +654,7 @@ func TestAppliedWorkGoesOntoItsStartBranchOnceTheFolderLeftIt(t *testing.T) {
 		e.git("checkout", "-q", "--", "both.txt")
 		e.git("checkout", "-q", "-b", "elsewhere")
 		e.release(job)
-		e.waits(job, "uncommitted edits you had when it started", "moved.txt")
+		e.waits(job, "uncommitted edits you had when it started", "both.txt")
 	})
 	t.Run("a follow-up of work the folder has waits", func(t *testing.T) {
 		e, job := started(t)
@@ -765,4 +765,79 @@ func cutAndLeave(t *testing.T, e *syncEnv, job *Job) *Job {
 	reloaded := e.restart(job)
 	e.final(reloaded)
 	return reloaded
+}
+
+// The user's uncommitted edits can sit in a file that a turn of the job moved, or that git finds under another name.
+func TestADraftNeverLandsUnderAnotherName(t *testing.T) {
+	start := func(t *testing.T, prompt string, prepare func(e *syncEnv)) (*syncEnv, *Job) {
+		e := newLandEnv(t)
+		writeRepoFile(t, e.repo, "both.txt", lines(nil))
+		writeRepoFile(t, e.repo, "config.txt", "one\n")
+		commitAll(t, e.repo, "start")
+		prepare(e)
+		job := e.run(prompt + " [hold]")
+		e.holding(job, 1)
+		return e, job
+	}
+	remove := func(t *testing.T, dir, name string) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	guarded := func(t *testing.T, e *syncEnv, job *Job) {
+		t.Helper()
+		e.waits(job, "uncommitted edits you had when it started")
+		if out, _ := e.userGit("grep", "private", "main"); out != "" {
+			t.Fatalf("main holds %s", out)
+		}
+	}
+	t.Run("restored by a follow-up", func(t *testing.T) {
+		draft := lines(map[int]string{5: "private"})
+		e, job := start(t, "", func(e *syncEnv) { writeRepoFile(t, e.repo, "both.txt", draft) })
+		e.git("checkout", "-q", "--", "both.txt")
+		writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", lines(map[int]string{5: "private", 11: "the job's"}))
+		e.release(job)
+		e.lands(job)
+		writeRepoFile(t, e.repo, "both.txt", lines(map[int]string{4: "near", 6: "near", 11: "changed"}))
+		e.git("mv", "both.txt", "moved.txt")
+		commitAll(t, e.repo, "renamed")
+		next := e.job(e.steer(job, "[write other.txt] [hold]"))
+		e.holding(next, 2)
+		writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", draft)
+		e.release(next)
+		guarded(t, e, next)
+	})
+	t.Run("onto a name an earlier turn freed", func(t *testing.T) {
+		e, job := start(t, "", func(e *syncEnv) { writeRepoFile(t, e.repo, "draft.txt", lines(map[int]string{5: "private"})) })
+		remove(t, e.hostCheckout(job.ID), "config.txt")
+		e.release(job)
+		e.lands(job)
+		next := e.job(e.steer(job, "[hold]"))
+		e.holding(next, 2)
+		if err := os.Rename(filepath.Join(e.hostCheckout(job.ID), "draft.txt"), filepath.Join(e.hostCheckout(job.ID), "config.txt")); err != nil {
+			t.Fatal(err)
+		}
+		e.release(next)
+		guarded(t, e, next)
+	})
+	t.Run("moved and mostly rewritten, without a conflict", func(t *testing.T) {
+		e, job := start(t, "", func(e *syncEnv) { writeRepoFile(t, e.repo, "draft.txt", "private\n") })
+		remove(t, e.hostCheckout(job.ID), "draft.txt")
+		writeRepoFile(t, e.hostCheckout(job.ID), "moved.txt", "private\n"+strings.Repeat(lines(nil), 3))
+		e.release(job)
+		guarded(t, e, job)
+	})
+	t.Run("a conflict beside a draft the job left alone is repaired", func(t *testing.T) {
+		e, job := start(t, "", func(e *syncEnv) { writeRepoFile(t, e.repo, "draft.txt", "private\n") })
+		e.onRepair(`printf "both\n" > config.txt`)
+		writeRepoFile(t, e.hostCheckout(job.ID), "config.txt", "the job's\n")
+		writeRepoFile(t, e.repo, "config.txt", "the branch's\n")
+		e.git("commit", "-qm", "theirs", "--", "config.txt")
+		e.release(job)
+		e.lands(job)
+		if e.git("show", "main:config.txt") != "both" || e.git("ls-tree", "--name-only", "main", "draft.txt") != "" {
+			t.Fatalf("main holds %s", e.git("ls-tree", "--name-only", "main"))
+		}
+	})
 }
