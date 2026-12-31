@@ -221,6 +221,10 @@ func landTarget(ctx context.Context, root, branch string) (*target, error) {
 	// With a separate git dir, as in a submodule, git lists that dir.
 	if sameFile(t.Worktree, common) {
 		dir, err := gitOutput(ctx, common, nil, "config", "--get", "core.worktree")
+		if gitExitCode(err) == 1 {
+			// An ovnfs checkout or a clone with --separate-git-dir does not note its folder there.
+			dir, err = mainFolder(ctx, root, common)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("cannot find the folder that has branch %q checked out: %w", branch, err)
 		}
@@ -233,6 +237,18 @@ func landTarget(ctx context.Context, root, branch string) (*target, error) {
 		return nil, err
 	}
 	return t, nil
+}
+
+// mainFolder is root's top folder, if common is that folder's own git dir and not only shared with it.
+func mainFolder(ctx context.Context, root, common string) (string, error) {
+	own, err := gitOutput(ctx, root, nil, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", err
+	}
+	if !sameFile(own, common) {
+		return "", fmt.Errorf("%s is a linked worktree, and git does not say where the main one is", root)
+	}
+	return gitOutput(ctx, root, nil, "rev-parse", "--show-toplevel")
 }
 
 func sameFile(a, b string) bool {

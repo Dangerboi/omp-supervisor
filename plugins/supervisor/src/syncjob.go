@@ -167,6 +167,11 @@ type syncMerge struct {
 	// took: a landing merges what came after the newest of them.
 	SetupBase string `json:"setup_base,omitempty"`
 	FrameBase string `json:"frame_base,omitempty"`
+	// FrameHead is the commit under FrameBase where that is a snapshot of the folder, as a repair for the folder
+	// starts from: what lies between them are the user's uncommitted edits.
+	FrameHead string `json:"frame_head,omitempty"`
+	// Unlanded is where a landing on the branch starts from while earlier work of the job is only in the folder.
+	Unlanded *landFrame `json:"unlanded,omitempty"`
 	// Unfinished names what the agent left half done, which keeps the work from landing.
 	Unfinished []string   `json:"unfinished,omitempty"`
 	Landing    *landState `json:"landing,omitempty"`
@@ -223,6 +228,29 @@ func (st *jobSync) frame() string {
 	return firstNonEmpty(st.FrameBase, st.SetupBase, st.Base)
 }
 
+// landFrame is what a landing merges from. The user's uncommitted edits in it lie between Head and Snapshot.
+type landFrame struct {
+	Base     string `json:"base"`
+	Head     string `json:"head,omitempty"`
+	Snapshot string `json:"snapshot,omitempty"`
+}
+
+// branchFrame is the frame for the branch. false says there is none: earlier work of the job and the user's edits
+// cannot be told apart any more.
+func (st *jobSync) branchFrame() (landFrame, bool) {
+	own := landFrame{st.frame(), st.Head, st.Base}
+	if st.Repair.based() {
+		own.Head, own.Snapshot = st.FrameHead, st.FrameBase
+	}
+	switch {
+	case st.Unlanded == nil || st.FrameHead != "" && st.FrameHead == st.FrameBase:
+		return own, true
+	case st.FrameHead != "" || st.Unlanded.Base == "":
+		return landFrame{}, false
+	}
+	return *st.Unlanded, true
+}
+
 func (spec jobSpec) childPrompt() string {
 	if spec.Sync == nil {
 		return spec.Prompt
@@ -231,13 +259,22 @@ func (spec jobSpec) childPrompt() string {
 }
 
 func (s *jobSync) next() *jobSync {
-	frame, held := s.FrameBase, s.Landing != nil && s.Landing.Held
+	held := s.Landing != nil && s.Landing.Held
+	merge := syncMerge{
+		SetupBase: s.SetupBase, FrameBase: s.FrameBase, FrameHead: s.FrameHead, Unlanded: s.Unlanded,
+		Attached: s.Attached, Unread: s.Attached, Repair: s.Repair.continued(held),
+	}
 	if held {
-		frame = s.Landing.FrameResult
+		merge.FrameBase, merge.FrameHead, merge.Unlanded = s.Landing.FrameResult, "", nil
+		if s.applies() {
+			// The folder has the work, the branch does not.
+			frame, _ := s.branchFrame()
+			merge.Unlanded = &frame
+		}
 	}
 	return &jobSync{
 		syncPlan:  s.syncPlan,
-		syncMerge: syncMerge{SetupBase: s.SetupBase, FrameBase: frame, Attached: s.Attached, Unread: s.Attached, Repair: s.Repair.continued(held)},
+		syncMerge: merge,
 	}
 }
 
@@ -343,6 +380,9 @@ func (j *Job) syncViewLocked() map[string]any {
 		}
 		if l.Handed {
 			landed["handed"], landed["since"] = true, st.frame()
+			if frame, ok := st.branchFrame(); ok && !st.applies() {
+				landed["since"] = frame.Base
+			}
 		}
 		view["landing"] = landed
 	}

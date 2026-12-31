@@ -28,6 +28,8 @@ type repairFailure struct {
 	reason, detail, failed, failedDetail string
 	// tip and tree are the branch tip and the merged tree the author gets.
 	tip, tree string
+	// head is the commit the folder is on, where tip is a snapshot of the folder.
+	head      string
 	conflicts bool
 	// task gives the author the command that failed; empty for a conflict.
 	task string
@@ -57,6 +59,7 @@ type repairRecord struct {
 	// Commit is what the checkout was set to, and Frame the branch tip in it.
 	Commit    string `json:"commit"`
 	Frame     string `json:"frame"`
+	FrameHead string `json:"frame_head,omitempty"`
 	Conflicts bool   `json:"conflicts,omitempty"`
 	// Undecided are conflicted files git left no markers in: one that stays as Commit holds it was
 	// not decided by anyone, so it must not land.
@@ -84,7 +87,7 @@ type repairRecord struct {
 // begun keeps from an earlier repair what holds until a result builds on this one.
 func (r *repairRecord) begun(jobID, commit string, f *repairFailure, before said) *repairRecord {
 	next := &repairRecord{
-		Job: jobID, Commit: commit, Frame: f.tip, Conflicts: f.conflicts, Undecided: f.markerless,
+		Job: jobID, Commit: commit, Frame: f.tip, FrameHead: f.head, Conflicts: f.conflicts, Undecided: f.markerless,
 		Said: before, Try: r.triesOf(jobID), Open: true,
 		Failed: cutReason(sanitizeSecretString(firstNonEmpty(f.failed, f.reason))),
 	}
@@ -214,7 +217,11 @@ func (j *Job) closeRepairLocked(built bool) bool {
 	if built {
 		next.Based = true
 		next.Before = &undecidedFiles{next.Commit, next.Undecided}
-		j.Sync.FrameBase = next.Frame
+		j.Sync.FrameBase, j.Sync.FrameHead = next.Frame, next.FrameHead
+		if next.FrameHead == "" {
+			// It was made for the branch, from all the job has done.
+			j.Sync.Unlanded = nil
+		}
 	}
 	j.Sync.Repair = &next
 	return true

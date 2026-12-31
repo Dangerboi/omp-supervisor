@@ -102,7 +102,12 @@ func (s *JobStore) proposeCommands(j *Job, st jobSync, tip string) {
 	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	private, committed, fingerprint, err := proposalConfig(ctx, root, st.CommonDir, tip)
+	folder, err := entryFolder(st.CommonDir)
+	if err != nil {
+		log.Printf("job %s: no commands were proposed: %v", j.ID, err)
+		return
+	}
+	private, committed, fingerprint, err := proposalConfig(ctx, root, st.CommonDir, folder, tip)
 	if err != nil {
 		log.Printf("job %s: no commands were proposed: %v", j.ID, err)
 		return
@@ -110,7 +115,6 @@ func (s *JobStore) proposeCommands(j *Job, st jobSync, tip string) {
 	if private.check != nil || committed != nil && committed.check != nil {
 		return
 	}
-	folder := private.folder
 
 	proposing.Lock()
 	if proposalLaunching[folder] || s.proposalBlocked(folder, st.Platform, fingerprint) {
@@ -184,8 +188,8 @@ func (s *JobStore) proposalBlocked(folder, platform, fingerprint string) bool {
 	return false
 }
 
-func proposalConfig(ctx context.Context, root, commonDir, commit string) (private, committed *configKeys, fingerprint string, err error) {
-	if private, err = enabledEntry(commonDir); err != nil {
+func proposalConfig(ctx context.Context, root, commonDir, folder, commit string) (private, committed *configKeys, fingerprint string, err error) {
+	if private, err = enabledFolder(folder); err != nil {
 		return nil, nil, "", err
 	}
 	if committed, err = committedEntry(ctx, &repoSnapshot{Root: root, CommonDir: commonDir, Base: commit}); err != nil {
@@ -393,7 +397,11 @@ func (s *JobStore) tryProposal(ctx context.Context, j *Job) (state, reason, noti
 	overtaken := func() (string, string, string) {
 		return proposalDropped, "the repository's configuration changed while the commands were worked out; yours stays", ""
 	}
-	private, committed, fingerprint, err := proposalConfig(ctx, st.Root, st.CommonDir, st.Base)
+	folder, err := entryFolder(st.CommonDir)
+	if err != nil {
+		return dropped(err)
+	}
+	private, committed, fingerprint, err := proposalConfig(ctx, st.Root, st.CommonDir, folder, st.Base)
 	if err != nil {
 		return dropped(err)
 	}
@@ -437,7 +445,7 @@ func (s *JobStore) tryProposal(ctx context.Context, j *Job) (state, reason, noti
 		return failed(fmt.Errorf("the commands were not saved, since the platform %q of the host is not known", p.Platform))
 	}
 	name, err := editRepoEntry(st.CommonDir, func(keys *configKeys, entry map[string]json.RawMessage) (bool, error) {
-		_, _, now, err := proposalConfig(ctx, st.Root, st.CommonDir, st.Base)
+		_, _, now, err := proposalConfig(ctx, st.Root, st.CommonDir, keys.folder, st.Base)
 		if stale = err != nil || now != p.Config; stale {
 			return false, err
 		}

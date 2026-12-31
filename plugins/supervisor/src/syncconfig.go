@@ -372,11 +372,15 @@ func committedEntry(ctx context.Context, snap *repoSnapshot) (*configKeys, error
 func (k *configKeys) keepsFromLanding() bool { return k.land != nil && *k.land == landBranch }
 
 func enabledEntry(commonDir string) (*configKeys, error) {
-	file := reposFile()
 	folder, err := entryFolder(commonDir)
 	if err != nil {
 		return nil, err
 	}
+	return enabledFolder(folder)
+}
+
+func enabledFolder(folder string) (*configKeys, error) {
+	file := reposFile()
 	private, err := privateEntry(file, folder)
 	if err != nil {
 		return nil, err
@@ -522,13 +526,18 @@ func encodeConfig(value any) (json.RawMessage, error) {
 
 // Every key edit does not touch is kept, as is the file's mode. Nothing is written when edit returns false.
 func editRepoEntry(commonDir string, edit func(keys *configKeys, entry map[string]json.RawMessage) (bool, error)) (name string, err error) {
+	// Before the lock: it may ask ovnfs.
+	folder, err := entryFolder(commonDir)
+	if err != nil {
+		return "", err
+	}
 	file := reposFile()
 	unlock, err := lockRepos(file)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
-	keys, err := enabledEntry(commonDir)
+	keys, err := enabledFolder(folder)
 	if err != nil {
 		return "", err
 	}

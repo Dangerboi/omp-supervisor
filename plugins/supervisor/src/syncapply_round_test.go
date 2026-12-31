@@ -493,4 +493,124 @@ func TestAppliedWorkGoesOntoItsStartBranchOnceTheFolderLeftIt(t *testing.T) {
 		e.release(job)
 		e.waits(job, "detached HEAD")
 	})
+	switchAt := func(t *testing.T, e *syncEnv, step string, do func()) {
+		var once sync.Once
+		onStep(t, step, func() { once.Do(do) })
+	}
+	t.Run("while the folder is read", func(t *testing.T) {
+		e, job := started(t)
+		// The other branch has the job's change already, which says nothing about main.
+		switchAt(t, e, "snapshot", func() {
+			e.git("checkout", "-q", "-b", "elsewhere")
+			writeRepoFile(t, e.repo, "new.txt", "new\n")
+			commitAll(t, e.repo, "the same")
+		})
+		e.release(job)
+		if view := landView(t, e.lands(job)); view["left_branch"] != true || e.git("show", "main:new.txt") != "new" {
+			t.Fatalf("landing %v", view)
+		}
+	})
+	t.Run("and the hub restarts before it wrote", func(t *testing.T) {
+		e := clean(t)
+		job := e.atWork("")
+		if err := os.Remove(filepath.Join(e.hostCheckout(job.ID), "both.txt")); err != nil {
+			t.Fatal(err)
+		}
+		reached, _ := holdAt(t, "saved")
+		e.release(job)
+		await(t, "saved", reached)
+		dropLandLines()
+		e.git("checkout", "-q", "--orphan", "elsewhere")
+		e.git("symbolic-ref", "HEAD", "refs/heads/elsewhere")
+		if err := os.Remove(filepath.Join(e.repo, "both.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if view := landView(t, e.lands(e.restart(job))); view["apply"] != nil {
+			t.Fatalf("landing %v", view)
+		}
+		if files := e.git("ls-tree", "--name-only", "main"); strings.Contains(files, "both.txt") {
+			t.Fatalf("main holds %s", files)
+		}
+	})
+	t.Run("a draft in the files of a repair stays out", func(t *testing.T) {
+		e := clean(t)
+		writeRepoFile(t, e.repo, "both.txt", "my draft\n")
+		e.onRepair(`printf "my draft\nthe job's\n" > both.txt; : > "$HOME/repairing"; while [ ! -e "$HOME/go-on" ]; do sleep 0.05; done`)
+		job := e.atWork("")
+		writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", "the job's\n")
+		writeRepoFile(t, e.repo, "both.txt", "my newer draft\n")
+		e.release(job)
+		e.waitFile("repairing")
+		e.git("checkout", "-q", "-b", "elsewhere")
+		e.hostFile("go-on", "")
+		e.waits(job, "uncommitted edits you had")
+		if got := e.git("show", "main:both.txt"); got != "one" {
+			t.Fatalf("main has both.txt %q", got)
+		}
+	})
+	t.Run("a follow-up brings what only the folder had", func(t *testing.T) {
+		e, job := started(t)
+		e.release(job)
+		e.lands(job)
+		e.git("checkout", "-q", "-b", "elsewhere")
+		next := e.job(e.steer(job, "[write second.txt]"))
+		e.lands(next)
+		if first, second := e.git("show", "main:new.txt"), e.git("show", "main:second.txt"); first != "new" || second != "second.txt" {
+			t.Fatalf("main has %q and %q", first, second)
+		}
+	})
+	t.Run("the worktree goes meanwhile", func(t *testing.T) {
+		for _, step := range []string{"snapshot", "merged", "saved"} {
+			e := clean(t)
+			linked := filepath.Join(t.TempDir(), "linked")
+			e.git("worktree", "add", "-q", "-b", "side", linked)
+			args := e.applyArgs("[write new.txt]")
+			args["cwd"] = linked
+			switchAt(t, e, step, func() { e.git("worktree", "remove", "--force", linked) })
+			e.lands(e.applying(args))
+			if got := e.git("show", "side:new.txt"); got != "new.txt" {
+				t.Fatalf("%s: side has new.txt %q", step, got)
+			}
+		}
+	})
+	t.Run("the session ends during the check", func(t *testing.T) {
+		e := clean(t)
+		e.configure(map[string]any{"check": landBlocked})
+		args := e.applyArgs("[write new.txt] [hold]")
+		args["sync"] = map[string]any{"land": "apply", "attached": true}
+		args["parent_session_id"], args["root_session_id"] = "lead", "lead"
+		job, tip := e.applying(args), e.git("rev-parse", "main")
+		read := func(gone bool) {
+			callTool(t, handleEvents, map[string]any{"job_id": job.ID, "watcher_session_id": "lead", "watcher_gone": gone})
+		}
+		read(false)
+		e.holding(job, 1)
+		leave(e)
+		read(false)
+		e.release(job)
+		e.until("the check", func() bool { return e.lines("checks") == 1 })
+		read(true)
+		e.hostFile("go", "")
+		e.waits(job, landSessionEnded)
+		if e.git("rev-parse", "main") != tip {
+			t.Fatalf("main moved: %s", e.git("log", "--format=%s", "main"))
+		}
+	})
+}
+
+// An ovnfs checkout has its git directory elsewhere, and nothing in it says where its files are.
+func TestWorkLandsInAFolderWithItsGitDirectoryElsewhere(t *testing.T) {
+	e := newLandEnv(t)
+	writeRepoFile(t, e.repo, "a.txt", "one\n")
+	commitAll(t, e.repo, "start")
+	gitDir := filepath.Join(t.TempDir(), "state")
+	e.git("init", "-q", "--separate-git-dir="+gitDir)
+	if out, err := e.userGit("config", "--get", "core.worktree"); err == nil {
+		t.Fatalf("git notes the folder: %s", out)
+	}
+	writePrivateRepos(t, map[string]any{gitDir: map[string]any{"enabled": true}})
+	e.lands(e.run("[write new.txt]"))
+	if e.read("new.txt") != "new.txt\n" || e.git("show", "main:new.txt") != "new.txt" || e.git("status", "--porcelain") != "" {
+		t.Fatalf("new.txt %q, status %q", e.read("new.txt"), e.git("status", "--porcelain"))
+	}
 }

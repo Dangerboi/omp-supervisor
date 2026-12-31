@@ -211,7 +211,7 @@ You need:
 /supervisor repo offload when_full|remote_first|on_request
 ```
 
-Each command also takes a folder, for example `/supervisor repo on ~/code/app`. `repo on` adds the repo to your private file `~/.omp/supervisor/repos.json`. Linked worktrees share the entry of their repo. So does an `ovnfs` checkout, which counts as the folder it was opened on: its work comes back into the checkout. `repo show` prints whether `sync` is on, the [offload](#subagents-on-other-hosts) mode, the setup and check commands, and the file each comes from. Turning a repo on also lets `task` move subagents to other hosts when this machine is full.
+Each command also takes a folder, for example `/supervisor repo on ~/code/app`. `repo on` adds the repo to your private file `~/.omp/supervisor/repos.json`. Linked worktrees share the entry of their repo. So does an `ovnfs` checkout, which counts as the folder it was opened on: its work comes back into the checkout. Keep the checkout until its jobs have ended: `ovnfs rm` takes its git directory along, and then the work stays on the host. `repo show` prints whether `sync` is on, the [offload](#subagents-on-other-hosts) mode, the setup and check commands, and the file each comes from. Turning a repo on also lets `task` move subagents to other hosts when this machine is full.
 
 #### First job
 
@@ -327,7 +327,7 @@ A mistake in these settings refuses launches with `auto` only. `remote` op `mach
 
 #### Subagents on other hosts
 
-With `sync` on for a repo, a `task` call in a session on the hub's own machine needs no change: when this machine is full, the new subagents run on SSH hosts instead, and their edits come back into your folder. Each spawn of a batch is placed on its own.
+With `sync` on for a repo, a `task` call in a session on the hub's own machine needs no change: when this machine is full, the new subagents run on SSH hosts instead, and their edits come back into your folder, or onto the branch it was on if it [has left that](#how-the-work-comes-back-into-the-folder). Each spawn of a batch is placed on its own.
 
 Set the mode per repo with `/supervisor repo offload <mode>` or `offload` in the private entry:
 
@@ -365,11 +365,11 @@ A job with `sync.land: "apply"` (which moved subagents use) merges its change on
 - An ignored file at a path the change writes keeps the whole change out. So does a merge or rebase in progress.
 - So does a change git would only note in the index: a file marked `skip-worktree` or outside your sparse checkout, or a submodule.
 - A file of the change that you edit between the snapshot and the write starts the merge over.
-- The hub holds the folder's `index.lock` while it checks and writes, so a `git stash`, `switch`, `reset`, `commit` or `add` of yours fails for that moment. It waits 20 seconds for one of yours.
-- **Another branch in the folder:** the work belongs to the branch the job started from. If the folder is on another branch by then, or its worktree is gone, nothing is written into it: the change is [landed](#landing) on the start branch as one commit, with the `check` command and the hooks. The result names the commit and says that your folder has left the branch. If the start branch no longer exists, or the job started on a detached HEAD, the work waits on `supervisor/<job id>`.
+- The hub holds the folder's `index.lock` while it checks and writes, so a `git stash`, `switch`, `reset`, `commit` or `add` of yours fails for that moment. It waits 20 seconds for one of yours. `git switch -c` changes no file and goes through: the edits are then on your new branch.
+- **Another branch in the folder:** the work belongs to the branch the job started from. If the folder is on another branch by then, or its worktree is gone, nothing is written into it: the change is [landed](#landing) on the start branch as one commit, with the `check` command and the hooks. The result names the commit and says that your folder has left the branch. If the start branch no longer exists, or the job started on a detached HEAD, the work waits on `supervisor/<job id>`. So does work that cannot be told apart from uncommitted edits of yours: those are never committed.
 - The results of several subagents are applied one after the other.
 
-A moved subagent's work is applied only while the session that started it is running. If the session ended first, nothing is written, and the resumed session reports the branch. A cancel during the write is too late.
+A moved subagent's work is applied or landed only while the session that started it is running. If the session ended first, nothing is written, and the resumed session reports the branch. A cancel during the write is too late.
 
 git keeps writing when the hub stops, and the next start waits for it: a finished write is applied, also when you edited files since, and one that wrote nothing is done again. Anything between is left as it is: `sync.landing.partial` lists the files and two commands, one to finish and one to undo. They are `git` commands and work in any shell. The two commands work until the job's checkout is removed (see [Cleaning up checkouts](#cleaning-up-checkouts)).
 

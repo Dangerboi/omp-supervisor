@@ -66,6 +66,8 @@ type landMove struct {
 	// Commit is what the branch moves to, or what an apply makes of the folder's snapshot Before.
 	Commit string `json:"commit"`
 	Before string `json:"before,omitempty"`
+	// Writing says an apply may have written into the folder: before that, a restart has nothing to look for.
+	Writing bool `json:"writing,omitempty"`
 	// Worktree is where files are written, "" where the branch is checked out nowhere.
 	Worktree     string `json:"worktree,omitempty"`
 	Verified     bool   `json:"verified,omitempty"`
@@ -249,71 +251,97 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 			}
 			return landWait("%s kept moving: it changed %d times while it was being landed", firstNonEmpty(st.Branch, root), moves)
 		}
-		if st.Land == landApply {
-			on, err := onStartBranch(ctx, &st)
-			if err != nil {
-				return landWait("the branch of %s could not be read: %v", st.Root, err)
-			}
-			j.mu.Lock()
-			j.Sync.Landing.LeftBranch, l.LeftBranch = !on, !on
-			j.mu.Unlock()
-		}
-		s.setLanding(j, landMerging)
-		// What the change is merged onto: the branch t, or with env a snapshot of the folder.
-		var t *target
-		var env []string
-		tip, name := "", applyFolder
-		if st.applies() {
-			tip, env, err = folderNow(ctx, root, j.ID)
-		} else if t, err = landTarget(ctx, root, st.Branch); err == nil {
-			tip, name = t.Tip, t.Branch
-			if moves == 0 && st.Check == "" {
-				asked := st
-				goSync(func() { s.proposeCommands(j, asked, t.Tip) })
-			}
-		}
-		if err != nil {
-			return landWait("%v", err)
-		}
-		tree, conflicts, err := mergeFrame(ctx, root, l.FrameBase, tip, l.FrameResult)
-		if err != nil {
-			return landWait("the merge could not be made: %v", err)
-		}
-		if len(conflicts) > 0 {
-			return s.landConflicted(ctx, root, &st, tip, tree, conflicts, untouched)
-		}
-		// A file that the tip no longer has either is nothing to decide.
-		open, err := pathsIn(ctx, root, tree, untouched)
-		if err != nil {
-			return landWait("the merged files could not be read: %v", err)
-		}
-		if f := st.Repair.unsolved(j.ID, l.FrameResult, marked, open); f != nil {
-			f.tip, f.tree = tip, tree
-			return repairable(*f)
-		}
-		tipTree, err := gitOutput(ctx, root, nil, "rev-parse", tip+"^{tree}")
-		if err != nil {
-			return landWait("%v", err)
-		}
-		if tree == tipTree {
-			out := landWait("%s already holds the job's change", name)
-			out.held = true
-			return out
-		}
-		var outcome landOutcome
-		var again bool
-		if !st.applies() {
-			outcome, again = s.landOnBranch(ctx, j, &st, t, tree, tipTree, title)
-		} else if outcome, again = s.applyToFolder(ctx, j, &st, tip, env, tree); again {
-			if why := j.applyStop(ctx); why != "" {
-				return landWait("%s, so nothing was changed in %s", why, root)
-			}
-		}
-		if !again {
+		outcome, again := s.landOnce(ctx, j, &st, moves == 0, title, marked, untouched)
+		// A worktree that went meanwhile leaves the work to its branch.
+		gone := st.applies() && !outcome.landed && outcome.partial == "" && st.gitRoot() != st.Root
+		if !again && !gone {
 			return outcome
 		}
 		stuck = outcome
 	}
+}
+
+// landOnce merges the work and puts it where it belongs. again says that place changed meanwhile.
+func (s *JobStore) landOnce(ctx context.Context, j *Job, st *jobSync, first bool, title string, marked, untouched []string) (outcome landOutcome, again bool) {
+	root, l := st.gitRoot(), st.Landing
+	if st.Land == landApply {
+		on, err := onStartBranch(ctx, st)
+		if err != nil {
+			return landWait("the branch of %s could not be read: %v", st.Root, err), false
+		}
+		j.mu.Lock()
+		j.Sync.Landing.LeftBranch, l.LeftBranch = !on, !on
+		j.mu.Unlock()
+	}
+	s.setLanding(j, landMerging)
+	// What the change is merged onto: the branch t, or with env a snapshot of the folder, which is on head.
+	var t *target
+	var env []string
+	var err error
+	frame, tip, head, name := l.FrameBase, "", "", applyFolder
+	if st.applies() {
+		if tip, head, env, err = folderNow(ctx, root, j.ID); err != nil {
+			return landWait("%v", err), false
+		}
+		syncStep("snapshot")
+		if on, err := onStartBranch(ctx, st); err != nil {
+			return landWait("the branch of %s could not be read: %v", st.Root, err), false
+		} else if !on {
+			return landOutcome{}, true
+		}
+	} else {
+		if t, err = landTarget(ctx, root, st.Branch); err != nil {
+			return landWait("%v", err), false
+		}
+		tip, name = t.Tip, t.Branch
+		from, ok := st.branchFrame()
+		if !ok {
+			return landWait("it builds on earlier work of the job that %s has only as uncommitted edits, beside yours", st.Root), false
+		}
+		frame = from.Base
+		if first && st.Check == "" {
+			asked := *st
+			goSync(func() { s.proposeCommands(j, asked, t.Tip) })
+		}
+	}
+	tree, conflicts, err := mergeFrame(ctx, root, frame, tip, l.FrameResult)
+	if err != nil {
+		return landWait("the merge could not be made: %v", err), false
+	}
+	if len(conflicts) > 0 {
+		outcome = s.landConflicted(ctx, root, st, tip, tree, conflicts, untouched)
+		if outcome.repair != nil {
+			outcome.repair.head = head
+		}
+		return outcome, false
+	}
+	// A file that the tip no longer has either is nothing to decide.
+	open, err := pathsIn(ctx, root, tree, untouched)
+	if err != nil {
+		return landWait("the merged files could not be read: %v", err), false
+	}
+	if f := st.Repair.unsolved(j.ID, l.FrameResult, marked, open); f != nil {
+		f.tip, f.head, f.tree = tip, head, tree
+		return repairable(*f), false
+	}
+	tipTree, err := gitOutput(ctx, root, nil, "rev-parse", tip+"^{tree}")
+	if err != nil {
+		return landWait("%v", err), false
+	}
+	if tree == tipTree {
+		outcome = landWait("%s already holds the job's change", name)
+		outcome.held = true
+		return outcome, false
+	}
+	if !st.applies() {
+		return s.landOnBranch(ctx, j, st, t, tree, tipTree, title)
+	}
+	if outcome, again = s.applyToFolder(ctx, j, st, tip, env, tree); again {
+		if why := j.applyStop(ctx); why != "" {
+			return landWait("%s, so nothing was changed in %s", why, root), false
+		}
+	}
+	return outcome, again
 }
 
 // landOnBranch checks and commits the merged tree and moves the branch t to it. again says the
@@ -381,15 +409,15 @@ func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync,
 	for i, c := range conflicts {
 		paths[i] = c.Path
 	}
-	// A repair starts from the branch tip, which has none of those edits, and so does what builds on it.
-	if !st.Repair.based() && st.Head != "" && st.Head != st.Base {
-		uncommitted, err := landChangedPaths(ctx, root, st.Head, st.Base)
+	// Work that builds on a repair for the branch has none of those edits.
+	if frame, _ := st.branchFrame(); frame.Head != "" && frame.Head != frame.Snapshot {
+		uncommitted, err := landChangedPaths(ctx, root, frame.Head, frame.Snapshot)
 		if err != nil {
 			return landWait("the conflict could not be read: %v", err)
 		}
 		both := slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return !slices.Contains(uncommitted, p) })
 		if len(both) > 0 {
-			return landWait("the work depends on uncommitted edits you had when it started, in %s", namedPaths(both))
+			return landWait("the work depends on uncommitted edits you had, in %s", namedPaths(both))
 		}
 	}
 	f, err := conflictFailure(ctx, root, st.Branch, tip, tree, conflicts, undecided)
@@ -411,9 +439,9 @@ func (s *JobStore) moveLanding(ctx context.Context, j *Job, t *target, commit st
 	j.mu.Lock()
 	st := j.Sync
 	l := st.Landing
-	if j.landingOverLocked(ctx) {
+	if why := j.applyStopLocked(ctx); why != "" {
 		j.mu.Unlock()
-		return landWait("%s", landCanceledBy), false
+		return landWait("%s", why), false
 	}
 	l.Move = &landMove{Commit: commit, Worktree: t.Worktree, Verified: verified, HooksChanged: hooksChanged}
 	j.mu.Unlock()
@@ -591,7 +619,7 @@ func (s *JobStore) takeUpMove(j *Job) (landOutcome, bool) {
 	defer cancel()
 	var out *landOutcome
 	if move.Before != "" {
-		out = takeUpApply(ctx, j.ID, *move)
+		out = takeUpApply(ctx, j.ID, &st, *move)
 	} else {
 		out = s.takeUpBranch(ctx, j, st.gitRoot(), st.Branch, *move)
 	}

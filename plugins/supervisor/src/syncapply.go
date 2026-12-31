@@ -90,20 +90,19 @@ func onStartBranch(ctx context.Context, st *jobSync) (bool, error) {
 }
 
 // The folder's own index is not touched; env names the one that holds the commit.
-func folderNow(ctx context.Context, root, jobID string) (commit string, env []string, err error) {
+func folderNow(ctx context.Context, root, jobID string) (commit, head string, env []string, err error) {
 	if err := refuseUnfinished(ctx, root); err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	dir := applyDir(jobID)
 	if err := os.RemoveAll(dir); err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	env = indexEnv(applyIndex(jobID))
 	err = copyIndex(ctx, root, applyIndex(jobID))
-	var head string
 	if err == nil {
 		head, err = gitCommit(ctx, root, "HEAD")
 	}
@@ -113,7 +112,7 @@ func folderNow(ctx context.Context, root, jobID string) (commit string, env []st
 	if err == nil {
 		_, err = gitOutput(ctx, root, nil, "update-ref", jobRef(applyStem+jobID, "base"), commit)
 	}
-	return commit, env, err
+	return commit, head, env, err
 }
 
 // The lock file says whose it is, so that a restart knows its own.
@@ -188,6 +187,10 @@ func (j *Job) landingOverLocked(ctx context.Context) bool {
 func (j *Job) applyStop(ctx context.Context) string {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
+	return j.applyStopLocked(ctx)
+}
+
+func (j *Job) applyStopLocked(ctx context.Context) string {
 	st := j.Sync
 	switch {
 	case j.landingOverLocked(ctx):
@@ -246,11 +249,15 @@ func (s *JobStore) applyToFolder(ctx context.Context, j *Job, st *jobSync, tip s
 	}
 	defer release()
 	syncStep("apply")
-	// From here on no switch can come between.
+	// A switch to other files waits for the lock from here on.
 	on, err := onStartBranch(writeCtx, st)
-	if err != nil || !on {
+	if err != nil {
 		unmoved()
-		return landWait("%s was switched to another branch while the change was being applied", root), err == nil
+		return landWait("the branch of %s could not be read: %v", root, err), false
+	}
+	if !on {
+		unmoved()
+		return landWait("%s kept being switched between branches", root), true
 	}
 	edited, err := editedSince(writeCtx, root, env, changed)
 	if err != nil {
@@ -273,6 +280,15 @@ func (s *JobStore) applyToFolder(ctx context.Context, j *Job, st *jobSync, tip s
 	if why := j.applyStop(ctx); why != "" {
 		unmoved()
 		return landWait("%s, so nothing was changed in %s", why, root), false
+	}
+	j.mu.Lock()
+	writing := *l.Move
+	writing.Writing = true
+	l.Move = &writing
+	j.mu.Unlock()
+	if err := s.save(j); err != nil {
+		unmoved()
+		return landWait("the apply could not be saved: %v", err), false
 	}
 	syncStep("write")
 	if err := readTree(writeCtx, root, env, tip, after); err != nil {
@@ -387,7 +403,10 @@ func partialApply(ctx context.Context, root, before, after string, paths []strin
 }
 
 // nil means that it wrote nothing.
-func takeUpApply(ctx context.Context, jobID string, move landMove) *landOutcome {
+func takeUpApply(ctx context.Context, jobID string, st *jobSync, move landMove) *landOutcome {
+	if !move.Writing {
+		return nil
+	}
 	root := move.Worktree
 	unread := func(err error) *landOutcome {
 		out := landWait("the Supervisor restarted while it wrote into %s, and the folder could not be read: %v", root, err)
@@ -418,6 +437,12 @@ func takeUpApply(ctx context.Context, jobID string, move landMove) *landOutcome 
 	if done {
 		out := appliedOutcome(ctx, root, env, move.Before, move.Commit)
 		return &out
+	}
+	// Files of another branch say nothing about the write.
+	if on, err := onStartBranch(ctx, st); err != nil {
+		return unread(err)
+	} else if !on {
+		return unread(errors.New("it is on another branch now"))
 	}
 	written, behind, err := sortWritten(ctx, root, move.Before, move.Commit, changed, running())
 	switch {

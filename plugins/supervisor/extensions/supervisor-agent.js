@@ -1729,7 +1729,7 @@ function createTaskOffload(pi, tracker, pluginTracks) {
         if (!started.length) return {};
         const named = ({ job }) => `${job.agentId || job.jobId} on ${job.machine}`;
         if (started.length === spawns.length) {
-            const reason = `Started on other hosts: ${started.map(named).join(", ")}. These agents are running now; do not start them again. Read one with history://<id>, stop it like any subagent; its result arrives on its own, so end your turn or call \`wait\` once nothing else is left. Its edits are applied to your folder as uncommitted changes when it finishes.`;
+            const reason = `Started on other hosts: ${started.map(named).join(", ")}. These agents are running now; do not start them again. Read one with history://<id>, stop it like any subagent; its result arrives on its own, so end your turn or call \`wait\` once nothing else is left. Its edits are applied to your folder as uncommitted changes when it finishes, or committed onto the branch your folder is on now, if it has left that by then.`;
             return { left: 0, reason, answer: { block: true, reason } };
         }
         lines.set(event.toolCallId, started.map(job => `You asked for ${spawns.length} agents in this call. ${named(job)} is one of them: this machine is full, so it runs on that host and was taken out of the call's arguments. It is running; do not start it again.`).join("\n"));
@@ -2644,13 +2644,12 @@ async function entryFolder(dir) {
     return resolvedPath(path.basename(source) === ".git" ? path.dirname(source) : source);
 }
 
-async function repoKeys(dir, entries) {
-    const folder = await entryFolder(dir);
+function repoKeys(folder, entries) {
     const keys = Object.keys(entries).filter(key => {
         const named = key.startsWith("~/") ? path.join(os.homedir(), key.slice(2)) : key;
         return path.isAbsolute(named) && resolvedPath(named) === folder;
     });
-    return { folder, keys };
+    return keys;
 }
 
 const OFFLOAD_MODES = ["when_full", "remote_first", "on_request"];
@@ -2667,9 +2666,10 @@ async function repoCommand(rest, ctx) {
     if (!onHubMachine(endpoint)) return `/supervisor repo needs a session on the hub's own machine, because the hub reads its repo config there. This session calls the hub at ${endpoint.mcpUrl} as a client. Run it from a session on the hub machine that uses the local hub; nothing was changed.`;
     const dir = path.resolve(ctx.cwd || process.cwd(), given.replace(/^(["'])(.*)\1$/, "$2").replace(/^~(?=$|[\\/])/, () => os.homedir()));
     const file = process.env.SUPERVISOR_REPOS_FILE || path.join(supervisorHome(), "repos.json");
+    const folder = await entryFolder(dir);
     // The hub rewrites the file too, when it saves commands it worked out.
     const release = verb === "show" ? () => {} : await lockFile(`${file}.lock`);
-    let keys, entry, folder;
+    let keys, entry;
     try {
         let entries;
         try {
@@ -2677,7 +2677,7 @@ async function repoCommand(rest, ctx) {
         } catch (error) {
             return `Cannot read the repo config ${file}: ${errorMessage(error)}. It was left as it is.`;
         }
-        ({ folder, keys } = await repoKeys(dir, entries));
+        keys = repoKeys(folder, entries);
         if (keys.length > 1) return `${file}: ${keys.map(key => JSON.stringify(key)).join(" and ")} both name ${folder}; keep one. It was left as it is.`;
         const key = keys[0] ?? folder;
         entry = keys.length ? entries[key] : {};
