@@ -48,6 +48,8 @@ type landState struct {
 	Held bool `json:"held,omitempty"`
 	// Applied says the change is in the folder as uncommitted edits.
 	Applied bool `json:"applied,omitempty"`
+	// LeftBranch says a job that applies goes onto its start branch as a commit: its folder is on it no more.
+	LeftBranch bool `json:"left_branch,omitempty"`
 
 	// Partial is a write that stopped halfway, whole: its commands may not be cut.
 	Partial string `json:"partial,omitempty"`
@@ -116,7 +118,7 @@ func (s *JobStore) startLandingLocked(j *Job) func() {
 	next := &landState{State: landMerging, FrameBase: frame, FrameResult: st.Result}
 	if st.Landing != nil {
 		// A move a restart cut off, which runLanding takes up first; too late to cancel.
-		next.Move = st.Landing.Move
+		next.Move, next.LeftBranch = st.Landing.Move, st.Landing.LeftBranch
 	}
 	st.Landing = next
 	wait := landLineOf(st.CommonDir)
@@ -180,7 +182,7 @@ func (s *JobStore) finishLanding(j *Job, outcome landOutcome) bool {
 	l.Verified = outcome.landed && outcome.verified
 	if outcome.landed {
 		l.State, l.Commit, l.Reason, l.HooksChanged = landLanded, outcome.commit, hostNote{}, outcome.hooksChanged
-		l.Applied, l.Unknown = st.Land == landApply, ""
+		l.Applied, l.Unknown = st.applies(), ""
 		st.Landed = true
 	} else {
 		l.State, l.Commit, l.Reason, l.Unknown = landWaiting, "", hostNote{j.Machine, outcome.reason}, ""
@@ -201,6 +203,7 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	j.mu.RLock()
 	st := *j.Sync
 	l := *st.Landing
+	st.Landing = &l
 	tries := st.Repair.triesOf(j.ID)
 	title := firstNonEmpty(j.Title, j.SessionTitle)
 	j.mu.RUnlock()
@@ -220,13 +223,8 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		return out
 	}
 	root := st.gitRoot()
-	if st.Land == landApply {
-		if root != st.Root {
-			return landWait("the folder %s does not exist any more", st.Root)
-		}
-		if st.Attached && !sessionThere(ctx, j) {
-			return landWait("%s, so nothing was changed in %s", j.noSession(), st.Root)
-		}
+	if st.Land == landApply && st.Attached && !sessionThere(ctx, j) {
+		return landWait("%s, so nothing was changed in %s", j.noSession(), st.Root)
 	}
 	marked, err := markedFiles(ctx, root, l.FrameBase, l.FrameResult)
 	if err != nil {
@@ -251,12 +249,21 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 			}
 			return landWait("%s kept moving: it changed %d times while it was being landed", firstNonEmpty(st.Branch, root), moves)
 		}
+		if st.Land == landApply {
+			on, err := onStartBranch(ctx, &st)
+			if err != nil {
+				return landWait("the branch of %s could not be read: %v", st.Root, err)
+			}
+			j.mu.Lock()
+			j.Sync.Landing.LeftBranch, l.LeftBranch = !on, !on
+			j.mu.Unlock()
+		}
 		s.setLanding(j, landMerging)
 		// What the change is merged onto: the branch t, or with env a snapshot of the folder.
 		var t *target
 		var env []string
 		tip, name := "", applyFolder
-		if st.Land == landApply {
+		if st.applies() {
 			tip, env, err = folderNow(ctx, root, j.ID)
 		} else if t, err = landTarget(ctx, root, st.Branch); err == nil {
 			tip, name = t.Tip, t.Branch
@@ -295,15 +302,12 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		}
 		var outcome landOutcome
 		var again bool
-		switch st.Land {
-		case landApply:
-			if outcome, again = s.applyToFolder(ctx, j, root, tip, env, tree); again {
-				if why := j.applyStop(ctx); why != "" {
-					return landWait("%s, so nothing was changed in %s", why, root)
-				}
-			}
-		default:
+		if !st.applies() {
 			outcome, again = s.landOnBranch(ctx, j, &st, t, tree, tipTree, title)
+		} else if outcome, again = s.applyToFolder(ctx, j, &st, tip, env, tree); again {
+			if why := j.applyStop(ctx); why != "" {
+				return landWait("%s, so nothing was changed in %s", why, root)
+			}
 		}
 		if !again {
 			return outcome
@@ -365,7 +369,7 @@ func (s *JobStore) landOnBranch(ctx context.Context, j *Job, st *jobSync, t *tar
 }
 
 func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync, tip, tree string, conflicts []landConflict, undecided []string) landOutcome {
-	if st.Land == landApply {
+	if st.applies() {
 		// The folder's snapshot, which a repair starts from, has the user's uncommitted edits.
 		f, err := conflictFailure(ctx, root, applyFolder, tip, tree, conflicts, undecided)
 		if err != nil {
@@ -586,7 +590,7 @@ func (s *JobStore) takeUpMove(j *Job) (landOutcome, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), landMoveLimit)
 	defer cancel()
 	var out *landOutcome
-	if st.Land == landApply {
+	if move.Before != "" {
 		out = takeUpApply(ctx, j.ID, *move)
 	} else {
 		out = s.takeUpBranch(ctx, j, st.gitRoot(), st.Branch, *move)

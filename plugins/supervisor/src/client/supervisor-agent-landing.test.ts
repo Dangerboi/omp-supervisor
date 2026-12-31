@@ -25,6 +25,7 @@ test("a result says where the landing left the work", async () => {
   };
   const landed = verified => ({ landed: true, landing: { state: "landed", commit: "0123456789abcdef", branch: "main", verified } });
   expect(await work(landed(true))).toBe("Its work landed as 01234567 on main (checks passed).");
+  expect(await work({ ...landed(true), landing: { ...landed(true).landing, left_branch: true } })).toBe("Its work landed as 01234567 on main, which your folder is not on any more (checks passed).");
   expect(await work(landed(false))).toBe("Its work landed as 01234567 on main (unverified: no check command).");
   expect(await work({ landed: false, landing: { state: "waiting", branch: "main", verified: false, reason: "the check failed with exit code 4" } }))
     .toStartWith("Its work waits on supervisor/sub_s because the check failed with exit code 4");

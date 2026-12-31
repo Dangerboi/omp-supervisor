@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -97,6 +98,13 @@ func TestAGitCommandOfTheUsersBeforeAnApplyIsRespected(t *testing.T) {
 			// A stash or a reset takes the user's line out again before the folder is looked at.
 			if name == "stash" || name == "reset" {
 				want = lines(map[int]string{2: "the job's"})
+			}
+			// The change went onto the branch the folder has left.
+			if name == "switch" {
+				want = lines(map[int]string{10: "mine"})
+				if on := e.git("show", "main:both.txt") + "\n"; on != lines(map[int]string{2: "the job's"}) {
+					t.Fatalf("main has both.txt %q", on)
+				}
 			}
 			if got != want {
 				t.Fatalf("both.txt %q, want %q", got, want)
@@ -359,4 +367,130 @@ func TestAKilledWriteIsReportedWithCommandsThatStayUntilTheCheckoutGoes(t *testi
 	if refs := e.refs("refs/omp-supervisor/apply-" + job.ID); refs != "" {
 		t.Errorf("refs left: %s", refs)
 	}
+}
+
+// Work of a folder that was switched meanwhile belongs to the branch it was started from.
+func TestAppliedWorkGoesOntoItsStartBranchOnceTheFolderLeftIt(t *testing.T) {
+	clean := func(t *testing.T) *syncEnv {
+		e := newLandEnv(t)
+		writeRepoFile(t, e.repo, "both.txt", "one\n")
+		commitAll(t, e.repo, "start")
+		return e
+	}
+	leave := func(e *syncEnv) {
+		e.git("checkout", "-q", "-b", "elsewhere")
+		writeRepoFile(e.t, e.repo, "mine.txt", "uncommitted\n")
+	}
+	landed := func(t *testing.T, e *syncEnv, job *Job) map[string]any {
+		t.Helper()
+		view := landView(t, e.lands(job))
+		if view["apply"] != nil || view["left_branch"] != true || view["branch"] != "main" || view["commit"] == nil {
+			t.Fatalf("landing %v", view)
+		}
+		if got := e.git("show", "main:new.txt"); got != "new" {
+			t.Fatalf("main has new.txt %q", got)
+		}
+		if e.git("log", "--format=%s", "main..elsewhere") != "" || e.read("new.txt") != "missing" || e.git("status", "--porcelain") != "?? mine.txt" {
+			t.Fatalf("the folder changed: %q", e.git("status", "--porcelain"))
+		}
+		return view
+	}
+	started := func(t *testing.T) (*syncEnv, *Job) {
+		e := clean(t)
+		return e, e.applyingWith(map[string]string{"new.txt": "new\n"})
+	}
+
+	t.Run("before the job ends", func(t *testing.T) {
+		e, job := started(t)
+		leave(e)
+		e.release(job)
+		landed(t, e, job)
+	})
+	t.Run("with a check", func(t *testing.T) {
+		e := clean(t)
+		e.configure(map[string]any{"check": "test -e new.txt"})
+		job := e.applyingWith(map[string]string{"new.txt": "new\n"})
+		leave(e)
+		e.release(job)
+		if view := landed(t, e, job); view["verified"] != true {
+			t.Fatalf("landing %v", view)
+		}
+	})
+	t.Run("right before the write", func(t *testing.T) {
+		e, job := started(t)
+		var once sync.Once
+		onStep(t, "saved", func() { once.Do(func() { leave(e) }) })
+		e.release(job)
+		landed(t, e, job)
+	})
+	t.Run("and the hub restarts while the branch moves", func(t *testing.T) {
+		e, job := started(t)
+		leave(e)
+		landed(t, e, cutAt(t, e, job, "moved"))
+	})
+	t.Run("the edits it was started with stay out", func(t *testing.T) {
+		e := clean(t)
+		writeRepoFile(t, e.repo, "draft.txt", "a draft\n")
+		job := e.applyingWith(map[string]string{"new.txt": "new\n"})
+		if err := os.Remove(filepath.Join(e.repo, "draft.txt")); err != nil {
+			t.Fatal(err)
+		}
+		leave(e)
+		e.release(job)
+		landed(t, e, job)
+		if files := e.git("ls-tree", "--name-only", "main"); strings.Contains(files, "draft.txt") {
+			t.Fatalf("main holds %s", files)
+		}
+	})
+	t.Run("a conflict is repaired against the branch", func(t *testing.T) {
+		e := clean(t)
+		e.onRepair(`printf "both\n" > both.txt`)
+		job := e.applyingWith(map[string]string{"both.txt": "the job's\n"})
+		writeRepoFile(t, e.repo, "both.txt", "the branch's\n")
+		e.git("commit", "-qam", "theirs")
+		leave(e)
+		e.release(job)
+		e.lands(job)
+		if prompts := e.repairPrompts(); len(prompts) != 1 || !strings.Contains(prompts[0], "could not be landed on main") {
+			t.Fatalf("prompts %q", prompts)
+		}
+		if got := e.git("show", "main:both.txt"); got != "both" {
+			t.Fatalf("main has both.txt %q", got)
+		}
+	})
+	t.Run("the worktree is gone", func(t *testing.T) {
+		e := clean(t)
+		linked := filepath.Join(t.TempDir(), "linked")
+		e.git("worktree", "add", "-q", "-b", "side", linked)
+		args := e.applyArgs("[write new.txt] [hold]")
+		args["cwd"] = linked
+		job := e.applying(args)
+		e.holding(job, 1)
+		e.git("worktree", "remove", "--force", linked)
+		e.release(job)
+		e.lands(job)
+		if got := e.git("show", "side:new.txt"); got != "new.txt" {
+			t.Fatalf("side has new.txt %q", got)
+		}
+	})
+	t.Run("the branch is gone", func(t *testing.T) {
+		e, job := started(t)
+		leave(e)
+		e.git("branch", "-q", "-D", "main")
+		e.release(job)
+		e.waits(job, `branch "main" does not exist any more`)
+	})
+	t.Run("a job of no branch", func(t *testing.T) {
+		e := clean(t)
+		e.git("checkout", "-q", "--detach")
+		job := e.applyingWith(map[string]string{"new.txt": "new\n"})
+		e.release(job)
+		if view := landView(t, e.lands(job)); view["apply"] != true || e.read("new.txt") != "new\n" {
+			t.Fatalf("landing %v", view)
+		}
+		job = e.applyingWith(map[string]string{"later.txt": "later\n"})
+		e.git("checkout", "-q", "-b", "elsewhere")
+		e.release(job)
+		e.waits(job, "detached HEAD")
+	})
 }

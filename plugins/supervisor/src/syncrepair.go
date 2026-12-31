@@ -442,7 +442,7 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	cur.Repair = cur.Repair.handedOver()
 	l.State, l.Reason = landRepairing, hostNote{machine, cutReason(sanitizeSecretString(f.reason))}
 	cur.Pending, cur.Unfinished, cur.Resumes, cur.syncLink = nil, nil, 0, syncLink{}
-	j.beginTurnLocked(newLaunchID(), repairPrompt(cur.Branch, cur.Land == landApply, f, cur.Repair.Try, limit), true)
+	j.beginTurnLocked(newLaunchID(), repairPrompt(cur.Branch, cur.applies(), f, cur.Repair.Try, limit), true)
 	j.EndTime, j.reportPinned = time.Time{}, false
 	// Only what the author says from here on answers this repair; the record holds what was said before.
 	j.setSaidLocked(said{})

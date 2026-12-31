@@ -235,7 +235,7 @@ Its work waits on supervisor/<job id> because <reason>; see it with `git diff <b
 | --- | --- |
 | `{"from": "commit"}` | Sends your current commit without uncommitted changes. |
 | `{"land": "branch"}` | Never lands; the work waits on its branch. The default is `"auto"`. |
-| `{"land": "apply"}` | Writes the change into the folder at `cwd` as [uncommitted edits](#how-the-work-comes-back-into-the-folder) instead of committing it. |
+| `{"land": "apply"}` | Writes the change into the folder at `cwd` as [uncommitted edits](#how-the-work-comes-back-into-the-folder) instead of committing it, while the folder is on the branch the job started from. |
 | `{"allow_large": true}` | Skips the [size limit](#secret-scan-and-size-limit) for this launch. |
 | `{"needs": ["gpu"]}` | With `machine: "auto"` only: what the [chosen host](#let-the-hub-choose-the-host) must have, besides the repo's `needs`. |
 
@@ -365,7 +365,8 @@ A job with `sync.land: "apply"` (which moved subagents use) merges its change on
 - An ignored file at a path the change writes keeps the whole change out. So does a merge or rebase in progress.
 - So does a change git would only note in the index: a file marked `skip-worktree` or outside your sparse checkout, or a submodule.
 - A file of the change that you edit between the snapshot and the write starts the merge over.
-- The hub holds the folder's `index.lock` while it checks and writes, so a `git stash`, `switch`, `reset`, `commit` or `add` of yours fails for that moment. It waits 20 seconds for one of yours. The change goes into whatever branch is checked out then.
+- The hub holds the folder's `index.lock` while it checks and writes, so a `git stash`, `switch`, `reset`, `commit` or `add` of yours fails for that moment. It waits 20 seconds for one of yours.
+- **Another branch in the folder:** the work belongs to the branch the job started from. If the folder is on another branch by then, or its worktree is gone, nothing is written into it: the change is [landed](#landing) on the start branch as one commit, with the `check` command and the hooks. The result names the commit and says that your folder has left the branch. If the start branch no longer exists, or the job started on a detached HEAD, the work waits on `supervisor/<job id>`.
 - The results of several subagents are applied one after the other.
 
 A moved subagent's work is applied only while the session that started it is running. If the session ended first, nothing is written, and the resumed session reports the branch. A cancel during the write is too late.

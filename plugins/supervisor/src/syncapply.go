@@ -77,6 +77,18 @@ func applyIndex(jobID string) string { return filepath.Join(applyDir(jobID), "in
 
 func indexEnv(index string) []string { return []string{"GIT_INDEX_FILE=" + index} }
 
+// onStartBranch says whether the folder still is where the job started: on its branch, or on none as then.
+func onStartBranch(ctx context.Context, st *jobSync) (bool, error) {
+	if st.gitRoot() != st.Root {
+		return false, nil
+	}
+	head, err := headRef(ctx, st.Root)
+	if st.Branch == "" {
+		return head == "", err
+	}
+	return head == "refs/heads/"+st.Branch, err
+}
+
 // The folder's own index is not touched; env names the one that holds the commit.
 func folderNow(ctx context.Context, root, jobID string) (commit string, env []string, err error) {
 	if err := refuseUnfinished(ctx, root); err != nil {
@@ -187,7 +199,8 @@ func (j *Job) applyStop(ctx context.Context) string {
 }
 
 // again means that nothing was written because the folder changed: merge anew.
-func (s *JobStore) applyToFolder(ctx context.Context, j *Job, root, tip string, env []string, tree string) (outcome landOutcome, again bool) {
+func (s *JobStore) applyToFolder(ctx context.Context, j *Job, st *jobSync, tip string, env []string, tree string) (outcome landOutcome, again bool) {
+	root := st.Root
 	changed, err := landChangedPaths(ctx, root, tip, tree)
 	if err != nil {
 		return landWait("%v", err), false
@@ -233,6 +246,12 @@ func (s *JobStore) applyToFolder(ctx context.Context, j *Job, root, tip string, 
 	}
 	defer release()
 	syncStep("apply")
+	// From here on no switch can come between.
+	on, err := onStartBranch(writeCtx, st)
+	if err != nil || !on {
+		unmoved()
+		return landWait("%s was switched to another branch while the change was being applied", root), err == nil
+	}
 	edited, err := editedSince(writeCtx, root, env, changed)
 	if err != nil {
 		unmoved()

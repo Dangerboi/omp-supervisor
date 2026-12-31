@@ -214,6 +214,11 @@ func (st *jobSync) gitRoot() string {
 	return st.Root
 }
 
+// applies says whether the work goes into the folder as uncommitted edits.
+func (st *jobSync) applies() bool {
+	return st.Land == landApply && (st.Landing == nil || !st.Landing.LeftBranch)
+}
+
 func (st *jobSync) frame() string {
 	return firstNonEmpty(st.FrameBase, st.SetupBase, st.Base)
 }
@@ -315,8 +320,11 @@ func (j *Job) syncViewLocked() map[string]any {
 	if l := st.Landing; l != nil {
 		// A write in progress already says whether its commit passed the check.
 		landed := map[string]any{"state": l.State, "verified": l.Verified || l.Move != nil && l.Move.Verified, "branch": st.Branch}
-		if st.Land == landApply {
+		if st.applies() {
 			landed["apply"] = true
+		}
+		if l.LeftBranch {
+			landed["left_branch"] = true
 		}
 		if l.State == landLanded && !l.Applied {
 			landed["commit"] = l.Commit
@@ -669,7 +677,7 @@ func (s *JobStore) cancelSyncJob(j *Job) (map[string]any, bool) {
 	if landingNow && j.Sync.Landing.Move != nil {
 		j.Sync.Landing.cancelAsked = true
 		where := "on " + j.Sync.Branch
-		if j.Sync.Land == landApply {
+		if j.Sync.applies() {
 			where = "into " + j.Sync.Root
 		}
 		resp := map[string]any{

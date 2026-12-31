@@ -805,12 +805,18 @@ func (t *target) setRef(ctx context.Context, dir, commit string) error {
 	return err
 }
 
-func onBranch(ctx context.Context, worktree, branch string) (bool, error) {
+// headRef is "" for a detached HEAD.
+func headRef(ctx context.Context, worktree string) (string, error) {
 	head, err := gitOutput(ctx, worktree, nil, "symbolic-ref", "-q", "HEAD")
-	if err != nil && gitExitCode(err) != 1 {
-		return false, err
+	if gitExitCode(err) == 1 {
+		return "", nil
 	}
-	return head == "refs/heads/"+branch, nil
+	return head, err
+}
+
+func onBranch(ctx context.Context, worktree, branch string) (bool, error) {
+	head, err := headRef(ctx, worktree)
+	return head == "refs/heads/"+branch, err
 }
 
 func moveCheckedOut(ctx context.Context, t *target, commit string) error {
