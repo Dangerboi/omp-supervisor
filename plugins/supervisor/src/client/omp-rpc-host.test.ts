@@ -47,7 +47,7 @@ exit 3
  expect(modelPolicy(ignores)).toEqual({type:"policy",policy:null});
 });
 test("children run with the CLI model policy check on",()=>{
- expect(childEnv({PATH:"/bin",OMP_MODEL_POLICY:"off",OMP_SUPERVISOR_CHILD:"0"})).toEqual({PATH:"/bin",OMP_MODEL_POLICY:"enforce",OMP_SUPERVISOR_CHILD:"1"});
+ expect(childEnv({PATH:"/bin",OMP_MODEL_POLICY:"off",OMP_SUPERVISOR_CHILD:"0"})).toEqual({PATH:"/bin",OMP_MODEL_POLICY:"enforce",OMP_SUPERVISOR_CHILD:"1",OMP_SUPERVISOR_REMOTE:"1"});
 });
 test("session op reads only the exact session, never another file",async()=>{
  const fs=require("node:fs"),os=require("node:os"),path=require("node:path");

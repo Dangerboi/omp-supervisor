@@ -207,7 +207,7 @@ export async function sessionConversation(input, home = os.homedir()) {
     return { type: "session", found: true, session, messages };
 }
 export function childEnv(env = process.env) {
-    return { ...env, OMP_MODEL_POLICY: "enforce", OMP_SUPERVISOR_CHILD: "1" };
+    return { ...env, OMP_MODEL_POLICY: "enforce", OMP_SUPERVISOR_CHILD: "1", OMP_SUPERVISOR_REMOTE: "1" };
 }
 const HOST_PROTOCOL = 3;
 const HOST_ID = /^[A-Za-z0-9_-]{1,80}$/;

@@ -373,6 +373,28 @@ A moved subagent's work is applied or landed only while the session that started
 
 git keeps writing when the hub stops, and the next start waits for it: a finished write is applied, also when you edited files since, and one that wrote nothing is done again. Anything between is left as it is: `sync.landing.partial` lists the files and two commands, one to finish and one to undo. They are `git` commands and work in any shell. The two commands work until the job's checkout is removed (see [Cleaning up checkouts](#cleaning-up-checkouts)).
 
+#### Events for other plugins
+
+A plugin in the lead's session, such as an issue tracker, can follow the jobs that run as subagents. The plugin emits `supervisor:job` on `pi.events`, twice for each job:
+
+| Field | `state: "started"` | `state: "ended"` |
+| --- | --- | --- |
+| `agentId`, `jobId`, `machine` | Yes | Yes |
+| `task` | The task text; a continued job has that of its first one | No |
+| `status` | No | `done`, `error`, `canceled` or another end of the job, or `lost` |
+| `work` | No | For a [synced job](#landing), where its work is |
+
+`work.state` is one of:
+
+- `landed`: `commit` is on `branch`; `verified` says whether a check passed.
+- `applied`: the edits are in the lead's folder, uncommitted.
+- `unchanged`: the job changed nothing.
+- `waiting`: the work is on its own `branch`, if there is one, and `reason` says why.
+
+`started` follows `omp`'s own `task:subagent:lifecycle` start for the same agent, and `ended` comes before its end. A session that closes emits no `ended` for a job that goes on; the session that takes it up again emits `started` with the same `jobId`. A message to an ended job starts a new `jobId` under the same agent.
+
+Sessions the hub starts have `OMP_SUPERVISOR_CHILD=1` in their environment. Those on an SSH host also have `OMP_SUPERVISOR_REMOTE=1`: tools and databases there are that host's, not those of the lead.
+
 #### When a host does not answer
 
 A synced launch that cannot reach a host asks you once per host and session, with `omp`'s own dialog: **Retry** or **Skip for this session**. The question names the hosts it is reached through: `via` in its `machines.json` entry, else the `ProxyJump` of your ssh config. It does not hold up other work. It closes after 10 minutes, and then nothing changes.

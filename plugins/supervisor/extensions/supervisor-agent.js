@@ -871,6 +871,16 @@ const phaseText = sync => sync?.phase === "reconnecting"
 
 const checkoutNote = sync => sync?.removed ? `checkout removed ${sync.removed}` : sync?.kept ? `checkout kept: ${oneLine(sync.kept, 200)}` : "";
 
+// Where the work of an ended job is, for other plugins; syncLine says it to the agent.
+function workState(sync) {
+    if (!isRecord(sync)) return undefined;
+    const landing = isRecord(sync.landing) ? sync.landing : undefined;
+    if (sync.landed && landing?.apply) return { state: "applied" };
+    if (sync.landed && landing?.commit) return { state: "landed", commit: landing.commit, branch: landing.branch, verified: landing.verified === true };
+    if (!sync.error && !sync.branch && sync.changed === false && !(sync.extras > 0)) return { state: "unchanged" };
+    return { state: "waiting", ...(sync.branch ? { branch: sync.branch } : {}), ...(sync.error || landing?.reason ? { reason: String(sync.error || landing.reason) } : {}) };
+}
+
 function syncLine(sync, jobId) {
     if (!isRecord(sync)) return "";
     if (sync.error) return `Its work could not be fetched. ${oneLine(sync.error, 1500)}`;
@@ -946,10 +956,14 @@ function createHostQuestions(pi) {
 const hashed = text => createHash("sha256").update(text).digest("hex");
 const spawnKey = (agent, task) => hashed(`${agent || "task"}\0${task}`);
 
+const JOB_EVENT = "supervisor:job";
+const taskOf = job => job.offload?.assignment ?? job.task;
+
 // The hub answers a message to an ended job with a new job, which goes on with its work.
 function continuedJob(from, jobId, session = from?.offload?.session) {
     return {
         jobId, name: from?.name || jobId, machine: from?.machine, model: from?.model, thinking: from?.thinking, startedAt: Date.now(),
+        ...(from?.task ? { task: from.task } : {}),
         ...(from?.offload ? { offload: { ...from.offload, session } } : {}),
     };
 }
@@ -983,11 +997,11 @@ function createJobTracker(pi) {
 
     const append = (state, job, extra = {}) => {
         try {
-            pi.appendEntry(JOB_ENTRY_TYPE, { state, jobId: job.jobId, name: job.name, machine: job.machine, startedAt: job.startedAt, ...(job.wave ? { wave: job.wave } : {}), ...(job.offload ? { offload: job.offload } : {}), ...extra });
+            pi.appendEntry(JOB_ENTRY_TYPE, { state, jobId: job.jobId, name: job.name, machine: job.machine, startedAt: job.startedAt, ...(job.wave ? { wave: job.wave } : {}), ...(job.task ? { task: job.task } : {}), ...(job.offload ? { offload: job.offload } : {}), ...extra });
         } catch { }
     };
     // The job an entry that append wrote stands for.
-    const restoredJob = data => ({ jobId: data.jobId, name: data.name, machine: data.machine, startedAt: Number(data.startedAt) || Date.now(), ...(typeof data.wave === "string" && data.wave ? { wave: data.wave } : {}), ...(data.offload ? { offload: data.offload } : {}) });
+    const restoredJob = data => ({ jobId: data.jobId, name: data.name, machine: data.machine, startedAt: Number(data.startedAt) || Date.now(), ...(typeof data.wave === "string" && data.wave ? { wave: data.wave } : {}), ...(typeof data.task === "string" && data.task ? { task: data.task } : {}), ...(data.offload ? { offload: data.offload } : {}) });
 
     const progressLine = job => {
         const feed = feeds.get(job.jobId);
@@ -1091,7 +1105,7 @@ function createJobTracker(pi) {
         const warnings = Array.isArray(payload?.sync?.warnings) ? payload.sync.warnings : [];
         const caution = warnings.length ? `\n\nWarnings:\n${warnings.map(warning => `- ${oneLine(warning, 1500)}`).join("\n")}` : "";
         const report = typeof payload?.report === "string" && payload.report.trim() ? payload.report.trim() : res.text.trim() || "(no report)";
-        return { status: finalStatus, text: `${head}\n\n${report}${payload?.truncated ? `\n\n(report truncated; remote op result with to ${job.jobId} reads it again)` : ""}${said}${note}${caution}${work ? `\n\n${work}` : ""}` };
+        return { status: finalStatus, work: workState(payload?.sync), text: `${head}\n\n${report}${payload?.truncated ? `\n\n(report truncated; remote op result with to ${job.jobId} reads it again)` : ""}${said}${note}${caution}${work ? `\n\n${work}` : ""}` };
     };
 
     const readStatus = async (job, signal) => {
@@ -1143,7 +1157,7 @@ function createJobTracker(pi) {
         // A synced job keeps running without a process until its work is back.
         if (feed.captureError && !(feed.sync?.phase && !isTerminalStatus(feed.status))) {
             const outcome = await finalReport(job, "error", signal, `\n\nThe Supervisor lost the job's event stream: ${feed.captureError}`);
-            return { status: "error", failed: true, text: outcome.text };
+            return { status: "error", failed: true, work: outcome.work, text: outcome.text };
         }
         if (feed.noLog) {
             const state = await readStatus(job, signal);
@@ -1199,11 +1213,23 @@ function createJobTracker(pi) {
         }
     };
 
-    const runAgent = job => async ({ signal, isShutdown, append: record, setActivity }) => {
+    // Other plugins, an issue tracker for one, follow a job by this: omp's own events do not say which job an agent
+    // stands for or where its work went. The end is told before the agent's turn ends.
+    const tell = (state, agentId, job, extra) => {
+        try {
+            pi.events?.emit(JOB_EVENT, { state, agentId, jobId: job.jobId, machine: job.machine, ...extra });
+        } catch { }
+    };
+
+    const runAgent = job => async ({ id, signal, isShutdown, append: record, setActivity }) => {
         let recorded = 0;
         let activity = "";
+        tell("started", id, job, { task: taskOf(job) });
         for (;;) {
-            if (signal.aborted) return abandon(job, isShutdown);
+            if (signal.aborted) {
+                if (!isShutdown?.()) tell("ended", id, job, { status: "canceled" });
+                return abandon(job, isShutdown);
+            }
             const outcome = await observe(job, signal);
             const feed = feedFor(job.jobId);
             if (feed.messages.length > recorded) {
@@ -1215,6 +1241,7 @@ function createJobTracker(pi) {
             }
             if (signal.aborted) continue;
             if (outcome) {
+                tell("ended", id, job, { status: outcome.status, ...(outcome.work ? { work: outcome.work } : {}) });
                 await release(job, outcome.status, signal);
                 if (outcome.failed || completionStatus(outcome.status) !== "done") throw new Error(outcome.text);
                 return outcome.text;
@@ -1288,7 +1315,7 @@ function createJobTracker(pi) {
             name: first.name || first.jobId,
             agent: first.offload ? first.offload.agent : "supervisor",
             description: first.offload ? `task on ${first.machine}` : `Remote job ${first.jobId}${first.machine ? ` on ${first.machine}` : ""}`,
-            ...(first.offload ? { task: first.offload.assignment } : {}),
+            ...(taskOf(first) ? { task: taskOf(first) } : {}),
             recordOperatorMessages: false,
             onMessage: async message => {
                 if (settled.has(job.jobId)) throw new Error(`Remote job ${jobLabel(job)} has ended; message it again once this turn ends to continue its session.`);
@@ -2024,7 +2051,7 @@ function createRemoteTool(pi, tracker, identity, hostQuestions) {
                     return { content: [{ type: "text", text: `Replayed ${jobId} without taking ownership. Read it with status or result.` }],
                         details: { op, jobId, status: receipt.status, idempotentReplay: true, payload: receipt } };
                 }
-                const job = followed ?? await tracker.adopt({ jobId, name, machine, model, thinking, startedAt: Date.now(), ...(wave ? { wave } : {}), ...(sync ? { phase: phaseName(receipt.sync) } : {}) }, ctx);
+                const job = followed ?? await tracker.adopt({ jobId, name, machine, model, thinking, startedAt: Date.now(), task: params.message, ...(wave ? { wave } : {}), ...(sync ? { phase: phaseName(receipt.sync) } : {}) }, ctx);
                 const next = followed && !tracker.owns(jobId)
                     ? "This session already received its result; read it with op result instead of waiting."
                     : job.tracking === "agent"
