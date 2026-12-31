@@ -314,8 +314,8 @@ func TestAttachedWorkIsAppliedOnlyWhileItsSessionReads(t *testing.T) {
 		}
 	})
 	t.Run("reads", func(t *testing.T) {
-		// The read below comes while the hub waits for it, however slow the machine is.
-		applyWatchWait = time.Minute
+		// The read below comes while the hub waits for it, and counts until the landing is over, however slow the machine is.
+		applyWatchWait, applyWatchFresh = time.Minute, time.Minute
 		e, job := start(t)
 		e.release(job)
 		// The first look comes only after the work is back, as after a restart of the hub.
