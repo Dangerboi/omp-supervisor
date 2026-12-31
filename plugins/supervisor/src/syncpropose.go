@@ -110,7 +110,7 @@ func (s *JobStore) proposeCommands(j *Job, st jobSync, tip string) {
 	if private.check != nil || committed != nil && committed.check != nil {
 		return
 	}
-	folder := repoFolder(st.CommonDir)
+	folder := private.folder
 
 	proposing.Lock()
 	if proposalLaunching[folder] || s.proposalBlocked(folder, st.Platform, fingerprint) {
@@ -507,7 +507,9 @@ func (s *JobStore) distrust(j *Job, st *jobSync, step string) bool {
 		command = st.Setup
 	}
 	untrusted, marked := false, false
+	folder := ""
 	name, err := editRepoEntry(st.CommonDir, func(keys *configKeys, entry map[string]json.RawMessage) (bool, error) {
+		folder = keys.folder
 		if !keys.wrote(st.Platform, step, command) {
 			return false, nil
 		}
@@ -531,7 +533,7 @@ func (s *JobStore) distrust(j *Job, st *jobSync, step string) bool {
 	if marked {
 		s.tellParent(j, sanitizeSecretString(fmt.Sprintf(
 			"The %s command the Supervisor proposed for %s, `%s`, fails on %s without any change of this job, so it is no longer trusted and jobs go on without it. Fix or remove it in the entry %q of %s on the Supervisor host.",
-			step, repoFolder(st.CommonDir), command, st.Branch, name, reposFile())), "commands-distrusted")
+			step, folder, command, st.Branch, name, reposFile())), "commands-distrusted")
 	}
 	return untrusted
 }

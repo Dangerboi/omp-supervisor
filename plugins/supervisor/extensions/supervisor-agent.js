@@ -2622,10 +2622,30 @@ async function lockFile(lock) {
     }
 }
 
-// The hub finds a repository's entry the same way (syncconfig.go), so linked worktrees share one.
+const gitCommonDir = async dir => path.resolve(await gitPath(dir, "--path-format=absolute", "--git-common-dir"));
+
+// entryFolder and checkoutSource in the hub's syncconfig.go: linked worktrees share an entry, and an ovnfs checkout goes
+// by the folder it was opened on, once ovnfs says that it is one.
+async function entryFolder(dir) {
+    const commonDir = await gitCommonDir(dir);
+    if (path.basename(commonDir) === ".git") return resolvedPath(path.dirname(commonDir));
+    const claim = await runProcess("git", ["config", "--file", path.join(commonDir, "config"), "--get", "ovnfs.checkout"]);
+    if (claim.code === 1) return resolvedPath(commonDir);
+    const name = claim.stdout.trim();
+    const listed = await runProcess("ovnfs", ["--json", "ls"], { timeoutMs: 10000 });
+    let checkout;
+    try {
+        checkout = JSON.parse(listed.stdout).checkouts.find(entry => entry.name === name);
+    } catch { }
+    if (!checkout?.source || resolvedPath(await gitCommonDir(checkout.path)) !== resolvedPath(commonDir)) {
+        throw new Error(`the repository of the ovnfs checkout ${name} could not be told: ${listed.code === 0 ? `ovnfs has no checkout of that name with the git directory ${commonDir} and a folder on this machine` : `ovnfs ls: ${listed.stderr.trim()}`}`);
+    }
+    const source = await gitCommonDir(checkout.source);
+    return resolvedPath(path.basename(source) === ".git" ? path.dirname(source) : source);
+}
+
 async function repoKeys(dir, entries) {
-    const commonDir = path.resolve(await gitPath(dir, "--path-format=absolute", "--git-common-dir"));
-    const folder = resolvedPath(path.basename(commonDir) === ".git" ? path.dirname(commonDir) : commonDir);
+    const folder = await entryFolder(dir);
     const keys = Object.keys(entries).filter(key => {
         const named = key.startsWith("~/") ? path.join(os.homedir(), key.slice(2)) : key;
         return path.isAbsolute(named) && resolvedPath(named) === folder;

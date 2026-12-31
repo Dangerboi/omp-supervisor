@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -20,6 +21,7 @@ const (
 	committedConfigName = ".omp-supervisor.json"
 	maxCommittedConfig  = 64 << 10
 	defaultMaxNewMB     = 100
+	ovnfsLimit          = 10 * time.Second
 )
 
 type repoConfig struct {
@@ -58,8 +60,8 @@ type configKeys struct {
 	// offload is when this repository's subagents run on another host, private only.
 	offload   string
 	proposals map[string]proposedRecord
-	// name is the key the entry has in the private file.
-	name string
+	// name is the key the entry has in the private file, and folder the repository it was found for.
+	name, folder string
 }
 
 func reposFile() string {
@@ -243,6 +245,60 @@ func decodeEntries(data []byte, file string) (map[string]json.RawMessage, error)
 	return entries, nil
 }
 
+// entryFolder is the folder whose entry counts for a repository. An ovnfs checkout has a git directory of its own and
+// goes by the folder it was opened on.
+func entryFolder(commonDir string) (string, error) {
+	folder := repoFolder(commonDir)
+	// ovnfs names a checkout's git directory after the checkout.
+	if filepath.Base(commonDir) == ".git" {
+		return folder, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ovnfsLimit)
+	defer cancel()
+	name, err := gitOutput(ctx, "", nil, "config", "--file", filepath.Join(commonDir, "config"), "--get", "ovnfs.checkout")
+	if gitExitCode(err) == 1 {
+		return folder, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	source, err := checkoutSource(ctx, name, commonDir)
+	if err != nil {
+		return "", fmt.Errorf("the repository of the ovnfs checkout %s could not be told: %w", name, err)
+	}
+	return source, nil
+}
+
+// A git directory only claims to be a checkout's: a copied one makes the same claim. So ovnfs says where the checkout
+// is, and what is there has to lead back to the git directory.
+func checkoutSource(ctx context.Context, name, commonDir string) (string, error) {
+	cmd := exec.CommandContext(ctx, "ovnfs", "--json", "ls")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("ovnfs ls: %w", err)
+	}
+	var list struct {
+		Checkouts []struct{ Name, Path, Source string }
+	}
+	if err := json.Unmarshal(out, &list); err != nil {
+		return "", fmt.Errorf("ovnfs ls: %w", err)
+	}
+	for _, c := range list.Checkouts {
+		if c.Name != name || c.Source == "" {
+			continue
+		}
+		if own, err := repoCommonDir(ctx, c.Path); err != nil {
+			return "", err
+		} else if resolvedPath(own) != resolvedPath(commonDir) {
+			break
+		}
+		source, err := repoCommonDir(ctx, c.Source)
+		return repoFolder(source), err
+	}
+	return "", fmt.Errorf("ovnfs has no checkout of that name with the git directory %s and a folder on this machine", commonDir)
+}
+
 // Every entry is checked, so a mistake does not wait for the launch of its own repository.
 func privateEntry(file, folder string) (*configKeys, error) {
 	entries, err := privateEntries(file)
@@ -316,7 +372,11 @@ func committedEntry(ctx context.Context, snap *repoSnapshot) (*configKeys, error
 func (k *configKeys) keepsFromLanding() bool { return k.land != nil && *k.land == landBranch }
 
 func enabledEntry(commonDir string) (*configKeys, error) {
-	file, folder := reposFile(), repoFolder(commonDir)
+	file := reposFile()
+	folder, err := entryFolder(commonDir)
+	if err != nil {
+		return nil, err
+	}
 	private, err := privateEntry(file, folder)
 	if err != nil {
 		return nil, err
@@ -325,6 +385,7 @@ func enabledEntry(commonDir string) (*configKeys, error) {
 		return nil, fmt.Errorf(`sync is not turned on for %s. Only the user turns it on, so ask them first. The entry is %q: {"enabled": true} in %s on the Supervisor host; a %s committed to the repository never turns it on`,
 			folder, folder, file, committedConfigName)
 	}
+	private.folder = folder
 	return private, nil
 }
 
@@ -489,7 +550,7 @@ func editRepoEntry(commonDir string, edit func(keys *configKeys, entry map[strin
 	// One entry the hub refuses would block sync for every repository.
 	written, err := decodeEntries(data, file)
 	if err == nil {
-		_, err = findEntry(written, file, repoFolder(commonDir))
+		_, err = findEntry(written, file, keys.folder)
 	}
 	if err != nil {
 		return "", fmt.Errorf("the new file would be refused: %w", err)

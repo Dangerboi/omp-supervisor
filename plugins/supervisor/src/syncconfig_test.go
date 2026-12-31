@@ -77,6 +77,66 @@ func TestRepoConfigEntryCoversLinkedWorktrees(t *testing.T) {
 	}
 }
 
+func TestAnOvnfsCheckoutGoesByTheEntryOfItsFolder(t *testing.T) {
+	source, dir := newTestRepo(t), t.TempDir()
+	checkout, gitDir := filepath.Join(dir, "checkouts", "fix"), filepath.Join(dir, "state", "git", "fix")
+	if err := os.MkdirAll(filepath.Dir(gitDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	syncRepoGit(t, source, "clone", "-q", "--separate-git-dir="+gitDir, source, checkout)
+	syncRepoGit(t, checkout, "config", "ovnfs.checkout", "fix")
+	copied := filepath.Join(dir, "copied")
+	if err := os.CopyFS(copied, os.DirFS(gitDir)); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "bin")
+	ovnfs := func(script string) {
+		t.Helper()
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bin, "ovnfs"), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	listing := func(source string) string {
+		list, _ := json.Marshal(map[string]any{"checkouts": []any{
+			map[string]any{"name": "other", "path": dir, "source": dir}, map[string]any{"name": "fix", "path": checkout, "source": source},
+		}})
+		return `[ "$*" = "--json ls" ] && echo '` + string(list) + `'`
+	}
+	writePrivateRepos(t, map[string]any{source: map[string]any{"enabled": true, "setup": "shared"}})
+
+	ovnfs(listing(source))
+	got, err := loadRepoConfig(context.Background(), mustSnapshot(t, checkout, "job-checkout", true), "linux")
+	if err != nil || got.Setup != "shared" {
+		t.Fatalf("checkout: %+v %v", got, err)
+	}
+	if name, err := editRepoEntry(gitDir, func(_ *configKeys, entry map[string]json.RawMessage) (bool, error) {
+		return true, setEntryKey(entry, "check", "make")
+	}); err != nil || name != source {
+		t.Fatalf("entry %q %v", name, err)
+	}
+	if keys, err := enabledEntry(filepath.Join(source, ".git")); err != nil || keys.check == nil {
+		t.Fatalf("the folder's entry: %+v %v", keys, err)
+	}
+
+	for name, c := range map[string]struct{ script, gitDir, want string }{
+		"a copy of its git directory": {listing(source), copied, "ovnfs has no checkout"},
+		"opened on another machine":   {listing(""), gitDir, "ovnfs has no checkout"},
+		"removed":                     {`echo '{"checkouts":[]}'`, gitDir, "ovnfs has no checkout"},
+		"ovnfs does not answer":       {"exit 1", gitDir, "ovnfs ls"},
+		"its folder is not turned on": {listing(newTestRepo(t)), gitDir, "sync is not turned on"},
+		"its folder is no repository": {listing(dir), gitDir, "could not be told"},
+	} {
+		ovnfs(c.script)
+		if _, err := enabledEntry(c.gitDir); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 func TestRepoConfigRefusesBadFilesNamingFileAndKey(t *testing.T) {
 	repo := newTestRepo(t)
 	entry := func(body string) string {

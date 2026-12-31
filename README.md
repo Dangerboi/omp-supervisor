@@ -211,7 +211,7 @@ You need:
 /supervisor repo offload when_full|remote_first|on_request
 ```
 
-Each command also takes a folder, for example `/supervisor repo on ~/code/app`. `repo on` adds the repo to your private file `~/.omp/supervisor/repos.json`. Linked worktrees share the entry of their repo. `repo show` prints whether `sync` is on, the [offload](#subagents-on-other-hosts) mode, the setup and check commands, and the file each comes from. Turning a repo on also lets `task` move subagents to other hosts when this machine is full.
+Each command also takes a folder, for example `/supervisor repo on ~/code/app`. `repo on` adds the repo to your private file `~/.omp/supervisor/repos.json`. Linked worktrees share the entry of their repo. So does an `ovnfs` checkout, which counts as the folder it was opened on: its work comes back into the checkout. `repo show` prints whether `sync` is on, the [offload](#subagents-on-other-hosts) mode, the setup and check commands, and the file each comes from. Turning a repo on also lets `task` move subagents to other hosts when this machine is full.
 
 #### First job
 

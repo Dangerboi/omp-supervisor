@@ -82,6 +82,29 @@ test("a linked worktree and a symlinked folder share the repository's entry", as
   expect(readRepos()).toEqual({ [repo]: { enabled: false } });
 });
 
+test("an ovnfs checkout shares the entry of its folder, and a copy of its git directory does not", async () => {
+  git(repo, "commit", "-q", "--allow-empty", "-m", "c");
+  const checkout = join(home, "checkouts", "fix"), gitDir = join(home, "state", "fix"), bin = join(home, "bin");
+  mkdirSync(join(home, "state"));
+  mkdirSync(bin);
+  git(repo, "clone", "-q", `--separate-git-dir=${gitDir}`, repo, checkout);
+  git(checkout, "config", "ovnfs.checkout", "fix");
+  fs.cpSync(gitDir, join(home, "copied"), { recursive: true });
+  const listed = JSON.stringify({ checkouts: [{ name: "fix", path: checkout, source: repo }] });
+  writeFileSync(join(bin, "ovnfs"), `#!/bin/sh\n[ "$*" = "--json ls" ] && echo '${listed}'\n`, { mode: 0o755 });
+  const { PATH } = process.env;
+  process.env.PATH = `${bin}:${PATH}`;
+  try {
+    const { run } = load();
+    await run(`repo on ${checkout}`);
+    expect(readRepos()).toEqual({ [repo]: { enabled: true } });
+    await run(`repo off ${join(home, "copied")}`);
+    expect(readRepos()).toEqual({ [repo]: { enabled: true } });
+  } finally {
+    process.env.PATH = PATH;
+  }
+});
+
 test("other repositories, other keys and the entry's own spelling survive", async () => {
   const other = { enabled: true, future: [1] };
   writeRepos({ "/elsewhere": other, "~/code/project/": { enabled: false, setup: "make deps", note: null } });
