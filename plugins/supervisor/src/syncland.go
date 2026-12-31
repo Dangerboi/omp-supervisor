@@ -163,9 +163,6 @@ func (s *JobStore) runLanding(ctx context.Context, j *Job, wait func(context.Con
 	release, err := wait(line)
 	if kept != nil {
 		outcome = *kept
-		if err == nil {
-			release()
-		}
 	} else if err != nil {
 		outcome = landWait("%s, while waiting for another landing in this repository", landCanceledBy)
 	} else {

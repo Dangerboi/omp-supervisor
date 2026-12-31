@@ -328,6 +328,8 @@ func TestHubRestartWhileTheBranchMoves(t *testing.T) {
 	job := e.run("[write new.txt]")
 	await(t, "the files to be written", reached)
 	dropLandLines()
+	// Too late to keep: the branch has the work.
+	e.configure(map[string]any{"protected": []string{"main"}})
 	reloaded := e.restart(job)
 	e.lands(reloaded)
 	release()

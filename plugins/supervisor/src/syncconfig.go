@@ -48,7 +48,7 @@ const (
 	reposLockWait  = 10 * time.Second
 )
 
-// The rules of git check-ref-format --branch, and no full ref.
+// The rules of git check-ref-format --branch, and neither a full ref nor @, which git reads as HEAD.
 var (
 	branchName   = regexp.MustCompile(`^[^\x00-\x20\x7f~^:?*\[\\]+$`)
 	noBranchName = regexp.MustCompile(`^(-|/|refs/|HEAD$|@$)|(^|/)\.|\.\.|//|@\{|\.lock(/|$)|[/.]$`)
