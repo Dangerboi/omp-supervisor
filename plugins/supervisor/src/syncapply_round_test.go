@@ -828,6 +828,30 @@ func TestADraftNeverLandsUnderAnotherName(t *testing.T) {
 		e.release(job)
 		guarded(t, e, job)
 	})
+	t.Run("of a start without a commit", func(t *testing.T) {
+		e := newLandEnv(t)
+		e.git("checkout", "-q", "--orphan", "fresh")
+		writeRepoFile(t, e.repo, "app.txt", "app\n")
+		writeRepoFile(t, e.repo, "draft.txt", "private\n")
+		job := e.run("[hold]")
+		e.holding(job, 1)
+		e.git("add", "app.txt")
+		e.git("commit", "-qm", "first", "--", "app.txt")
+		remove(t, e.hostCheckout(job.ID), "draft.txt")
+		writeRepoFile(t, e.hostCheckout(job.ID), "moved.txt", "private\n"+strings.Repeat(lines(nil), 3))
+		e.release(job)
+		e.waits(job, "uncommitted edits you had when it started")
+	})
+	t.Run("edits committed since hold nothing back", func(t *testing.T) {
+		e, job := start(t, "[write new.txt]", func(e *syncEnv) { writeRepoFile(t, e.repo, "both.txt", "no draft any more\n") })
+		commitAll(t, e.repo, "taken")
+		remove(t, e.hostCheckout(job.ID), "both.txt")
+		e.release(job)
+		e.lands(job)
+		if files := e.git("ls-tree", "--name-only", "main"); strings.Contains(files, "both.txt") || !strings.Contains(files, "new.txt") {
+			t.Fatalf("main holds %s", files)
+		}
+	})
 	t.Run("a conflict beside a draft the job left alone is repaired", func(t *testing.T) {
 		e, job := start(t, "", func(e *syncEnv) { writeRepoFile(t, e.repo, "draft.txt", "private\n") })
 		e.onRepair(`printf "both\n" > config.txt`)

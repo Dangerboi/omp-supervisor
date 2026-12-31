@@ -518,7 +518,7 @@ After a merge conflict or a failed check, the job's agent is resumed in its sess
 - **Its branch:** after a finished repair, `supervisor/<job id>` moves on to the new result, with the earlier commits and the branch tip in its history. A repair that is cancelled or does not finish leaves the branch as it was; what the checkout held then comes back as an extra commit.
 - **Tries:** 2 by default (`repair_tries`, read again before each repair). They count toward the job's `maxTime` and `maxCost`. A repair that ends in an error, at the deadline or at the cost limit leaves the job `done` with its work waiting. `cancel` ends it as `canceled`.
 - **No repair:** when the check also fails on the branch without the job's change, or the work conflicts and the job changed files you had uncommitted edits in when it started.
-- **After that:** `sync.landing.handed` is `true` and the result asks the calling session to bring the change in itself, without a `git merge` of the job's branch, whose history can hold uncommitted edits of yours, and to ask you if it cannot. The same happens when the agent cannot be resumed: no session, no time left, or no checkout.
+- **After the last try:** `sync.landing.handed` is `true` and the result asks the calling session to bring the change in itself, without a `git merge` of the job's branch, whose history can hold uncommitted edits of yours, and to ask you if it cannot. The same happens when the agent cannot be resumed: no session, no time left, or no checkout.
 
 #### Cancel, deadline and errors
 

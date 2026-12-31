@@ -324,8 +324,8 @@ func (s *JobStore) landOnce(ctx context.Context, j *Job, st *jobSync, proposed *
 		asked := *st
 		goSync(func() { s.proposeCommands(j, asked, t.Tip) })
 	}
-	if !st.applies() {
-		drafts, err := draftsAtRisk(ctx, root, st, len(conflicts) > 0)
+	if !st.applies() && (len(conflicts) > 0 || tree != tipTree) {
+		drafts, err := draftsAtRisk(ctx, root, st, tip, len(conflicts) > 0)
 		if err != nil {
 			return landWait("your uncommitted edits could not be told from the work: %v", err), false
 		}
@@ -424,36 +424,46 @@ func (s *JobStore) landOnBranch(ctx context.Context, j *Job, st *jobSync, t *tar
 // draftsAtRisk are files with uncommitted edits the job started with that a landing on the branch could commit. A merge
 // leaves those edits out by itself, but not from a file the job moved away, nor from what an author makes of a conflict.
 // It asks for no renames: git may see them in the merge or not.
-func draftsAtRisk(ctx context.Context, root string, st *jobSync, conflicted bool) ([]string, error) {
+func draftsAtRisk(ctx context.Context, root string, st *jobSync, tip string, conflicted bool) ([]string, error) {
 	// A repair starts from the branch tip, which has none of those edits, and so does what builds on it.
-	if st.Repair.based() || st.Head == "" || st.Head == st.Base {
+	if st.Repair.based() || st.Head == st.Base {
 		return nil, nil
 	}
-	drafts, err := landChangedPaths(ctx, root, st.Head, st.Base)
-	if err != nil {
-		return nil, err
+	head := st.Head
+	if head == "" {
+		// The start had no commit yet: every file was uncommitted.
+		var err error
+		if head, err = gitOutput(ctx, root, nil, "hash-object", "-t", "tree", os.DevNull); err != nil {
+			return nil, err
+		}
 	}
-	// What the user had deleted is in neither.
-	if drafts, err = pathsIn(ctx, root, st.Base, drafts); err != nil {
-		return nil, err
+	var err error
+	changed := func(from, to string) (paths []string) {
+		if err == nil {
+			paths, err = landChangedPaths(ctx, root, from, to)
+		}
+		return paths
 	}
-	result := st.Landing.FrameResult
-	left, err := pathsIn(ctx, root, result, drafts)
-	if err != nil {
-		return nil, err
+	within := func(tree string, paths []string) (found []string) {
+		if err == nil {
+			found, err = pathsIn(ctx, root, tree, paths)
+		}
+		return found
 	}
+	result, frame := st.Landing.FrameResult, st.Landing.FrameBase
+	// What the user had deleted is in no commit, and what they have committed since is on the branch.
+	since := changed(st.Base, tip)
+	drafts := slices.DeleteFunc(within(st.Base, changed(head, st.Base)), func(p string) bool { return !slices.Contains(since, p) })
+	left, before := within(result, drafts), within(frame, drafts)
 	var touched []string
 	if conflicted {
 		// The second also has what a turn put back as it was at the start.
-		for _, from := range []string{st.Base, st.Landing.FrameBase} {
-			changed, err := landChangedPaths(ctx, root, from, result)
-			if err != nil {
-				return nil, err
-			}
-			touched = append(touched, changed...)
-		}
+		touched = append(changed(firstNonEmpty(st.SetupBase, st.Base), result), changed(frame, result)...)
 	}
-	return slices.DeleteFunc(drafts, func(p string) bool { return slices.Contains(left, p) && !slices.Contains(touched, p) }), nil
+	return slices.DeleteFunc(drafts, func(p string) bool {
+		gone := !slices.Contains(left, p) && slices.Contains(before, p)
+		return !gone && !slices.Contains(touched, p)
+	}), err
 }
 
 func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync, tip, tree string, conflicts []landConflict, undecided []string) landOutcome {
