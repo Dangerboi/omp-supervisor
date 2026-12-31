@@ -366,7 +366,7 @@ A job with `sync.land: "apply"` (which moved subagents use) merges its change on
 - So does a change git would only note in the index: a file marked `skip-worktree` or outside your sparse checkout, or a submodule.
 - A file of the change that you edit between the snapshot and the write starts the merge over.
 - The hub holds the folder's `index.lock` while it checks and writes, so a `git stash`, `switch`, `reset`, `commit` or `add` of yours fails for that moment. It waits 20 seconds for one of yours. `git switch -c` changes no file and goes through: the edits are then on your new branch.
-- **Another branch in the folder:** the work belongs to the branch the job started from. If the folder is on another branch by then, or its worktree is gone, nothing is written into it: the change is [landed](#landing) on the start branch as one commit, with the `check` command and the hooks. The result names the commit and says that your folder has left the branch. If the start branch no longer exists, or the job started on a detached HEAD, the work waits on `supervisor/<job id>`. So does a follow-up of work that was already put into the folder, and work a [repair](#repair) has fitted to its files: you may have dropped those edits since, or your own may be in them. Such work goes into the folder again once that is back on the branch.
+- **Another branch in the folder:** the work belongs to the branch the job started from. If the folder is on another branch by then, or its worktree is gone, nothing is written into it: the change is [landed](#landing) on the start branch as one commit, with the `check` command and the hooks. The result names the commit and says that your folder has left the branch. If the start branch no longer exists, or the job started on a detached HEAD, the work waits on `supervisor/<job id>`. So does a follow-up of work that was already put into the folder, and work a [repair](#repair) has fitted to its files: you may have dropped those edits since, or your own may be in them. With the folder back on the branch, the next follow-up puts it into the folder again.
 - The results of several subagents are applied one after the other.
 
 A moved subagent's work is applied or landed only while the session that started it is running. If the session ended first, nothing is written, and the resumed session reports the branch. A cancel during the write is too late.
@@ -474,7 +474,7 @@ To follow up, send `steer` or `message` to the finished job. It continues in the
 
 #### Landing
 
-A job that ends `done` is merged onto the current tip of the branch it started from and committed there as one commit. Your uncommitted edits from the snapshot are not part of it. The commit has your identity, the job's title and the trailers `Supervisor-Job:` and `Checks: passed`, `Checks: passed, before the hooks changed files` or `Checks: none (unverified)`.
+A job that ends `done` is merged onto the current tip of the branch it started from and committed there as one commit. Your uncommitted edits from the snapshot are not part of it, unless the job copied them into a change of its own. The commit has your identity, the job's title and the trailers `Supervisor-Job:` and `Checks: passed`, `Checks: passed, before the hooks changed files` or `Checks: none (unverified)`.
 
 - **Checks:** with a `check` command, the hub runs `setup` and then `check` on the job's host, in a fresh checkout of the merged files, each for at most 30 minutes. Without one the work lands as unverified, and the hub [works the commands out](#proposed-commands) for later jobs. Before files are sent, the secret scan and the size limit run again over what the host does not have yet, such as commits you made since the launch. A finding keeps the work from landing; `sync.allow_large` does not apply here.
 - **Hooks and signing:** `pre-commit`, `prepare-commit-msg` and `commit-msg` run on the hub's machine, for at most 5 minutes together. The commit is signed when `commit.gpgsign` is on. Neither gets a terminal. Hooks run in a temporary worktree that has no ignored files, so a hook that needs something like `node_modules` refuses every landing. A hooks folder inside the repo (`core.hooksPath`) is used as it was before the job: a job that changes it, or a file a hook there links to, does not land. A folder that the merged files do not hold, such as a generated and ignored one, is the one git would use for a commit of yours in the job's worktree. A hook can still run other files that the job changed, as it does when an agent on your machine commits.
@@ -490,6 +490,7 @@ The work of a job that ended `done` waits on that branch, with the reason in `sy
 
 - `land` is `branch` in the private entry when the landing starts.
 - The merge has a conflict or a check fails, and [repair](#repair) does not solve it.
+- The work was already [put into your folder](#how-the-work-comes-back-into-the-folder), and the folder has left the branch.
 - A hook or the signing fails.
 - The start was a detached `HEAD`, the branch is gone, or a merge or rebase is in progress in its worktree.
 - The agent left something unfinished, or conflict markers in a file.

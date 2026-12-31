@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -571,6 +572,57 @@ func TestAppliedWorkGoesOntoItsStartBranchOnceTheFolderLeftIt(t *testing.T) {
 			t.Fatalf("back on main the folder has %q", e.read("both.txt"))
 		}
 	})
+	t.Run("an author who rewrites the commit of a repair changes nothing about that", func(t *testing.T) {
+		e := clean(t)
+		e.onRepair(`printf "both\n" > both.txt; git add -A; git commit -q --amend -m mine; : > "$HOME/repairing"; while [ ! -e "$HOME/go-on" ]; do sleep 0.05; done`)
+		job := e.atWork("")
+		writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", "the job's\n")
+		writeRepoFile(t, e.repo, "both.txt", "my draft\n")
+		writeRepoFile(t, e.repo, "private.txt", "mine\n")
+		e.release(job)
+		e.waitFile("repairing")
+		e.git("checkout", "-q", "-b", "elsewhere")
+		e.hostFile("go-on", "")
+		e.waits(job, inFolder)
+		if files := e.git("ls-tree", "--name-only", "main"); strings.Contains(files, "private.txt") {
+			t.Fatalf("main holds %s", files)
+		}
+	})
+	t.Run("work handed to the parent counts as in the folder", func(t *testing.T) {
+		e := clean(t)
+		e.configure(map[string]any{"repair_tries": 0})
+		job := e.applyingWith(map[string]string{"both.txt": "the job's\n", "unwanted.txt": "no\n"})
+		writeRepoFile(t, e.repo, "both.txt", "my draft\n")
+		e.release(job)
+		e.waits(job, "conflict")
+		e.git("checkout", "-q", "--", "both.txt")
+		e.git("checkout", "-q", "-b", "elsewhere")
+		e.waits(e.job(e.steer(job, "[write second.txt]")), inFolder)
+	})
+	t.Run("a follow-up that adds nothing to the branch does not wait", func(t *testing.T) {
+		e, job := started(t)
+		e.release(job)
+		e.lands(job)
+		commitAll(t, e.repo, "taken")
+		e.git("checkout", "-q", "-b", "elsewhere")
+		next := e.job(e.steer(job, "a question"))
+		if view, ok := syncOf(t, e.final(next))["landing"].(map[string]any); ok && strings.Contains(fmt.Sprint(view["reason"]), inFolder) {
+			t.Fatalf("landing %v", view)
+		}
+	})
+	t.Run("a draft in a file the branch renamed stays out", func(t *testing.T) {
+		e := clean(t)
+		writeRepoFile(t, e.repo, "both.txt", lines(nil))
+		commitAll(t, e.repo, "lines")
+		writeRepoFile(t, e.repo, "both.txt", lines(map[int]string{5: "my draft"}))
+		job := e.applyingWith(map[string]string{"both.txt": lines(map[int]string{5: "my draft, by the job"})})
+		e.git("checkout", "-q", "--", "both.txt")
+		e.git("mv", "both.txt", "moved.txt")
+		commitAll(t, e.repo, "renamed")
+		e.git("checkout", "-q", "-b", "elsewhere")
+		e.release(job)
+		e.waits(job, "uncommitted edits you had when it started", "moved.txt")
+	})
 	t.Run("a draft in a file the job renamed stays out", func(t *testing.T) {
 		e := clean(t)
 		writeRepoFile(t, e.repo, "both.txt", lines(nil))
@@ -621,18 +673,9 @@ func TestAppliedWorkGoesOntoItsStartBranchOnceTheFolderLeftIt(t *testing.T) {
 		e.git("checkout", "-q", "elsewhere")
 		e.waits(e.job(e.steer(third, "[write fourth.txt]")), inFolder)
 	})
-	t.Run("a follow-up of a half written folder waits", func(t *testing.T) {
+	t.Run("a write that a restart cut off counts as in the folder", func(t *testing.T) {
 		e, job := started(t)
-		e.release(job)
-		e.lands(job)
-		job.mu.Lock()
-		job.Sync.InFolder, job.Sync.Landed = false, false
-		job.mu.Unlock()
-		e.git("checkout", "-q", "-b", "elsewhere")
-		out := landWait("half")
-		out.partial = "half"
-		globalStore.finishLanding(job, out)
-		e.waits(e.job(e.steer(job, "[write second.txt]")), inFolder)
+		e.waits(e.job(e.steer(cutAndLeave(t, e, job), "[write second.txt]")), inFolder)
 	})
 	t.Run("the worktree goes meanwhile", func(t *testing.T) {
 		for _, step := range []string{"snapshot", "merged", "saved"} {
@@ -688,4 +731,20 @@ func TestWorkLandsInAFolderWithItsGitDirectoryElsewhere(t *testing.T) {
 	if e.read("new.txt") != "new.txt\n" || e.git("show", "main:new.txt") != "new.txt" || e.git("status", "--porcelain") != "" {
 		t.Fatalf("new.txt %q, status %q", e.read("new.txt"), e.git("status", "--porcelain"))
 	}
+}
+
+// cutAndLeave has the hub die in the write, with nothing written yet, and the folder leave its branch before the next.
+func cutAndLeave(t *testing.T, e *syncEnv, job *Job) *Job {
+	t.Helper()
+	reached, _ := holdAt(t, "write")
+	e.release(job)
+	await(t, "write", reached)
+	dropLandLines()
+	if err := os.Remove(filepath.Join(e.repo, ".git", "index.lock")); err != nil {
+		t.Fatal(err)
+	}
+	e.git("checkout", "-q", "-b", "elsewhere")
+	reloaded := e.restart(job)
+	e.final(reloaded)
+	return reloaded
 }

@@ -77,8 +77,6 @@ type repairRecord struct {
 	// Open says no finished repair has been collected, and Done that the author's turn ended well.
 	Open bool `json:"open,omitempty"`
 	Done bool `json:"done,omitempty"`
-	// Folder says that the checkout was set to the files of the folder.
-	Folder bool `json:"folder,omitempty"`
 	// Based says the job's work builds on a repair's commit.
 	Based bool `json:"based,omitempty"`
 	// Confirmed says the author kept a file as given on purpose.
@@ -88,7 +86,7 @@ type repairRecord struct {
 // begun keeps from an earlier repair what holds until a result builds on this one.
 func (r *repairRecord) begun(jobID, commit string, f *repairFailure, before said) *repairRecord {
 	next := &repairRecord{
-		Job: jobID, Commit: commit, Frame: f.tip, Folder: f.folder, Conflicts: f.conflicts, Undecided: f.markerless,
+		Job: jobID, Commit: commit, Frame: f.tip, Conflicts: f.conflicts, Undecided: f.markerless,
 		Said: before, Try: r.triesOf(jobID), Open: true,
 		Failed: cutReason(sanitizeSecretString(firstNonEmpty(f.failed, f.reason))),
 	}
@@ -218,7 +216,7 @@ func (j *Job) closeRepairLocked(built bool) bool {
 	if built {
 		next.Based = true
 		next.Before = &undecidedFiles{next.Commit, next.Undecided}
-		j.Sync.FrameBase, j.Sync.InFolder = next.Frame, j.Sync.InFolder || next.Folder
+		j.Sync.FrameBase = next.Frame
 	}
 	j.Sync.Repair = &next
 	return true
@@ -401,6 +399,8 @@ func (s *JobStore) startRepair(ctx context.Context, j *Job, f *repairFailure) (b
 	// From here the checkout may hold what is not the job's result, also after a restart or a cancel.
 	j.mu.Lock()
 	j.Sync.Repair = j.Sync.Repair.begun(j.ID, commit, f, j.saidLocked())
+	// Now, as the author may rewrite the commit that would show it.
+	j.Sync.InFolder = j.Sync.InFolder || f.folder
 	j.mu.Unlock()
 	if err := s.save(j); err != nil {
 		return handed("the repair could not be saved (%v)", err)

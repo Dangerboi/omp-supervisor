@@ -895,7 +895,7 @@ function syncLine(sync, jobId) {
     }
     if (landing?.state === "waiting" && landing.reason) {
         const yours = landing.handed && since
-            ? ` This is yours to solve now: \`git merge-tree --write-tree --merge-base=${since} ${landing.branch} ${sync.branch}\` shows how the change merges. Fix it and merge it into ${landing.branch}; if you cannot, ask the user.`
+            ? ` This is yours to solve now: \`git merge-tree --write-tree --merge-base=${since} ${landing.branch} ${sync.branch}\` shows how the change merges. Resolve that and commit the result onto ${landing.branch}. Do not \`git merge\` ${sync.branch}: its history can hold uncommitted edits of the user. If you cannot, ask the user.`
             : "";
         return `Its work waits on ${sync.branch} because ${oneLine(landing.reason, 1500)}${diff}.${beside}${yours}`;
     }

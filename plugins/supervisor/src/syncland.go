@@ -193,7 +193,8 @@ func (s *JobStore) finishLanding(j *Job, outcome landOutcome) bool {
 		}
 		log.Printf("job %s: its work waits on %s: %s", j.ID, st.ResultBranch, outcome.reason)
 	}
-	if st.applies() && (outcome.landed || outcome.held || outcome.unknown || outcome.partial != "") {
+	// What is handed over the parent brings into the folder itself.
+	if st.applies() && (outcome.landed || outcome.held || outcome.handed) {
 		st.InFolder = true
 	}
 	if j.Status != "running" || st.Pending == nil {
@@ -299,9 +300,6 @@ func (s *JobStore) landOnce(ctx context.Context, j *Job, st *jobSync, proposed *
 			return landWait("%v", err), false
 		}
 		tip, name = t.Tip, t.Branch
-		if st.InFolder {
-			return landWait("your folder has left %s, and this builds on work that was put into the folder or fitted to its files, so it is not committed for you", st.Branch), false
-		}
 		if !*proposed && st.Check == "" {
 			*proposed = true
 			asked := *st
@@ -311,6 +309,17 @@ func (s *JobStore) landOnce(ctx context.Context, j *Job, st *jobSync, proposed *
 	tree, conflicts, err := mergeFrame(ctx, root, l.FrameBase, tip, l.FrameResult)
 	if err != nil {
 		return landWait("the merge could not be made: %v", err), false
+	}
+	tipTree, err := gitOutput(ctx, root, nil, "rev-parse", tip+"^{tree}")
+	if err != nil {
+		return landWait("%v", err), false
+	}
+	if st.InFolder && !st.applies() && (len(conflicts) > 0 || tree != tipTree) {
+		left := fmt.Sprintf("your folder has left %s", st.Branch)
+		if root != st.Root {
+			left = fmt.Sprintf("the folder %s is gone", st.Root)
+		}
+		return landWait("%s, and this builds on work that was put into the folder or fitted to its files, so it is not committed for you", left), false
 	}
 	if len(conflicts) > 0 {
 		outcome = s.landConflicted(ctx, root, st, tip, tree, conflicts, untouched)
@@ -327,10 +336,6 @@ func (s *JobStore) landOnce(ctx context.Context, j *Job, st *jobSync, proposed *
 	if f := st.Repair.unsolved(j.ID, l.FrameResult, marked, open); f != nil {
 		f.tip, f.folder, f.tree = tip, st.applies(), tree
 		return repairable(*f), false
-	}
-	tipTree, err := gitOutput(ctx, root, nil, "rev-parse", tip+"^{tree}")
-	if err != nil {
-		return landWait("%v", err), false
 	}
 	if tree == tipTree {
 		outcome = landWait("%s already holds the job's change", name)
@@ -423,13 +428,17 @@ func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync,
 		if err != nil {
 			return landWait("the conflict could not be read: %v", err)
 		}
-		// A conflict in a file the job renamed has the new name only.
-		was, err := renamedFrom(ctx, root, st.Base, st.Landing.FrameResult)
+		// A conflict in a file that the job or the branch renamed has the new name only.
+		byJob, err := renamedFrom(ctx, root, st.Base, st.Landing.FrameResult)
+		if err != nil {
+			return landWait("the conflict could not be read: %v", err)
+		}
+		byBranch, err := renamedFrom(ctx, root, st.Base, tip)
 		if err != nil {
 			return landWait("the conflict could not be read: %v", err)
 		}
 		both := slices.DeleteFunc(slices.Clone(paths), func(p string) bool {
-			return !slices.Contains(uncommitted, p) && !slices.Contains(uncommitted, was[p])
+			return !slices.ContainsFunc(uncommitted, func(edited string) bool { return edited == p || edited == byJob[p] || edited == byBranch[p] })
 		})
 		if len(both) > 0 {
 			return landWait("the work depends on uncommitted edits you had when it started, in %s", namedPaths(both))

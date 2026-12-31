@@ -239,9 +239,9 @@ func landTarget(ctx context.Context, root, branch string) (*target, error) {
 	return t, nil
 }
 
-// renamedFrom gives the old name of each file that to has under a new one.
+// renamedFrom gives the old name of each file that to has under a new one, with the limit git merges with.
 func renamedFrom(ctx context.Context, root, from, to string) (map[string]string, error) {
-	raw, err := gitOutput(ctx, root, nil, "diff-tree", "-r", "-z", "-M", "--diff-filter=R", "--name-status", from, to)
+	raw, err := gitOutput(ctx, root, nil, "diff-tree", "-r", "-z", "-M", "-l7000", "--diff-filter=R", "--name-status", from, to)
 	if err != nil {
 		return nil, err
 	}

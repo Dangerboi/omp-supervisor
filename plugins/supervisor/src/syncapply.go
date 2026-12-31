@@ -286,7 +286,7 @@ func (s *JobStore) applyToFolder(ctx context.Context, j *Job, st *jobSync, tip s
 	j.mu.Lock()
 	writing := *l.Move
 	writing.Writing = true
-	l.Move = &writing
+	l.Move, j.Sync.InFolder = &writing, true
 	j.mu.Unlock()
 	if err := s.save(j); err != nil {
 		unmoved()
