@@ -224,10 +224,10 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 		out.handed = tries > 0
 		return out
 	}
-	root := st.gitRoot()
-	if st.Land == landApply && st.Attached && !sessionThere(ctx, j) {
+	if st.Attached && !sessionThere(ctx, j) {
 		return landWait("%s, so nothing was changed in %s", j.noSession(), st.Root)
 	}
+	root := st.gitRoot()
 	marked, err := markedFiles(ctx, root, l.FrameBase, l.FrameResult)
 	if err != nil {
 		return landWait("the result could not be read: %v", err)
@@ -244,6 +244,7 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 	}
 
 	var stuck landOutcome
+	proposed := false
 	for moves := 0; ; moves++ {
 		if moves > maxLandMoves {
 			if stuck.reason != "" {
@@ -251,9 +252,10 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 			}
 			return landWait("%s kept moving: it changed %d times while it was being landed", firstNonEmpty(st.Branch, root), moves)
 		}
-		outcome, again := s.landOnce(ctx, j, &st, moves == 0, title, marked, untouched)
+		before := st.gitRoot()
+		outcome, again := s.landOnce(ctx, j, &st, &proposed, title, marked, untouched)
 		// A worktree that went meanwhile leaves the work to its branch.
-		gone := st.applies() && !outcome.landed && outcome.partial == "" && st.gitRoot() != st.Root
+		gone := !outcome.landed && !outcome.unknown && outcome.partial == "" && st.gitRoot() != before
 		if !again && !gone {
 			return outcome
 		}
@@ -262,7 +264,7 @@ func (s *JobStore) land(ctx context.Context, j *Job) landOutcome {
 }
 
 // landOnce merges the work and puts it where it belongs. again says that place changed meanwhile.
-func (s *JobStore) landOnce(ctx context.Context, j *Job, st *jobSync, first bool, title string, marked, untouched []string) (outcome landOutcome, again bool) {
+func (s *JobStore) landOnce(ctx context.Context, j *Job, st *jobSync, proposed *bool, title string, marked, untouched []string) (outcome landOutcome, again bool) {
 	root, l := st.gitRoot(), st.Landing
 	if st.Land == landApply {
 		on, err := onStartBranch(ctx, st)
@@ -294,12 +296,12 @@ func (s *JobStore) landOnce(ctx context.Context, j *Job, st *jobSync, first bool
 			return landWait("%v", err), false
 		}
 		tip, name = t.Tip, t.Branch
-		from, ok := st.branchFrame()
-		if !ok {
+		if st.Mixed {
 			return landWait("it builds on earlier work of the job that %s has only as uncommitted edits, beside yours", st.Root), false
 		}
-		frame = from.Base
-		if first && st.Check == "" {
+		frame = st.branchFrame()
+		if !*proposed && st.Check == "" {
+			*proposed = true
 			asked := *st
 			goSync(func() { s.proposeCommands(j, asked, t.Tip) })
 		}
@@ -393,6 +395,10 @@ func (s *JobStore) landOnBranch(ctx context.Context, j *Job, st *jobSync, t *tar
 	if err != nil {
 		return landWait("%v", err), false
 	}
+	// The check can outlast the session.
+	if st.Attached && !sessionThere(ctx, j) {
+		return landWait("%s", j.noSession()), false
+	}
 	return s.moveLanding(ctx, j, t, commit, verified, verified && landed != tree)
 }
 
@@ -409,16 +415,23 @@ func (s *JobStore) landConflicted(ctx context.Context, root string, st *jobSync,
 	for i, c := range conflicts {
 		paths[i] = c.Path
 	}
-	// Work that builds on a repair for the branch has none of those edits.
-	if frame, _ := st.branchFrame(); frame.Head != "" && frame.Head != frame.Snapshot {
-		uncommitted, err := landChangedPaths(ctx, root, frame.Head, frame.Snapshot)
+	var both []string
+	for _, draft := range st.drafts() {
+		if draft.Head == "" || draft.Head == draft.Snapshot {
+			continue
+		}
+		edited, err := landChangedPaths(ctx, root, draft.Head, draft.Snapshot)
 		if err != nil {
 			return landWait("the conflict could not be read: %v", err)
 		}
-		both := slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return !slices.Contains(uncommitted, p) })
-		if len(both) > 0 {
-			return landWait("the work depends on uncommitted edits you had, in %s", namedPaths(both))
+		for _, path := range paths {
+			if slices.Contains(edited, path) && !slices.Contains(both, path) {
+				both = append(both, path)
+			}
 		}
+	}
+	if len(both) > 0 {
+		return landWait("the work depends on uncommitted edits you had, in %s", namedPaths(both))
 	}
 	f, err := conflictFailure(ctx, root, st.Branch, tip, tree, conflicts, undecided)
 	if err != nil {

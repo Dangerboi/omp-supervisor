@@ -532,6 +532,19 @@ func TestAppliedWorkGoesOntoItsStartBranchOnceTheFolderLeftIt(t *testing.T) {
 			t.Fatalf("main holds %s", files)
 		}
 	})
+	t.Run("and a restart leaves the folder unlocked", func(t *testing.T) {
+		e, job := started(t)
+		reached, _ := holdAt(t, "apply")
+		e.release(job)
+		await(t, "apply", reached)
+		dropLandLines()
+		e.git("symbolic-ref", "HEAD", "refs/heads/elsewhere")
+		e.git("update-ref", "refs/heads/elsewhere", "main")
+		e.lands(e.restart(job))
+		if _, err := os.Stat(filepath.Join(e.repo, ".git", "index.lock")); err == nil {
+			t.Fatal("index.lock is left")
+		}
+	})
 	t.Run("a draft in the files of a repair stays out", func(t *testing.T) {
 		e := clean(t)
 		writeRepoFile(t, e.repo, "both.txt", "my draft\n")
@@ -546,6 +559,33 @@ func TestAppliedWorkGoesOntoItsStartBranchOnceTheFolderLeftIt(t *testing.T) {
 		e.waits(job, "uncommitted edits you had")
 		if got := e.git("show", "main:both.txt"); got != "one" {
 			t.Fatalf("main has both.txt %q", got)
+		}
+	})
+	t.Run("a draft stays out in a follow-up as well", func(t *testing.T) {
+		e := clean(t)
+		writeRepoFile(t, e.repo, "both.txt", lines(nil))
+		commitAll(t, e.repo, "lines")
+		e.onRepair(`[ -e "$HOME/go-on" ] && { sed -i '/^<<<<<<<\|^=======\|^>>>>>>>/d' both.txt; exit 0; }
+: > "$HOME/repairing"; while [ ! -e "$HOME/go-on" ]; do sleep 0.05; done; git checkout -q HEAD -- . ; sed -i '/^<<<<<<<\|^=======\|^>>>>>>>/d' both.txt`)
+		job := e.atWork("[write new.txt]")
+		writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", lines(map[int]string{5: "the job's"}))
+		writeRepoFile(t, e.repo, "both.txt", lines(map[int]string{5: "my draft"}))
+		e.release(job)
+		e.waitFile("repairing")
+		e.git("checkout", "-q", "-b", "elsewhere")
+		e.hostFile("go-on", "")
+		e.final(job)
+		next := e.job(e.steer(job, "[hold]"))
+		e.holding(next, 2)
+		held, err := os.ReadFile(filepath.Join(e.hostCheckout(job.ID), "both.txt"))
+		if err != nil || !strings.Contains(string(held), "my draft") {
+			t.Fatalf("the repair was not given the draft: %q %v", held, err)
+		}
+		writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", strings.ReplaceAll(string(held), "my draft", "my draft, improved"))
+		e.release(next)
+		e.waits(next, "uncommitted edits you had")
+		if got := e.git("show", "main:both.txt"); strings.Contains(got, "draft") {
+			t.Fatalf("main has %q", got)
 		}
 	})
 	t.Run("a follow-up brings what only the folder had", func(t *testing.T) {

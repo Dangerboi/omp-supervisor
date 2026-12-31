@@ -115,18 +115,22 @@ func folderNow(ctx context.Context, root, jobID string) (commit, head string, en
 	return commit, head, env, err
 }
 
+func applyLockText(jobID string) []byte { return []byte("omp-supervisor apply " + jobID + "\n") }
+
+func dropOwnLock(lock, jobID string) {
+	if held, err := os.ReadFile(lock); err == nil && bytes.Equal(held, applyLockText(jobID)) {
+		_ = os.Remove(lock)
+	}
+}
+
 // The lock file says whose it is, so that a restart knows its own.
 func holdIndex(ctx context.Context, root, jobID string) (release func(), err error) {
 	lock, err := indexLock(ctx, root)
 	if err != nil {
 		return nil, err
 	}
-	mine := []byte("omp-supervisor apply " + jobID + "\n")
-	release = func() {
-		if held, err := os.ReadFile(lock); err == nil && bytes.Equal(held, mine) {
-			_ = os.Remove(lock)
-		}
-	}
+	mine := applyLockText(jobID)
+	release = func() { dropOwnLock(lock, jobID) }
 	err = retryMove(ctx, func() (bool, error) {
 		err := placeLock(lock, lock+".omp-"+jobID, mine)
 		if !errors.Is(err, fs.ErrExist) {
@@ -404,10 +408,14 @@ func partialApply(ctx context.Context, root, before, after string, paths []strin
 
 // nil means that it wrote nothing.
 func takeUpApply(ctx context.Context, jobID string, st *jobSync, move landMove) *landOutcome {
+	root := move.Worktree
 	if !move.Writing {
+		// The hub may have died with the folder locked.
+		if lock, err := indexLock(ctx, root); err == nil {
+			dropOwnLock(lock, jobID)
+		}
 		return nil
 	}
-	root := move.Worktree
 	unread := func(err error) *landOutcome {
 		out := landWait("the Supervisor restarted while it wrote into %s, and the folder could not be read: %v", root, err)
 		// Its commands may still be needed.

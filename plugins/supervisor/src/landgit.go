@@ -241,6 +241,9 @@ func landTarget(ctx context.Context, root, branch string) (*target, error) {
 
 // mainFolder is root's top folder, if common is that folder's own git dir and not only shared with it.
 func mainFolder(ctx context.Context, root, common string) (string, error) {
+	if sameFile(root, common) {
+		return "", errors.New("the folder the job started in does not exist any more")
+	}
 	own, err := gitOutput(ctx, root, nil, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return "", err
