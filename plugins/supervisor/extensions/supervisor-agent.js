@@ -97,6 +97,8 @@ const RESULT_MESSAGE_TYPE = "supervisor-result";
 const COMMAND_MESSAGE_TYPE = "supervisor-command";
 const WIDGET_KEY = "supervisor-remote-jobs";
 const HOOK_POLL_MS = 3000;
+// How long a canceled job may take to land or to bring its work back before its end is told as unknown.
+const CANCEL_SETTLE_MS = 600000;
 const PUMP_MS = 2000;
 const TRANSCRIPT_POLL_MS = 1500;
 const EVENTS_PAGE_LIMIT = 200;
@@ -513,7 +515,8 @@ function spawnSupervisor(binary, listenHost) {
         windowsHide: true,
         stdio: ["ignore", log, log],
         cwd: supervisorHome(),
-        env: { ...process.env, HOME: process.env.HOME || homeDir(), FASTMCP_HOST: listenHost, FASTMCP_PORT: String(SUPERVISOR_PORT) },
+        // What this session is does not go for the jobs of the hub it starts.
+        env: { ...process.env, OMP_SUPERVISOR_REMOTE: undefined, HOME: process.env.HOME || homeDir(), FASTMCP_HOST: listenHost, FASTMCP_PORT: String(SUPERVISOR_PORT) },
     });
     child.unref();
     closeSync(log);
@@ -875,10 +878,13 @@ const checkoutNote = sync => sync?.removed ? `checkout removed ${sync.removed}` 
 function workState(sync) {
     if (!isRecord(sync)) return undefined;
     const landing = isRecord(sync.landing) ? sync.landing : undefined;
-    if (sync.landed && landing?.apply) return { state: "applied" };
-    if (sync.landed && landing?.commit) return { state: "landed", commit: landing.commit, branch: landing.branch, verified: landing.verified === true };
+    const beside = sync.extras > 0 ? { extras: sync.extras } : {};
+    if (sync.landed && landing?.apply) return { state: "applied", ...beside };
+    if (sync.landed && landing?.commit) return { state: "landed", commit: landing.commit, branch: landing.branch, verified: landing.verified === true && !landing.hooks_changed, ...beside };
+    if (sync.unstarted) return { state: "unstarted" };
     if (!sync.error && !sync.branch && sync.changed === false && !(sync.extras > 0)) return { state: "unchanged" };
-    return { state: "waiting", ...(sync.branch ? { branch: sync.branch } : {}), ...(sync.error || landing?.reason ? { reason: String(sync.error || landing.reason) } : {}) };
+    const reason = sync.error || landing?.reason;
+    return { state: "waiting", ...(sync.branch ? { branch: sync.branch } : {}), ...(reason ? { reason: String(reason) } : {}), ...(landing?.partial ? { partial: String(landing.partial) } : {}), ...beside };
 }
 
 function syncLine(sync, jobId) {
@@ -972,6 +978,7 @@ function createJobTracker(pi) {
     let ctx;
     let timer;
     let pumping = false;
+    let closing = new AbortController();
     let widgetShown = false;
     const jobs = new Map();
     const known = new Map();
@@ -1094,7 +1101,7 @@ function createJobTracker(pi) {
         const machine = payload?.machine || job.machine;
         const model = payload?.model_resolved || payload?.model;
         const head = `Remote job ${jobLabel(job)} ended: ${finalStatus}${machine ? ` on ${machine}` : ""}${model ? `, model ${model}` : ""}.`;
-        if (!res.ok) return { status: finalStatus, text: `${head}\nThe result could not be read (${res.error}); use remote op result with to ${job.jobId}.${note}` };
+        if (!res.ok) return { status: finalStatus, work: workState(feeds.get(job.jobId)?.sync), text: `${head}\nThe result could not be read (${res.error}); use remote op result with to ${job.jobId}.${note}` };
         const work = syncLine(payload?.sync, job.jobId);
         if (job.offload && payload?.sync?.unstarted && finalStatus === "error") {
             keptHere.add(spawnKey(job.offload.agent, job.offload.assignment));
@@ -1157,7 +1164,7 @@ function createJobTracker(pi) {
         // A synced job keeps running without a process until its work is back.
         if (feed.captureError && !(feed.sync?.phase && !isTerminalStatus(feed.status))) {
             const outcome = await finalReport(job, "error", signal, `\n\nThe Supervisor lost the job's event stream: ${feed.captureError}`);
-            return { status: "error", failed: true, work: outcome.work, text: outcome.text };
+            return { status: "error", failed: true, ended: outcome.status, work: outcome.work, text: outcome.text };
         }
         if (feed.noLog) {
             const state = await readStatus(job, signal);
@@ -1214,21 +1221,34 @@ function createJobTracker(pi) {
     };
 
     // Other plugins, an issue tracker for one, follow a job by this: omp's own events do not say which job an agent
-    // stands for or where its work went. The end is told before the agent's turn ends.
+    // stands for or where its work went.
     const tell = (state, agentId, job, extra) => {
         try {
             pi.events?.emit(JOB_EVENT, { state, agentId, jobId: job.jobId, machine: job.machine, ...extra });
         } catch { }
     };
+    const tellEnd = (agentId, job, { ended, status, work }) => tell("ended", agentId, job, { status: ended ?? status, ...(work ? { work } : {}) });
+
+    // The hub refuses a cancel that comes too late, and that work still lands: only the job's real end is told.
+    const tellCanceledEnd = async (agentId, job) => {
+        const { signal } = closing;
+        for (const until = Date.now() + CANCEL_SETTLE_MS; Date.now() < until && !signal.aborted; await abortableSleep(HOOK_POLL_MS, signal)) {
+            const outcome = await observe(job, signal).catch(() => undefined);
+            if (signal.aborted) return;
+            if (outcome) return tellEnd(agentId, job, outcome);
+        }
+        if (!signal.aborted) tellEnd(agentId, job, { status: "unknown" });
+    };
 
     const runAgent = job => async ({ id, signal, isShutdown, append: record, setActivity }) => {
         let recorded = 0;
         let activity = "";
-        tell("started", id, job, { task: taskOf(job) });
+        tell("started", id, job, taskOf(job) ? { task: taskOf(job) } : {});
         for (;;) {
             if (signal.aborted) {
-                if (!isShutdown?.()) tell("ended", id, job, { status: "canceled" });
-                return abandon(job, isShutdown);
+                const text = await abandon(job, isShutdown);
+                if (!isShutdown?.()) void tellCanceledEnd(id, job);
+                return text;
             }
             const outcome = await observe(job, signal);
             const feed = feedFor(job.jobId);
@@ -1241,7 +1261,7 @@ function createJobTracker(pi) {
             }
             if (signal.aborted) continue;
             if (outcome) {
-                tell("ended", id, job, { status: outcome.status, ...(outcome.work ? { work: outcome.work } : {}) });
+                tellEnd(id, job, outcome);
                 await release(job, outcome.status, signal);
                 if (outcome.failed || completionStatus(outcome.status) !== "done") throw new Error(outcome.text);
                 return outcome.text;
@@ -1426,6 +1446,8 @@ function createJobTracker(pi) {
                 { job_id: job.jobId, limit: 1, watcher_session_id: job.offload.session, watcher_gone: true }, { timeoutMs: 2000 })));
         },
         stop() {
+            closing.abort();
+            closing = new AbortController();
             if (timer !== undefined) ctx?.clearTimer?.(timer);
             timer = undefined;
             if (widgetShown && ctx?.hasUI) ctx.ui?.setWidget?.(WIDGET_KEY, undefined);
@@ -1856,7 +1878,7 @@ function createTaskOffload(pi, tracker, pluginTracks) {
     };
 }
 
-function createRemoteTool(pi, tracker, identity, hostQuestions) {
+function createRemoteTool(pi, tracker, identity, hostQuestions, askedTasks) {
     const { Type } = pi.typebox;
     const ops = ["spawn", "status", "result", "cancel", "steer", "message", "schedule", "extend", "events", "jobs", "machines", "models", "list", "agent", "prompt", "sessions", "session", "link", "subagents", "checkouts"];
     const str = description => Type.Optional(Type.String({ description }));
@@ -1964,6 +1986,8 @@ function createRemoteTool(pi, tracker, identity, hostQuestions) {
         approval: "read",
         loadMode: "essential",
         async execute(toolCallId, params, signal, onUpdate, ctx) {
+            const written = askedTasks.get(toolCallId);
+            askedTasks.delete(toolCallId);
             const op = params.op;
             if (op !== "subagents" && params.subagentId?.trim()) return fail(`subagentId only works with op subagents; ${op} would act on the whole job. Use op subagents with action read, steer or cancel. Nothing was sent.`, { op });
             const pick = (pairs) => {
@@ -2051,7 +2075,7 @@ function createRemoteTool(pi, tracker, identity, hostQuestions) {
                     return { content: [{ type: "text", text: `Replayed ${jobId} without taking ownership. Read it with status or result.` }],
                         details: { op, jobId, status: receipt.status, idempotentReplay: true, payload: receipt } };
                 }
-                const job = followed ?? await tracker.adopt({ jobId, name, machine, model, thinking, startedAt: Date.now(), task: params.message, ...(wave ? { wave } : {}), ...(sync ? { phase: phaseName(receipt.sync) } : {}) }, ctx);
+                const job = followed ?? await tracker.adopt({ jobId, name, machine, model, thinking, startedAt: Date.now(), ...(written ? { task: written } : {}), ...(wave ? { wave } : {}), ...(sync ? { phase: phaseName(receipt.sync) } : {}) }, ctx);
                 const next = followed && !tracker.owns(jobId)
                     ? "This session already received its result; read it with op result instead of waiting."
                     : job.tracking === "agent"
@@ -2894,6 +2918,9 @@ export default function supervisorAgent(pi) {
     ompSupervisorMcpUrl = () => readOmpSupervisorMcpUrl(pi);
     ompCallerModelPolicy = ctx => readCallerModelPolicy(pi, ctx);
     const tracker = createJobTracker(pi);
+    // The text of each spawn as the model wrote it: execute gets the user's saved secrets filled in, and the text
+    // goes into the session journal and to other plugins.
+    const askedTasks = new Map();
     const hostQuestions = createHostQuestions(pi);
     let cronOwner = "not registered yet";
     const registerCronTool = () => {
@@ -2924,7 +2951,7 @@ export default function supervisorAgent(pi) {
             remoteOwner = "native";
             return;
         }
-        pi.registerTool(createRemoteTool(pi, tracker, () => selfIdentity(), hostQuestions));
+        pi.registerTool(createRemoteTool(pi, tracker, () => selfIdentity(), hostQuestions, askedTasks));
         remoteOwner = "plugin";
     };
     const pluginTracks = () => remoteOwner === "plugin";
@@ -2974,6 +3001,11 @@ export default function supervisorAgent(pi) {
         if (!input || typeof input !== "object")
             return;
         if (toolName === "task") return offload.call(event, ctx);
+        if (toolName === "remote" && input.op === "spawn" && typeof input.message === "string") {
+            // A call blocked after this never executes.
+            if (askedTasks.size >= 64) askedTasks.delete(askedTasks.keys().next().value);
+            askedTasks.set(event.toolCallId, input.message);
+        }
         const { agentId, sessionId: registeredSession } = selfIdentity();
         const sessionId = registeredSession || ctx?.sessionManager?.getSessionId?.() || "";
         if (GATEWAY_CODE_TOOL.test(toolName)) {

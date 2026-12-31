@@ -375,25 +375,31 @@ git keeps writing when the hub stops, and the next start waits for it: a finishe
 
 #### Events for other plugins
 
-A plugin in the lead's session, such as an issue tracker, can follow the jobs that run as subagents. The plugin emits `supervisor:job` on `pi.events`, twice for each job:
+A plugin in the lead's session, such as an issue tracker, can follow the jobs that run as subagents. The plugin emits `supervisor:job` on `pi.events` when such a job starts and when it ends:
 
 | Field | `state: "started"` | `state: "ended"` |
 | --- | --- | --- |
 | `agentId`, `jobId`, `machine` | Yes | Yes |
-| `task` | The task text; a continued job has that of its first one | No |
-| `status` | No | `done`, `error`, `canceled` or another end of the job, or `lost` |
+| `task` | The task text as the lead wrote it, with placeholders in place of saved secrets. Missing for a job this session did not start. | No |
+| `status` | No | `done`, `error`, `canceled` or another end of the job; `lost` when the hub no longer knows it, `unknown` when it did not settle within 10 minutes of a cancel |
 | `work` | No | For a [synced job](#landing), where its work is |
 
 `work.state` is one of:
 
-- `landed`: `commit` is on `branch`; `verified` says whether a check passed.
+- `landed`: `commit` is on `branch`; `verified` says whether a check passed on exactly that commit.
 - `applied`: the edits are in the lead's folder, uncommitted.
 - `unchanged`: the job changed nothing.
-- `waiting`: the work is on its own `branch`, if there is one, and `reason` says why.
+- `unstarted`: the agent never ran.
+- `waiting`: the work is on its own `branch`, with the `reason` if one is known. `partial` says that a folder holds part of the change, and how to finish or undo that.
 
-`started` follows `omp`'s own `task:subagent:lifecycle` start for the same agent, and `ended` comes before its end. A session that closes emits no `ended` for a job that goes on; the session that takes it up again emits `started` with the same `jobId`. A message to an ended job starts a new `jobId` under the same agent.
+`extras` counts commits and stashes of the agent that were kept beside the result.
 
-Sessions the hub starts have `OMP_SUPERVISOR_CHILD=1` in their environment. Those on an SSH host also have `OMP_SUPERVISOR_REMOTE=1`: tools and databases there are that host's, not those of the lead.
+- **Order:** `started` follows `omp`'s own `task:subagent:lifecycle` start for the same agent, and `ended` comes before its end. After a cancel, `ended` comes later, when the hub has settled the job: a cancel can be too late, and the work lands.
+- **Repeats:** a session that closes emits no `ended` for a job that goes on. The session that takes it up again emits `started` with the same `jobId`, and can repeat an `ended`.
+- **Continued jobs:** a message to the agent of an ended job starts a new `jobId` under the same agent, with the first `task`. `remote` op `message` to an ended synced job starts a new agent. To an ended plain job it starts one without events.
+- **No events:** jobs that `omp` does not list as subagents, for example at its job limit, emit none.
+
+Sessions the hub starts have `OMP_SUPERVISOR_CHILD=1` in their environment. `omp` sessions on an SSH host also have `OMP_SUPERVISOR_REMOTE=1`: tools and databases there are that host's, not those of the lead. A host set up with an older version sets it after you add it again with `/supervisor target add`.
 
 #### When a host does not answer
 

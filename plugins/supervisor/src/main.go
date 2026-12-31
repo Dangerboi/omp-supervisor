@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1884,6 +1885,8 @@ func startJob(spec jobSpec) (*Job, error) {
 	env := os.Environ()
 	hasHome := false
 	hasPath := false
+	// The hub may have been started from a remote session; its own jobs run here.
+	env = slices.DeleteFunc(env, func(e string) bool { return strings.HasPrefix(e, "OMP_SUPERVISOR_REMOTE=") })
 	for _, e := range env {
 		if strings.HasPrefix(e, "HOME=") {
 			hasHome = true
