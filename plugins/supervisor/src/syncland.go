@@ -418,6 +418,14 @@ func (s *JobStore) landOnBranch(ctx context.Context, j *Job, st *jobSync, t *tar
 	if j.attached() && !sessionThere(ctx, j) {
 		return landWait("%s", j.noSession()), false
 	}
+	// The user may have changed the settings since the check started.
+	private, err := enabledEntry(st.CommonDir)
+	if err != nil {
+		return landWait("%v", err), false
+	}
+	if why := private.keepsFromLanding(st.Branch); why != "" {
+		return landWait("%s in the private entry of the repository", why), false
+	}
 	return s.moveLanding(ctx, j, t, commit, verified, verified && landed != tree)
 }
 

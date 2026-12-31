@@ -163,6 +163,8 @@ func TestRepoConfigRefusesBadFilesNamingFileAndKey(t *testing.T) {
 
 		"protected as text":        {private: entry(`{"enabled":true,"protected":"main"}`), want: []string{`"protected"`, "a list of branch names"}},
 		"protected without a name": {private: entry(`{"enabled":true,"protected":[""]}`), want: []string{`"protected"`, "a list of branch names"}},
+		"protected as a ref":       {private: entry(`{"enabled":true,"protected":["refs/heads/main"]}`), want: []string{`"protected"`, "without refs/heads/"}},
+		"protected as a pattern":   {private: entry(`{"enabled":true,"protected":["main","release/*"]}`), want: []string{`"protected"`, "without patterns"}},
 		"committed protected":      {committed: `{"protected":["main"]}`, want: []string{committedConfigName, `"protected"`, "private"}},
 		"host copies as text":      {private: entry(`{"enabled":true,"host_copies":"/code/repo"}`), want: []string{repo, `"host_copies"`, "machine"}},
 		"empty host copy":          {private: entry(`{"enabled":true,"host_copies":{"vm":""}}`), want: []string{`"host_copies"`}},

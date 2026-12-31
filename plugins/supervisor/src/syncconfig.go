@@ -161,8 +161,11 @@ func parseConfigKeys(raw json.RawMessage, where string, committed bool) (*config
 			if committed {
 				return nil, fmt.Errorf("%s: %q cannot be set by a committed file; it belongs in the private %s", where, name, reposFile())
 			}
-			const want = "a list of branch names"
-			if err = decodeValue(value, &keys.protected, want); err == nil && slices.Contains(keys.protected, "") {
+			const want = "a list of branch names such as \"main\", without refs/heads/ and without patterns"
+			// A name no branch can have would protect nothing.
+			if err = decodeValue(value, &keys.protected, want); err == nil && slices.ContainsFunc(keys.protected, func(name string) bool {
+				return name == "" || strings.HasPrefix(name, "refs/") || strings.ContainsAny(name, " \t\r\n*?[\\~^:")
+			}) {
 				err = fmt.Errorf("must be %s", want)
 			}
 		case "setup":
@@ -384,7 +387,8 @@ func keptFromLanding(land string, protected []string, branch string) string {
 	switch {
 	case land == landBranch:
 		return `"land" is "branch"`
-	case slices.Contains(protected, branch):
+	// Where file names have no case, git takes Main for main.
+	case slices.ContainsFunc(protected, func(name string) bool { return strings.EqualFold(name, branch) }):
 		return fmt.Sprintf(`%q is in "protected"`, branch)
 	}
 	return ""

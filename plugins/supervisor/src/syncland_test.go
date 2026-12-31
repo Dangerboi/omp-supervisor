@@ -582,8 +582,9 @@ func TestWorkOfAProtectedBranchStaysOnItsOwn(t *testing.T) {
 	e.configure(map[string]any{"protected": []string{"main"}})
 	tip := e.git("rev-parse", "main")
 	job := e.run("[write new.txt]")
-	if result := e.final(job); syncOf(t, result)["landed"] == true || e.branchFile(job, "new.txt") != "new.txt" {
-		t.Fatalf("result: %v", result)
+	e.waits(job, `"main" is in "protected"`)
+	if e.branchFile(job, "new.txt") != "new.txt" || e.git("rev-parse", "main") != tip {
+		t.Fatalf("main: %s", e.git("log", "--oneline", "main"))
 	}
 	if res, run := callTool(t, handleRun, e.applyArgs("never")); !res.IsError || !strings.Contains(run["__error_text"].(string), `"main" is in "protected"`) {
 		t.Fatalf("run: %v", run)
@@ -604,4 +605,28 @@ func TestWorkOfAProtectedBranchStaysOnItsOwn(t *testing.T) {
 	e.configure(map[string]any{"protected": []string{"main"}})
 	e.release(later)
 	e.waits(later, `"main" is in "protected"`)
+	if e.git("rev-parse", "main") != tip {
+		t.Fatal("main moved")
+	}
+	// A follow-up goes by what holds then.
+	e.configure(map[string]any{"protected": []string{}})
+	e.lands(e.job(e.steer(later, "[write follow.txt]")))
+}
+
+func TestABranchProtectedDuringTheCheckDoesNotMove(t *testing.T) {
+	for name, check := range map[string]string{"passes": landBlocked, "fails": landBlocked + "; ! test -e new.txt"} {
+		t.Run(name, func(t *testing.T) {
+			e := newLandEnv(t)
+			e.configure(map[string]any{"check": check})
+			tip := e.git("rev-parse", "main")
+			job := e.run("[write new.txt]")
+			e.until("the check", func() bool { return e.lines("checks") == 1 })
+			e.configure(map[string]any{"check": check, "protected": []string{"main"}})
+			e.hostFile("go", "")
+			e.waits(job, `"main" is in "protected"`)
+			if e.git("rev-parse", "main") != tip || len(e.repairPrompts()) != 0 {
+				t.Fatalf("main %s, %d repairs", e.git("log", "--oneline", "main"), len(e.repairPrompts()))
+			}
+		})
+	}
 }

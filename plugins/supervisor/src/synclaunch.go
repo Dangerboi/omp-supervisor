@@ -311,7 +311,10 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Jo
 		if land == landApply {
 			return nil, fmt.Errorf("%s for this repository, so no work may be written into the folder; nothing was started", why)
 		}
-		land = landBranch
+		// For a protected branch the landing says why it waits, and asks again for a follow-up.
+		if config.Land == landBranch {
+			land = landBranch
+		}
 	}
 	agent := spec.Sync.agent
 	var kept *jobAgent
