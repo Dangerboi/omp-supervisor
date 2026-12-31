@@ -371,6 +371,7 @@ func TestAKilledWriteIsReportedWithCommandsThatStayUntilTheCheckoutGoes(t *testi
 
 // Work of a folder that was switched meanwhile belongs to the branch it was started from.
 func TestAppliedWorkGoesOntoItsStartBranchOnceTheFolderLeftIt(t *testing.T) {
+	const inFolder = "put into the folder or fitted to its files"
 	clean := func(t *testing.T) *syncEnv {
 		e := newLandEnv(t)
 		writeRepoFile(t, e.repo, "both.txt", "one\n")
@@ -545,59 +546,93 @@ func TestAppliedWorkGoesOntoItsStartBranchOnceTheFolderLeftIt(t *testing.T) {
 			t.Fatal("index.lock is left")
 		}
 	})
-	t.Run("a draft in the files of a repair stays out", func(t *testing.T) {
+	t.Run("work a repair fitted to the folder waits, and so does its follow-up", func(t *testing.T) {
 		e := clean(t)
-		writeRepoFile(t, e.repo, "both.txt", "my draft\n")
 		e.onRepair(`printf "my draft\nthe job's\n" > both.txt; : > "$HOME/repairing"; while [ ! -e "$HOME/go-on" ]; do sleep 0.05; done`)
 		job := e.atWork("")
 		writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", "the job's\n")
-		writeRepoFile(t, e.repo, "both.txt", "my newer draft\n")
+		writeRepoFile(t, e.repo, "both.txt", "my draft\n")
+		tip := e.git("rev-parse", "main")
 		e.release(job)
 		e.waitFile("repairing")
+		// Without the draft in the folder nothing would conflict any more.
+		e.git("checkout", "-q", "--", "both.txt")
 		e.git("checkout", "-q", "-b", "elsewhere")
 		e.hostFile("go-on", "")
-		e.waits(job, "uncommitted edits you had")
-		if got := e.git("show", "main:both.txt"); got != "one" {
-			t.Fatalf("main has both.txt %q", got)
+		e.waits(job, inFolder)
+		next := e.job(e.steer(job, "[write second.txt]"))
+		e.waits(next, inFolder)
+		if e.git("rev-parse", "main") != tip {
+			t.Fatalf("main moved: %s", e.git("show", "main"))
+		}
+		e.git("checkout", "-q", "main")
+		e.lands(e.job(e.steer(next, "[write third.txt]")))
+		if e.read("second.txt") != "second.txt\n" || e.read("third.txt") != "third.txt\n" || !strings.Contains(e.read("both.txt"), "the job's") {
+			t.Fatalf("back on main the folder has %q", e.read("both.txt"))
 		}
 	})
-	t.Run("a draft stays out in a follow-up as well", func(t *testing.T) {
+	t.Run("a draft in a file the job renamed stays out", func(t *testing.T) {
 		e := clean(t)
 		writeRepoFile(t, e.repo, "both.txt", lines(nil))
 		commitAll(t, e.repo, "lines")
-		e.onRepair(`[ -e "$HOME/go-on" ] && { sed -i '/^<<<<<<<\|^=======\|^>>>>>>>/d' both.txt; exit 0; }
-: > "$HOME/repairing"; while [ ! -e "$HOME/go-on" ]; do sleep 0.05; done; git checkout -q HEAD -- . ; sed -i '/^<<<<<<<\|^=======\|^>>>>>>>/d' both.txt`)
-		job := e.atWork("[write new.txt]")
-		writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", lines(map[int]string{5: "the job's"}))
 		writeRepoFile(t, e.repo, "both.txt", lines(map[int]string{5: "my draft"}))
-		e.release(job)
-		e.waitFile("repairing")
+		job := e.atWork("")
+		if err := os.Remove(filepath.Join(e.hostCheckout(job.ID), "both.txt")); err != nil {
+			t.Fatal(err)
+		}
+		writeRepoFile(t, e.hostCheckout(job.ID), "moved.txt", lines(map[int]string{5: "my draft, by the job"}))
+		e.git("checkout", "-q", "--", "both.txt")
 		e.git("checkout", "-q", "-b", "elsewhere")
-		e.hostFile("go-on", "")
-		e.final(job)
-		next := e.job(e.steer(job, "[hold]"))
-		e.holding(next, 2)
-		held, err := os.ReadFile(filepath.Join(e.hostCheckout(job.ID), "both.txt"))
-		if err != nil || !strings.Contains(string(held), "my draft") {
-			t.Fatalf("the repair was not given the draft: %q %v", held, err)
-		}
-		writeRepoFile(t, e.hostCheckout(job.ID), "both.txt", strings.ReplaceAll(string(held), "my draft", "my draft, improved"))
-		e.release(next)
-		e.waits(next, "uncommitted edits you had")
-		if got := e.git("show", "main:both.txt"); strings.Contains(got, "draft") {
-			t.Fatalf("main has %q", got)
-		}
+		e.release(job)
+		e.waits(job, "uncommitted edits you had when it started", "moved.txt")
 	})
-	t.Run("a follow-up brings what only the folder had", func(t *testing.T) {
+	t.Run("a follow-up of work the folder has waits", func(t *testing.T) {
 		e, job := started(t)
+		tip := e.git("rev-parse", "main")
 		e.release(job)
 		e.lands(job)
+		// The user drops it, which no commit of a follow-up may undo.
+		if err := os.Remove(filepath.Join(e.repo, "new.txt")); err != nil {
+			t.Fatal(err)
+		}
 		e.git("checkout", "-q", "-b", "elsewhere")
 		next := e.job(e.steer(job, "[write second.txt]"))
-		e.lands(next)
+		e.waits(next, inFolder)
+		if e.git("rev-parse", "main") != tip || e.branchFile(next, "second.txt") != "second.txt" {
+			t.Fatal("main moved, or the work is not on its branch")
+		}
+	})
+	t.Run("a follow-up of work the branch has lands there as well", func(t *testing.T) {
+		e, job := started(t)
+		leave(e)
+		e.release(job)
+		landed(t, e, job)
+		e.lands(e.job(e.steer(job, "[write second.txt]")))
 		if first, second := e.git("show", "main:new.txt"), e.git("show", "main:second.txt"); first != "new" || second != "second.txt" {
 			t.Fatalf("main has %q and %q", first, second)
 		}
+		// Then into the folder, which is back, and from there on never onto the branch.
+		e.git("checkout", "-q", "main")
+		third := e.job(e.steer(job, "[write third.txt]"))
+		e.lands(third)
+		if e.read("third.txt") != "third.txt\n" {
+			t.Fatal("the folder has no third.txt")
+		}
+		e.git("checkout", "-q", "elsewhere")
+		e.waits(e.job(e.steer(third, "[write fourth.txt]")), inFolder)
+	})
+	t.Run("a follow-up of a half written folder waits", func(t *testing.T) {
+		e, job := started(t)
+		e.release(job)
+		e.lands(job)
+		job.mu.Lock()
+		job.Sync.InFolder, job.Sync.Landed = false, false
+		job.mu.Unlock()
+		e.git("checkout", "-q", "-b", "elsewhere")
+		out := landWait("half")
+		out.partial = "half"
+		globalStore.finishLanding(job, out)
+		e.waits(e.job(e.steer(job, "[write second.txt]")), inFolder)
 	})
 	t.Run("the worktree goes meanwhile", func(t *testing.T) {
 		for _, step := range []string{"snapshot", "merged", "saved"} {

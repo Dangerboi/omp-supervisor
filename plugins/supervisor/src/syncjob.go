@@ -167,14 +167,9 @@ type syncMerge struct {
 	// took: a landing merges what came after the newest of them.
 	SetupBase string `json:"setup_base,omitempty"`
 	FrameBase string `json:"frame_base,omitempty"`
-	// Drafts are uncommitted edits of the user's that the job's work may hold, beside those it started with. NoDrafts
-	// says those are not in it: a repair for the branch made it anew.
-	Drafts   []draftSpan `json:"drafts,omitempty"`
-	NoDrafts bool        `json:"no_drafts,omitempty"`
-	// Unlanded is where a landing on the branch starts from while earlier work of the job is only in the folder.
-	// Mixed says a repair for the folder joined that work with the user's edits, and nothing can tell them apart.
-	Unlanded string `json:"unlanded,omitempty"`
-	Mixed    bool   `json:"mixed,omitempty"`
+	// InFolder says the folder has had work of the job, or the job the files of the folder: then the user may have
+	// kept, changed or dropped that work, and their edits may be in it. None of it is committed for them any more.
+	InFolder bool `json:"in_folder,omitempty"`
 	// Unfinished names what the agent left half done, which keeps the work from landing.
 	Unfinished []string   `json:"unfinished,omitempty"`
 	Landing    *landState `json:"landing,omitempty"`
@@ -231,33 +226,6 @@ func (st *jobSync) frame() string {
 	return firstNonEmpty(st.FrameBase, st.SetupBase, st.Base)
 }
 
-// draftSpan is a snapshot of the folder and the commit it was on.
-type draftSpan struct {
-	Head     string `json:"head"`
-	Snapshot string `json:"snapshot"`
-}
-
-// drafts are never to reach a commit.
-func (st *jobSync) drafts() []draftSpan {
-	if st.NoDrafts {
-		return st.Drafts
-	}
-	return append([]draftSpan{{st.Head, st.Base}}, st.Drafts...)
-}
-
-func (st *jobSync) branchFrame() string { return firstNonEmpty(st.Unlanded, st.frame()) }
-
-// rebuiltLocked notes that a repair's result is now the job's work. head is set for one made for the folder.
-func (st *jobSync) rebuiltLocked(frame, head string) {
-	st.FrameBase = frame
-	if head == "" {
-		st.Drafts, st.NoDrafts, st.Unlanded, st.Mixed = nil, true, "", false
-		return
-	}
-	st.Drafts = append(slices.Clone(st.Drafts), draftSpan{head, frame})
-	st.Mixed = st.Unlanded != ""
-}
-
 func (spec jobSpec) childPrompt() string {
 	if spec.Sync == nil {
 		return spec.Prompt
@@ -266,23 +234,13 @@ func (spec jobSpec) childPrompt() string {
 }
 
 func (s *jobSync) next() *jobSync {
-	held := s.Landing != nil && s.Landing.Held
-	merge := syncMerge{
-		SetupBase: s.SetupBase, FrameBase: s.FrameBase, Drafts: s.Drafts, NoDrafts: s.NoDrafts, Unlanded: s.Unlanded, Mixed: s.Mixed,
-		Attached: s.Attached, Unread: s.Attached, Repair: s.Repair.continued(held),
-	}
+	frame, held := s.FrameBase, s.Landing != nil && s.Landing.Held
 	if held {
-		merge.FrameBase = s.Landing.FrameResult
-		if s.applies() {
-			// The folder has the work, the branch does not.
-			merge.Unlanded = firstNonEmpty(s.Unlanded, s.Landing.FrameBase)
-		} else {
-			merge.Unlanded, merge.Mixed = "", false
-		}
+		frame = s.Landing.FrameResult
 	}
 	return &jobSync{
 		syncPlan:  s.syncPlan,
-		syncMerge: merge,
+		syncMerge: syncMerge{SetupBase: s.SetupBase, FrameBase: frame, InFolder: s.InFolder, Attached: s.Attached, Unread: s.Attached, Repair: s.Repair.continued(held)},
 	}
 }
 
@@ -388,9 +346,6 @@ func (j *Job) syncViewLocked() map[string]any {
 		}
 		if l.Handed {
 			landed["handed"], landed["since"] = true, st.frame()
-			if !st.applies() {
-				landed["since"] = st.branchFrame()
-			}
 		}
 		view["landing"] = landed
 	}

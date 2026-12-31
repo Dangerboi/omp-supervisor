@@ -28,8 +28,8 @@ type repairFailure struct {
 	reason, detail, failed, failedDetail string
 	// tip and tree are the branch tip and the merged tree the author gets.
 	tip, tree string
-	// head is the commit the folder is on, where tip is a snapshot of the folder.
-	head      string
+	// folder says tip is a snapshot of the folder and not the tip of the branch.
+	folder    bool
 	conflicts bool
 	// task gives the author the command that failed; empty for a conflict.
 	task string
@@ -57,10 +57,8 @@ type repairRecord struct {
 	// Job is whose repair it is: a continuation keeps the record, and its own tries.
 	Job string `json:"job"`
 	// Commit is what the checkout was set to, and Frame the branch tip in it.
-	Commit string `json:"commit"`
-	Frame  string `json:"frame"`
-	// Head is the commit the folder was on, for a repair whose files are the folder's.
-	Head      string `json:"head,omitempty"`
+	Commit    string `json:"commit"`
+	Frame     string `json:"frame"`
 	Conflicts bool   `json:"conflicts,omitempty"`
 	// Undecided are conflicted files git left no markers in: one that stays as Commit holds it was
 	// not decided by anyone, so it must not land.
@@ -79,6 +77,10 @@ type repairRecord struct {
 	// Open says no finished repair has been collected, and Done that the author's turn ended well.
 	Open bool `json:"open,omitempty"`
 	Done bool `json:"done,omitempty"`
+	// Folder says that the checkout was set to the files of the folder.
+	Folder bool `json:"folder,omitempty"`
+	// Based says the job's work builds on a repair's commit.
+	Based bool `json:"based,omitempty"`
 	// Confirmed says the author kept a file as given on purpose.
 	Confirmed bool `json:"confirmed,omitempty"`
 }
@@ -86,14 +88,14 @@ type repairRecord struct {
 // begun keeps from an earlier repair what holds until a result builds on this one.
 func (r *repairRecord) begun(jobID, commit string, f *repairFailure, before said) *repairRecord {
 	next := &repairRecord{
-		Job: jobID, Commit: commit, Frame: f.tip, Head: f.head, Conflicts: f.conflicts, Undecided: f.markerless,
+		Job: jobID, Commit: commit, Frame: f.tip, Folder: f.folder, Conflicts: f.conflicts, Undecided: f.markerless,
 		Said: before, Try: r.triesOf(jobID), Open: true,
 		Failed: cutReason(sanitizeSecretString(firstNonEmpty(f.failed, f.reason))),
 	}
 	// What the prompt promises is kept whole for a later try: the reason's limit is far below it.
 	next.Detail, _ = headCut(sanitizeSecretString(firstNonEmpty(f.failedDetail, f.detail)), maxRepairOutput+maxLandReason)
 	if r != nil {
-		next.Before = r.Before
+		next.Based, next.Before = r.Based, r.Before
 	}
 	return next
 }
@@ -135,6 +137,9 @@ func (j *Job) repairTurnEndedLocked(good bool) {
 	}
 	j.Sync.Repair = &next
 }
+
+// based says the job's work builds on a repair's commit.
+func (r *repairRecord) based() bool { return r != nil && r.Based }
 
 // unsolved is why a result that merges must not land after a repair, or nil. marked are its files with conflict
 // markers, open those pruneUndecided left that the merge has.
@@ -211,8 +216,9 @@ func (j *Job) closeRepairLocked(built bool) bool {
 	next := *r
 	next.Open = false
 	if built {
+		next.Based = true
 		next.Before = &undecidedFiles{next.Commit, next.Undecided}
-		j.Sync.rebuiltLocked(next.Frame, next.Head)
+		j.Sync.FrameBase, j.Sync.InFolder = next.Frame, j.Sync.InFolder || next.Folder
 	}
 	j.Sync.Repair = &next
 	return true

@@ -239,6 +239,19 @@ func landTarget(ctx context.Context, root, branch string) (*target, error) {
 	return t, nil
 }
 
+// renamedFrom gives the old name of each file that to has under a new one.
+func renamedFrom(ctx context.Context, root, from, to string) (map[string]string, error) {
+	raw, err := gitOutput(ctx, root, nil, "diff-tree", "-r", "-z", "-M", "--diff-filter=R", "--name-status", from, to)
+	if err != nil {
+		return nil, err
+	}
+	was := map[string]string{}
+	for fields := splitNUL(raw); len(fields) >= 3; fields = fields[3:] {
+		was[fields[2]] = fields[1]
+	}
+	return was, nil
+}
+
 // mainFolder is root's top folder, if common is that folder's own git dir and not only shared with it.
 func mainFolder(ctx context.Context, root, common string) (string, error) {
 	if sameFile(root, common) {

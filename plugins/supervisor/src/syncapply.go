@@ -90,19 +90,20 @@ func onStartBranch(ctx context.Context, st *jobSync) (bool, error) {
 }
 
 // The folder's own index is not touched; env names the one that holds the commit.
-func folderNow(ctx context.Context, root, jobID string) (commit, head string, env []string, err error) {
+func folderNow(ctx context.Context, root, jobID string) (commit string, env []string, err error) {
 	if err := refuseUnfinished(ctx, root); err != nil {
-		return "", "", nil, err
+		return "", nil, err
 	}
 	dir := applyDir(jobID)
 	if err := os.RemoveAll(dir); err != nil {
-		return "", "", nil, err
+		return "", nil, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", "", nil, err
+		return "", nil, err
 	}
 	env = indexEnv(applyIndex(jobID))
 	err = copyIndex(ctx, root, applyIndex(jobID))
+	var head string
 	if err == nil {
 		head, err = gitCommit(ctx, root, "HEAD")
 	}
@@ -112,7 +113,7 @@ func folderNow(ctx context.Context, root, jobID string) (commit, head string, en
 	if err == nil {
 		_, err = gitOutput(ctx, root, nil, "update-ref", jobRef(applyStem+jobID, "base"), commit)
 	}
-	return commit, head, env, err
+	return commit, env, err
 }
 
 func applyLockText(jobID string) []byte { return []byte("omp-supervisor apply " + jobID + "\n") }
@@ -220,10 +221,7 @@ func (s *JobStore) applyToFolder(ctx context.Context, j *Job, st *jobSync, tip s
 	syncStep("merged")
 	// A session that has not looked for a while gets the time to, before a cancel is too late and
 	// before the folder is locked.
-	j.mu.RLock()
-	attached := j.Sync.Attached
-	j.mu.RUnlock()
-	there := !attached || sessionThere(ctx, j)
+	there := !j.attached() || sessionThere(ctx, j)
 	if why := j.applyStop(ctx); why != "" {
 		return landWait("%s, so nothing was changed in %s", why, root), false
 	}
