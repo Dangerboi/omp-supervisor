@@ -252,7 +252,7 @@ test("a host that lacks a program is asked about, and only a yes installs it the
   const launches = [], ui = dialogs(async () => "Install it on box");
   const h = await harness(lackingHub(launches), { context: ui.context });
   const results = await Promise.all([spawn(h), spawn(h)]);
-  expect(ui.asked.map(q => [q.title, q.options])).toEqual([["box has no rg, which this repository needs. What now?", ["Install it on box", "Start anyway", "Cancel"]]]);
+  expect(ui.asked.map(q => [q.title, q.options])).toEqual([["box has no rg, which this repository needs. What now?", ["Cancel", "Install it on box", "Start anyway"]]]);
   const installs = launches.filter(args => !args.sync);
   expect(installs).toHaveLength(1);
   expect(installs[0]).toMatchObject({ machine: "box", max_cost: "1", max_time: "20m" });
@@ -297,7 +297,7 @@ test("a missing system or tag is no program to install", async () => {
   const ui = dialogs(async () => "Cancel");
   const h = await harness(lackingHub([], { machine: "box", programs: ["rg"], other: ["linux"] }), { context: ui.context });
   await spawn(h);
-  expect(ui.asked.map(q => [q.title, q.options])).toEqual([["box has no rg, linux, which this repository needs. What now?", ["Start anyway", "Cancel"]]]);
+  expect(ui.asked.map(q => [q.title, q.options])).toEqual([["box has no rg, linux, which this repository needs. What now?", ["Cancel", "Start anyway"]]]);
 });
 
 test("an abort ends the wait for the answer, and the question closes with the last spawn that waits for it", async () => {
@@ -345,5 +345,5 @@ test("a running install does not answer for a gap it cannot close", async () => 
   await spawn(h);
   lacks = { machine: "box", programs: ["rg"], other: ["gpu"] };
   await spawn(h);
-  expect(ui.asked.map(q => q.options)).toEqual([["Install it on box", "Start anyway", "Cancel"], ["Start anyway", "Cancel"]]);
+  expect(ui.asked.map(q => q.options)).toEqual([["Cancel", "Install it on box", "Start anyway"], ["Cancel", "Start anyway"]]);
 });

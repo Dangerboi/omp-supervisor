@@ -993,7 +993,8 @@ function createNeedQuestions() {
                 const closing = new AbortController();
                 question = { waiting: 0, closing };
                 question.answer = Promise.resolve(ctx.ui.select(`${lacks.machine} has no ${gap(lacks)}, which this repository needs. What now?`,
-                    [...(other.length === 0 ? [install] : []), NEED_ANYWAY, NEED_CANCEL], { timeout: HOST_QUESTION_TIMEOUT_MS, signal: closing.signal },
+                    // The first is preselected: a stray Enter must neither install nor start anything.
+                    [NEED_CANCEL, ...(other.length === 0 ? [install] : []), NEED_ANYWAY], { timeout: HOST_QUESTION_TIMEOUT_MS, signal: closing.signal },
                 )).then(choice => {
                     if (closing.signal.aborted) return "";
                     if (choice === NEED_ANYWAY) accepted.add(key);
