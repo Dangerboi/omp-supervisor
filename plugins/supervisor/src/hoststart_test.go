@@ -510,43 +510,58 @@ func TestAHostWithTooLittleDiskSpaceTakesNoNewJob(t *testing.T) {
 
 func TestADriveThatHangsIsNotAskedAboutAgainForAWhile(t *testing.T) {
 	e := newHoldEnv(t)
-	log := filepath.Join(e.bin, "asked")
-	e.addHost("slow", nil)
-	e.write(filepath.Join(e.bin, "slow"), `read -r line
-echo "$line" >> `+shellQuote(log)+`
-case $line in
-*host_load*) echo '{"type":"host_load","mem_available_mb":9000,"mem_total_mb":9000,"cpu_percent":1,"disk_free_mb":50000,"disk":"/home"}' ;;
-*) echo '{"type":"hello","protocol":`+strconv.Itoa(hostProtocol)+`,"platform":"linux","disk_free_mb":50000,"disk":"/home","disk_hangs":["/mnt/c"]}' ;;
-esac
-`)
-	target, err := resolveRemoteMachine("slow")
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { hungDisks.until = map[string]map[string]time.Time{} })
-	ask := func() {
-		t.Helper()
-		if _, err := probeHost(context.Background(), "slow", target); err != nil {
+	hello := func(target *remoteMachine) error {
+		_, err := probeHost(context.Background(), "x", target)
+		return err
+	}
+	load := func(target *remoteMachine) error {
+		_, err := hostLoadOf(context.Background(), target)
+		return err
+	}
+	for name, first := range map[string]func(*remoteMachine) error{"hello": hello, "host_load": load} {
+		alias := "slow-" + name
+		log := filepath.Join(e.bin, alias+".log")
+		e.addHost(alias, nil)
+		// The launcher stays, as one with a stuck question does.
+		e.write(filepath.Join(e.bin, alias), `read -r line
+echo "$line" >> `+shellQuote(log)+`
+case $line in *skip_disks*) hangs= ;; *) hangs=',"disk_hangs":["/mnt/c"]' ;; esac
+case $line in
+*host_load*) echo '{"type":"host_load","mem_available_mb":9000,"mem_total_mb":9000,"cpu_percent":1'"$hangs"'}' ;;
+*) echo '{"type":"hello","protocol":`+strconv.Itoa(hostProtocol)+`,"platform":"linux"'"$hangs"'}' ;;
+esac
+[ -z "$hangs" ] || exec sleep 2
+`)
+		target, err := resolveRemoteMachine(alias)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := hostLoadOf(context.Background(), target); err != nil {
+		asked := make(chan error, 1)
+		go func() { asked <- first(target) }()
+		e.until("the drive to be known while the first launcher still runs", func() bool {
+			return len(hungDisks.of(diskHost(target), time.Now())) == 1 && len(asked) == 0
+		})
+		for _, ask := range []func(*remoteMachine) error{hello, load} {
+			if err := ask(target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := <-asked; err != nil {
 			t.Fatal(err)
 		}
-	}
-	ask()
-	ask()
-	data, _ := os.ReadFile(log)
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) != 4 || strings.Contains(lines[0], "skip_disks") {
-		t.Fatalf("asked: %q", lines)
-	}
-	for _, line := range lines[1:] {
-		if !strings.Contains(line, `"skip_disks":["/mnt/c"]`) {
-			t.Fatalf("asked again about a drive that hangs: %q", lines)
+		data, _ := os.ReadFile(log)
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		if len(lines) != 3 || strings.Contains(lines[0], "skip_disks") || !strings.Contains(lines[1], `"skip_disks":["/mnt/c"]`) || !strings.Contains(lines[2], `"skip_disks":["/mnt/c"]`) {
+			t.Fatalf("%s: asked %q", name, lines)
 		}
-	}
-	host := helloKey("", target)
-	if left := hungDisks.of(host, time.Now().Add(hungDiskRest+time.Minute)); len(left) != 0 {
-		t.Fatalf("never asked about again: %q", left)
+		other := *target
+		other.SSHOptions = []string{"Port=2223"}
+		if skip := hungDisks.of(diskHost(&other), time.Now()); len(skip) != 0 {
+			t.Fatalf("another host behind the same address: %q", skip)
+		}
+		if left := hungDisks.of(diskHost(target), time.Now().Add(hungDiskRest+time.Minute)); len(left) != 0 {
+			t.Fatalf("never asked about again: %q", left)
+		}
 	}
 }

@@ -411,15 +411,17 @@ func probeHost(ctx context.Context, alias string, target *remoteMachine, tools .
 	if len(tools) > 0 {
 		request["tools"] = tools
 	}
-	host := helloKey("", target)
+	host := diskHost(target)
 	if skip := hungDisks.of(host, time.Now()); len(skip) > 0 {
 		request["skip_disks"] = skip
 	}
 	var hello hostHello
 	err := hostCall(ctx, target, "hello", request, nil, func(line []byte, _ io.Reader) error {
-		return hostReply("hello", line, &hello, nil)
+		err := hostReply("hello", line, &hello, nil)
+		// Before the wait for a launcher that the drive keeps from ending.
+		hungDisks.note(host, hello.Hangs, time.Now())
+		return err
 	})
-	hungDisks.note(host, hello.Hangs, time.Now())
 	if err != nil {
 		var unreachable *hostUnreachable
 		var refused *hostError

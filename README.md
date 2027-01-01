@@ -325,7 +325,7 @@ To change the limits, add to a host's entry in `machines.json`:
 }
 ```
 
-**Disk space** counts for new jobs on a named `machine` too: one on a host with less than `min_free_disk_mb` is refused before files are sent. The host reports the drive of `~/.omp/supervisor-host`, where the checkouts are. Under WSL it also looks at the Windows drive `C:`, where the distro's disk file usually grows, and reports the one with less room. A drive that does not answer within 3 seconds sets no limit, and the host is not asked about it again for 10 minutes. A continued job goes on whatever is free, and a launcher from an older version reports nothing and is not checked; update it with `/supervisor target add`.
+**Disk space** counts for new jobs on a named `machine` too: one on a host with less than `min_free_disk_mb` is refused before files are sent. The host reports the drive of `~/.omp/supervisor-host`, where the checkouts are. Under WSL it also looks at the Windows drive `C:`, where the distro's disk file usually grows, and reports the one with less room. When `C:` does not answer within 3 seconds, it sets no limit and is not looked at again for 10 minutes. A continued job goes on whatever is free, and a launcher from an older version reports nothing and is not checked; update it with `/supervisor target add`.
 
 A mistake in these settings refuses launches with `auto`, one in a host's own `tags` also launches that name the host and have `needs`, and one in its `limits` every new synced job that names it. `remote` op `machines` shows a `placement` row per machine once any of them is set or `auto` has been used: agents in use, the limit, the group, the tags, why it is full, and the latest load and free disk space while the hub is measuring.
 

@@ -160,6 +160,11 @@ test("host_load measures the machine without starting omp", async () => {
 	const { bavail, bsize } = fs.statfsSync(host.home);
 	// Other programs write meanwhile.
 	expect(Math.abs(reply.disk_free_mb - bavail * bsize / (1 << 20))).toBeLessThan(2048);
+	for (const op of ["hello", "host_load"]) {
+		const skipped = await host.op({ op, skip_disks: [reply.disk, "/mnt/c"] });
+		expect(skipped.code).toBe(0);
+		expect(skipped.reply.disk_free_mb).toBeUndefined();
+	}
 	const hello = await host.op({ op: "hello" });
 	expect(Math.abs(hello.reply.disk_free_mb - reply.disk_free_mb)).toBeLessThan(2048);
 });

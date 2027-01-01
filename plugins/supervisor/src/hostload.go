@@ -39,6 +39,11 @@ type hungDiskList struct {
 	until map[string]map[string]time.Time
 }
 
+// diskHost names a host by all that leads to it, so that two aliases of one host share what is known of its drives.
+func diskHost(target *remoteMachine) string {
+	return strings.Join(slices.Concat([]string{target.SSHHost, target.Command, target.ProxyCommand, target.FactoryComputer}, target.SSHOptions), "\x00")
+}
+
 func (h *hungDiskList) note(host string, disks []string, now time.Time) {
 	if len(disks) == 0 {
 		return
