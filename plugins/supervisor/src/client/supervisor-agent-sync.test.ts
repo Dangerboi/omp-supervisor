@@ -347,3 +347,20 @@ test("a running install does not answer for a gap it cannot close", async () => 
   await spawn(h);
   expect(ui.asked.map(q => q.options)).toEqual([["Cancel", "Install it on box", "Start anyway"], ["Cancel", "Start anyway"]]);
 });
+
+// omp's own dialog: when the time is up it says so and then returns the option the cursor is on.
+const timesOut = option => (_title, _options, settings) => { settings.onTimeout(); return Promise.resolve(option); };
+
+test("a question that timed out is no answer, whatever the cursor was on", async () => {
+  for (const option of ["Cancel", "Install it on box", "Start anyway"]) {
+    const launches = [], h = await harness(lackingHub(launches), { context: { ui: { notify() {}, setWidget() {}, select: timesOut(option) } } });
+    for (const _ of [1, 2]) expect((await spawn(h)).content[0].text).toContain("did not answer, so nothing was started");
+    expect(launches.map(args => args.sync)).toEqual([{}, {}]);
+  }
+  for (const option of ["Retry", "Skip for this session"]) {
+    const h = await harness(downHub(() => [box]), { context: { ui: { notify() {}, setWidget() {}, select: timesOut(option) } } });
+    await spawn(h);
+    await settled();
+    expect(h.sent("hosts")).toEqual([]);
+  }
+});

@@ -931,11 +931,18 @@ const hostName = host => `${host.machine}${Array.isArray(host.via) && host.via.l
 // A subagent, a Supervisor job's session and a session without a user never ask: the hub skips the host for them.
 const attended = ctx => Boolean(ctx?.hasUI) && ctx.agent?.kind !== "sub" && !process.env.OMP_SUPERVISOR_CHILD && typeof ctx.ui?.select === "function";
 
+// omp answers a question that timed out with the option the cursor is on, which nobody chose.
+async function askUser(ctx, title, options, signal) {
+    let timedOut = false;
+    const choice = await ctx.ui.select(title, options, { timeout: HOST_QUESTION_TIMEOUT_MS, onTimeout: () => { timedOut = true; }, ...(signal ? { signal } : {}) });
+    return timedOut || signal?.aborted ? undefined : choice;
+}
+
 function createHostQuestions(pi) {
     const asked = new Set();
     let queue = Promise.resolve();
     const ask = async (ctx, sessionId, host, jobId) => {
-        const choice = await ctx.ui.select(`${hostName(host)} is not answering. What now?`, [HOST_RETRY, HOST_SKIP], { timeout: HOST_QUESTION_TIMEOUT_MS });
+        const choice = await askUser(ctx, `${hostName(host)} is not answering. What now?`, [HOST_RETRY, HOST_SKIP]);
         if (choice !== HOST_RETRY && choice !== HOST_SKIP) return;
         const res = await callSupervisorTool(resolveEndpoint(), "hosts", { action: choice === HOST_SKIP ? "skip" : "retry", machine: host.machine, caller_root_session_id: sessionId, job_id: jobId });
         if (!res.ok) ctx.ui.notify?.(`The Supervisor did not take the answer about ${host.machine}: ${res.error}`, "warning");
@@ -992,11 +999,10 @@ function createNeedQuestions() {
                 const install = `Install ${programs.length > 1 ? "them" : "it"} on ${lacks.machine}`;
                 const closing = new AbortController();
                 question = { waiting: 0, closing };
-                question.answer = Promise.resolve(ctx.ui.select(`${lacks.machine} has no ${gap(lacks)}, which this repository needs. What now?`,
+                question.answer = askUser(ctx, `${lacks.machine} has no ${gap(lacks)}, which this repository needs. What now?`,
                     // The first is preselected: a stray Enter must neither install nor start anything.
-                    [NEED_CANCEL, ...(other.length === 0 ? [install] : []), NEED_ANYWAY], { timeout: HOST_QUESTION_TIMEOUT_MS, signal: closing.signal },
-                )).then(choice => {
-                    if (closing.signal.aborted) return "";
+                    [NEED_CANCEL, ...(other.length === 0 ? [install] : []), NEED_ANYWAY], closing.signal,
+                ).then(choice => {
                     if (choice === NEED_ANYWAY) accepted.add(key);
                     return choice === install ? "install" : choice === NEED_ANYWAY ? "anyway" : choice === NEED_CANCEL ? "no" : "";
                 }, () => "").finally(() => open.get(key) === question && open.delete(key));
