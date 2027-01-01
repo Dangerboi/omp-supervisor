@@ -64,7 +64,7 @@ Nothing of your repo was sent and no job was started, unless the entry says othe
   - `the launcher on "<name>" is too old for sync`: see the entry above.
 - **`needs an SSH omp host, and machines.json has none`**: add one with `/supervisor target add`.
 - **`machine "auto" chooses the host of a synced job`**: add `sync`, or name a machine.
-- **`<host> lacks what this repository needs`**: the named host has none of the listed programs on its `PATH`, or is another system or without that tag. Install the program there, name another machine, or, once the user agreed, launch with `sync.allow_missing: true`.
+- **`<host> lacks what this repository needs`**: the named host lacks each listed item: a program on its `PATH`, a tag, or the operating system. Install the program there, name another machine, or, once the user agreed, launch with `sync.allow_missing: true`.
 - **`the name "auto" is reserved`** (the row's `error` in `remote` op `machines`): rename that entry in `machines.json`.
 - **`limits, group and tags are read for SSH omp hosts only`**: remove them from the named backend's entry.
 

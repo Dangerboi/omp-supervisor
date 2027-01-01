@@ -1,13 +1,18 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+
+	"github.com/mark3labs/mcp-go/mcp"
 )
 
-// lacksNeeds refuses a launch on a host the caller named. Programs can be installed there; Other are operating systems and
-// tags that cannot be a program's name.
+// lacksNeeds refuses a launch on a host the caller named. Programs can be installed there; Other are operating systems,
+// tags, and names no program has.
 type lacksNeeds struct {
 	Machine  string   `json:"machine"`
 	Programs []string `json:"programs,omitempty"`
@@ -36,23 +41,42 @@ func (l *preparedLaunch) checkNeeds(spec jobSpec, remote *remoteMachine, config 
 	if err != nil {
 		return err
 	}
-	host := hostCandidate{Machine: spec.Machine, Platform: canonicalPlatform(l.hello.Platform), Tags: tags}
-	lacking := slices.DeleteFunc(needs, host.meets)
-	isProgram := func(need string) bool { return !slices.Contains(osNeeds, need) && toolName.MatchString(need) }
-	var programs []string
-	for _, need := range lacking {
-		if isProgram(need) {
-			programs = append(programs, need)
+	machines, err := loadRemoteMachines()
+	if err != nil {
+		return err
+	}
+	// A need looks the same whether it is a tag or a program: what some host is tagged with is not for installing.
+	known := map[string]bool{}
+	for alias, machine := range machines {
+		others, err := parseTags(machine.Tags, alias)
+		if err != nil {
+			continue
+		}
+		for _, tag := range others {
+			known[tag] = true
 		}
 	}
-	if len(programs) > 0 {
-		hello, err := probeHost(l.ctx, spec.Machine, remote, programs...)
+	host := hostCandidate{Machine: spec.Machine, Platform: canonicalPlatform(l.hello.Platform), Tags: tags}
+	lacking := slices.DeleteFunc(needs, host.meets)
+	isProgram := func(need string) bool {
+		return !slices.Contains(osNeeds, need) && !known[need] && toolName.MatchString(need)
+	}
+	var asked []string
+	for _, need := range lacking {
+		// A tag of another host may be a program here all the same.
+		if !slices.Contains(osNeeds, need) && toolName.MatchString(need) {
+			asked = append(asked, need)
+		}
+	}
+	// The launcher looks up at most 64 at once.
+	for some := range slices.Chunk(asked, 64) {
+		hello, err := probeHost(l.ctx, spec.Machine, remote, some...)
 		if err != nil {
 			return err
 		}
-		host.Tools = hello.Tools
-		lacking = slices.DeleteFunc(lacking, host.meets)
+		host.Tools = append(host.Tools, hello.Tools...)
 	}
+	lacking = slices.DeleteFunc(lacking, host.meets)
 	if len(lacking) == 0 {
 		return nil
 	}
@@ -60,9 +84,25 @@ func (l *preparedLaunch) checkNeeds(spec jobSpec, remote *remoteMachine, config 
 	for _, need := range lacking {
 		if isProgram(need) {
 			refusal.Programs = append(refusal.Programs, need)
-		} else {
-			refusal.Other = append(refusal.Other, need)
+			continue
 		}
+		// Free text of a committed file, for a dialog and a model to read.
+		if !toolName.MatchString(need) {
+			if runes := []rune(need); len(runes) > 64 {
+				need = string(runes[:64]) + "…"
+			}
+			need = strconv.Quote(need)
+		}
+		refusal.Other = append(refusal.Other, need)
+	}
+	return refusal
+}
+
+// runRefusal tells the plugin what a named host lacks, so that it can ask its user.
+func runRefusal(ctx context.Context, err error) *mcp.CallToolResult {
+	refusal := toolError(ctx, err)
+	if lacks := (*lacksNeeds)(nil); errors.As(err, &lacks) {
+		refusal.StructuredContent = map[string]any{"lacks": lacks}
 	}
 	return refusal
 }

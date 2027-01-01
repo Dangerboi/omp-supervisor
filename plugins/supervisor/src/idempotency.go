@@ -368,6 +368,8 @@ func canonicalSync(raw any) any {
 		return raw
 	}
 	out := maps.Clone(options)
+	// The user's yes to a gap the first try met does not make the launch another one.
+	delete(out, "allow_missing")
 	for key, standard := range map[string]any{"from": "working", "land": "auto", "allow_large": false, "agent": nil} {
 		if value, set := out[key]; set && value == standard {
 			delete(out, key)

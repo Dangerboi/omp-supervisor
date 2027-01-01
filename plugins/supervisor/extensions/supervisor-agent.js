@@ -975,24 +975,43 @@ const INSTALL_MAX_COST = "1";
 function createNeedQuestions() {
     const open = new Map();
     const accepted = new Set();
+    const gap = lacks => [...lacks.programs ?? [], ...lacks.other ?? []].map(need => oneLine(need, 80)).join(", ");
     return {
-        /** "install", "anyway" or "" for neither. Spawns that meet the same gap at once share one question. */
-        ask(ctx, sessionId, lacks) {
+        gap,
+        /**
+         * "install", "anyway", "no" or "" when nobody answered. Spawns that meet the same gap at once share one question,
+         * which closes once all of them were aborted.
+         */
+        ask(ctx, sessionId, lacks, signal) {
             const programs = lacks.programs ?? [], other = lacks.other ?? [];
             const key = JSON.stringify([sessionId, lacks.machine, programs, other]);
             if (accepted.has(key)) return Promise.resolve("anyway");
-            if (!attended(ctx)) return Promise.resolve("");
-            const many = programs.length + other.length > 1;
-            const install = `Install ${many ? "them" : "it"} on ${lacks.machine}`;
-            const question = open.get(key) ?? Promise.resolve(ctx.ui.select(
-                `${lacks.machine} has no ${[...programs, ...other].join(", ")}, which this repository needs. What now?`,
-                [...(other.length === 0 ? [install] : []), NEED_ANYWAY, NEED_CANCEL], { timeout: HOST_QUESTION_TIMEOUT_MS },
-            )).then(choice => {
-                if (choice === NEED_ANYWAY) accepted.add(key);
-                return choice === install ? "install" : choice === NEED_ANYWAY ? "anyway" : "";
-            }, () => "").finally(() => open.delete(key));
-            open.set(key, question);
-            return question;
+            if (!attended(ctx) || signal?.aborted) return Promise.resolve("");
+            let question = open.get(key);
+            if (!question) {
+                const install = `Install ${programs.length > 1 ? "them" : "it"} on ${lacks.machine}`;
+                const closing = new AbortController();
+                question = { waiting: 0, closing };
+                question.answer = Promise.resolve(ctx.ui.select(`${lacks.machine} has no ${gap(lacks)}, which this repository needs. What now?`,
+                    [...(other.length === 0 ? [install] : []), NEED_ANYWAY, NEED_CANCEL], { timeout: HOST_QUESTION_TIMEOUT_MS, signal: closing.signal },
+                )).then(choice => {
+                    if (closing.signal.aborted) return "";
+                    if (choice === NEED_ANYWAY) accepted.add(key);
+                    return choice === install ? "install" : choice === NEED_ANYWAY ? "anyway" : choice === NEED_CANCEL ? "no" : "";
+                }, () => "").finally(() => open.get(key) === question && open.delete(key));
+                open.set(key, question);
+            }
+            question.waiting++;
+            const { promise, resolve } = Promise.withResolvers();
+            const aborted = () => {
+                if (--question.waiting === 0) {
+                    if (open.get(key) === question) open.delete(key);
+                    question.closing.abort();
+                }
+                resolve("");
+            };
+            signal?.addEventListener("abort", aborted, { once: true });
+            return Promise.race([question.answer, promise]).finally(() => signal?.removeEventListener("abort", aborted));
         },
     };
 }
@@ -2023,34 +2042,44 @@ function createRemoteTool(pi, tracker, identity, hostQuestions, askedTasks) {
     };
 
     const needQuestions = createNeedQuestions();
-    // The installations this session started, by host and programs: spawns that meet one gap at once share one.
+    // The installations this session started, by host and programs: spawns that meet one gap share one.
     const installs = new Map();
-    const startInstall = async ({ machine, programs }, { ctx, toolCallId, parentSessionId, params, signal }) => {
+    const installKey = (sessionId, lacks) => JSON.stringify([sessionId, lacks.machine, lacks.programs]);
+    const installRuns = (sessionId, lacks) => {
+        const run = installs.get(installKey(sessionId, lacks));
+        return Boolean(run) && !run.over && (!run.jobId || tracker.owns(run.jobId));
+    };
+    // Without the signal of the call that began it: others wait for it too.
+    const startInstall = async ({ machine, programs }, { ctx, toolCallId, parentSessionId, params }) => {
         const name = "InstallTools", task = installTask(machine, programs);
         const res = await callSupervisorTool(resolveEndpoint(), "run", Object.fromEntries([
             ...Object.entries(launchArgs(ctx, toolCallId, parentSessionId, { prompt: task, title: name, machine, maxTime: INSTALL_MAX_TIME })),
             ["model", params.model], ["thinking", params.thinking], ["fallback", params.fallback], ["max_cost", INSTALL_MAX_COST],
-        ].filter(([, value]) => value !== undefined)), { signal, timeoutMs: 60000 });
+        ].filter(([, value]) => value !== undefined)), { timeoutMs: 60000 });
         const receipt = res.ok ? parseRecord(res.text) : undefined;
-        if (!String(receipt?.job_id || "").startsWith("sub_")) return { error: res.ok ? res.text : res.error };
+        if (!String(receipt?.job_id || "").startsWith("sub_")) {
+            return { error: res.ok ? res.text : res.error, unanswered: !res.ok && res.error.endsWith("timed out") };
+        }
         return tracker.adopt({ jobId: receipt.job_id, name, machine: receipt.machine || machine, model: receipt.model_resolved || receipt.model || params.model, thinking: receipt.thinking || params.thinking, startedAt: Date.now(), task }, ctx);
     };
     const installPrograms = async (lacks, launch) => {
-        const key = JSON.stringify([launch.parentSessionId, lacks.machine, lacks.programs]);
+        const key = installKey(launch.parentSessionId, lacks);
         const list = lacks.programs.join(", ");
-        const running = installs.get(key);
-        if (!running || running.over || running.jobId && !tracker.owns(running.jobId)) {
-            const entry = {};
-            entry.started = startInstall(lacks, launch).then(job => {
-                entry.jobId = job.jobId;
-                entry.over = Boolean(job.error);
+        if (!installRuns(launch.parentSessionId, lacks)) {
+            const run = {};
+            run.started = startInstall(lacks, launch).then(job => {
+                run.jobId = job.jobId;
+                run.over = Boolean(job.error);
                 return job;
             });
-            installs.set(key, entry);
+            installs.set(key, run);
         }
         const job = await installs.get(key).started;
         const details = { op: "spawn", installing: lacks.programs, ...(job.error ? {} : { jobId: job.jobId }) };
-        if (job.error) return { isError: true, content: [{ type: "text", text: `The user agreed to install ${list} on ${lacks.machine}, but that job did not start: ${job.error}. Nothing was started.` }], details };
+        if (job.error) {
+            const state = job.unanswered ? "The hub goes on without this call, so it may still start: find it with op jobs before you try again." : "Nothing was started.";
+            return { isError: true, content: [{ type: "text", text: `The user agreed to install ${list} on ${lacks.machine}, but that job gave no receipt: ${job.error}. ${state}` }], details };
+        }
         return { content: [{ type: "text", text: `${lacks.machine} has no ${list}, which this repository needs. The user agreed to install it, which ${job.name} does now (${job.jobId}, at most ${INSTALL_MAX_TIME} and ${INSTALL_MAX_COST} USD). Its result arrives on its own. Nothing else was started: spawn the job again once the installation has ended. If a program is still missing then, the user is asked again.` }], details };
     };
     return {
@@ -2135,13 +2164,15 @@ function createRemoteTool(pi, tracker, identity, hostQuestions, askedTasks) {
                 let res = await launchJob();
                 const lacks = res.ok ? undefined : res.details?.lacks;
                 if (lacks) {
-                    const answer = await needQuestions.ask(ctx, parentSessionId, lacks);
+                    const answer = installRuns(parentSessionId, lacks) ? "install" : await needQuestions.ask(ctx, parentSessionId, lacks, signal);
                     if (signal?.aborted) return fail("Nothing was started: the call was aborted.", { op });
-                    if (answer === "install") return installPrograms(lacks, { ctx, toolCallId, parentSessionId, params, signal });
+                    if (answer === "install") return installPrograms(lacks, { ctx, toolCallId, parentSessionId, params });
                     if (answer === "anyway") {
                         args.sync = { ...args.sync, allow_missing: true };
                         res = await launchJob();
-                    } else if (attended(ctx)) return fail(`${lacks.machine} has no ${[...lacks.programs ?? [], ...lacks.other ?? []].join(", ")}, which this repository needs. The user was asked and chose neither to install it nor to start without it, so nothing was started.`, { op });
+                    } else if (attended(ctx)) {
+                        return fail(`${lacks.machine} has no ${needQuestions.gap(lacks)}, which this repository needs. ${answer === "no" ? "The user was asked and wants it neither installed nor left out" : "The user was asked and did not answer"}, so nothing was started.`, { op });
+                    }
                 }
                 if (!res.ok) {
                     const unanswered = sync && (res.error === "aborted" || res.error.endsWith("timed out")) ? "The hub goes on without this call, so the job may still start: find it with op jobs before spawning again. " : "";

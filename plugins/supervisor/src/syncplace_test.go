@@ -376,8 +376,25 @@ func TestNamedHostThatLacksANeedStartsNothing(t *testing.T) {
 			t.Errorf("%s %v: refused %v, %s, %v", c.config, c.sync, refused, lacks, out)
 		}
 	}
+	// A tag of another host is nothing to install, and free text of the repository stays one quoted line.
+	e.addHost("tagged", map[string]any{"tags": []string{"rack-a"}})
+	if _, _, lacks := named(`{"needs":["rack-a","yes\nno"]}`, map[string]any{}); lacks != `{"lacks":{"machine":"`+e.host.Alias+`","other":["rack-a","\"yes\\nno\""]}}` {
+		t.Errorf("lacks %s", lacks)
+	}
 	if now := jobs(); now != before {
 		t.Fatalf("%d jobs were kept", now-before)
+	}
+	// The user's yes goes out under the same key, which then answers the first try.
+	args := e.args("[hold]")
+	args["idempotency_key"], args["sync"] = "same", map[string]any{"needs": []any{"zz-none"}}
+	if res, _ := callTool(t, handleRun, args); !res.IsError || res.StructuredContent == nil {
+		t.Fatal("a launch with a key does not say what the host lacks")
+	}
+	args["sync"] = map[string]any{"needs": []any{"zz-none"}, "allow_missing": true}
+	_, agreed := callTool(t, handleRun, args)
+	args["sync"] = map[string]any{"needs": []any{"zz-none"}}
+	if _, again := callTool(t, handleRun, args); agreed["job_id"] == nil || again["job_id"] != agreed["job_id"] {
+		t.Errorf("agreed %v, again %v", agreed, again)
 	}
 	for _, c := range []struct {
 		config string
@@ -665,9 +682,6 @@ func TestPlacementRefusals(t *testing.T) {
 	refuse(with("continue", true), "a session stays on its host")
 	refuse(with("session_id", "abc"), "a session stays on its host")
 	refuse(with("sync", map[string]any{"needs": "gpu"}), "sync.needs must be a list")
-	named := e.args("x")
-	named["sync"] = map[string]any{"needs": []any{"gpu"}}
-	refuse(named, `only works with machine "auto"`)
 
 	e.private["groups"] = map[string]any{"rack": map[string]any{}}
 	e.save()

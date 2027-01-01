@@ -266,7 +266,7 @@ func TestFailedProposalIsRememberedUntilSomethingChanges(t *testing.T) {
 		t.Fatalf("after a restart, %d proposals", len(proposalJobs()))
 	}
 
-	e.configure(map[string]any{"needs": []string{"node"}, "check": nil})
+	e.configure(map[string]any{"max_new_mb": 60, "check": nil})
 	e.unverified("[write four.txt]")
 	changed := e.proposed(2)
 	e.decided(changed, proposalFailed)

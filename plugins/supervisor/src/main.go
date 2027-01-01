@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -1261,7 +1260,7 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithArray("tools", mcp.Description("Allowlist of omp tool names the job may use (omp --tools); the access policy may cap it further, and an omitted list then becomes the cap"), mcp.WithStringItems()),
 		mcp.WithString("max_cost", mcp.Description("USD budget for the job (omp --max-cost); omp hosts only")),
 		mcp.WithObject("sync",
-			mcp.Description("SSH hosts only: run the job in its own checkout, made from a snapshot of the git repository at cwd on the Supervisor host (uncommitted and untracked files included, ignored ones not). The result comes back to that repository as the branch supervisor/<job_id>; taking the snapshot does not change the caller's branch, index or files. from: \"working\" (default) or \"commit\" (HEAD only). land: \"auto\" (default) puts the work of a job that ends done onto the branch it started from as one commit, after a clean merge and the check command of the repo config, without touching uncommitted work; \"branch\" leaves it on supervisor/<job_id> only; \"apply\" writes its change into the folder at cwd as uncommitted edits, with no commit, hook or check, and leaves the work on its branch when that would not merge. attached and slot are runtime-owned; do not set them. agent: the definition of a task agent {name, system_prompt, tools, model, thinking, spawns, source, omp_version}: its prompt is appended to the host omp's, its tools are narrowed by tools and policy, and model and thinking of this call win over its own. The new files are scanned for secrets and measured before anything is sent; allow_large: true passes the size limit, only after the user agreed."),
+			mcp.Description("SSH hosts only: run the job in its own checkout, made from a snapshot of the git repository at cwd on the Supervisor host (uncommitted and untracked files included, ignored ones not). The result comes back to that repository as the branch supervisor/<job_id>; taking the snapshot does not change the caller's branch, index or files. from: \"working\" (default) or \"commit\" (HEAD only). land: \"auto\" (default) puts the work of a job that ends done onto the branch it started from as one commit, after a clean merge and the check command of the repo config, without touching uncommitted work; \"branch\" leaves it on supervisor/<job_id> only; \"apply\" writes its change into the folder at cwd as uncommitted edits, with no commit, hook or check, and leaves the work on its branch when that would not merge. attached and slot are runtime-owned; do not set them. agent: the definition of a task agent {name, system_prompt, tools, model, thinking, spawns, source, omp_version}: its prompt is appended to the host omp's, its tools are narrowed by tools and policy, and model and thinking of this call win over its own. The new files are scanned for secrets and measured before anything is sent; allow_large: true passes the size limit, only after the user agreed. needs: tags, operating systems or programs the host must have besides the repo's needs; a named machine that lacks one is refused, and allow_missing: true starts there anyway, only after the user agreed."),
 			mcp.Properties(map[string]any{"from": map[string]any{"type": "string", "enum": []string{"working", "commit"}}, "land": map[string]any{"type": "string", "enum": []string{"auto", "branch", "apply"}}, "attached": map[string]any{"type": "boolean"}, "slot": map[string]any{"type": "string"}, "allow_large": map[string]any{"type": "boolean"}, "needs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "allow_missing": map[string]any{"type": "boolean"}, "agent": map[string]any{"type": "object"}}),
 			func(schema map[string]any) { schema["additionalProperties"] = false },
 		),
@@ -2309,7 +2308,7 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		}()
 		job, err := launchRun(spec, getStringArg(args, "resume_job_id", ""))
 		if err != nil {
-			return toolError(ctx, err), nil
+			return runRefusal(ctx, err), nil
 		}
 		reserved = false
 		if globalIdempotency.finish(idempotencyRun, spec.IdempotencyScope, idempotencyKey, job.ID) {
@@ -2321,12 +2320,7 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 	}
 	job, err := launchRun(spec, getStringArg(args, "resume_job_id", ""))
 	if err != nil {
-		refusal := toolError(ctx, err)
-		// The plugin asks its user by this.
-		if lacks := (*lacksNeeds)(nil); errors.As(err, &lacks) {
-			refusal.StructuredContent = map[string]any{"lacks": lacks}
-		}
-		return refusal, nil
+		return runRefusal(ctx, err), nil
 	}
 	return runReceipt(ctx, job, false)
 }

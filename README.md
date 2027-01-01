@@ -324,7 +324,7 @@ To change the limits, add to a host's entry in `machines.json`:
 }
 ```
 
-A mistake in these settings refuses launches with `auto` only. `remote` op `machines` shows a `placement` row per machine once any of them is set or `auto` has been used: agents in use, the limit, the group, the tags, why it is full, and the latest load while the hub is measuring.
+A mistake in these settings refuses launches with `auto`, and one in a host's own `tags` also launches that name the host and have `needs`. `remote` op `machines` shows a `placement` row per machine once any of them is set or `auto` has been used: agents in use, the limit, the group, the tags, why it is full, and the latest load while the hub is measuring.
 
 #### When a host lacks a program
 
@@ -332,11 +332,11 @@ A synced job on a named `machine` that lacks one of the `needs` is refused befor
 
 In a session with a user, the plugin asks instead:
 
-- **Install:** a plain job (`InstallTools`, at most 20 minutes and 1 USD) installs the programs on that host with the spawn's model, and its result says how it went. The spawn itself starts nothing: spawn the job again afterwards. What needs administrator rights is left to you, with the command to run. This choice is missing when an operating system or something that cannot be a program is among the gaps.
+- **Install:** a plain job (`InstallTools`, at most 20 minutes and 1 USD) installs the programs on that host with the spawn's model, and its result says how it went. The spawn itself starts nothing: spawn the job again afterwards. What needs administrator rights is left to you, with the command to run. While it runs, the same gap is not asked about again. This choice is missing when an operating system, a tag of any host in `machines.json`, or a name no program can have is among the gaps.
 - **Start anyway:** the job starts, and this session does not ask about the same gap again.
 - **Cancel,** or no answer within 10 minutes: nothing starts.
 
-Subagents and sessions without a user get the refusal. With `machine: "auto"` and for moved subagents, a host that lacks a need is left out, and nobody is asked. A continued job goes on where it was.
+Subagents and sessions without a user get the refusal. So does a job that waited for a host that was down: it ends as an error once the host answers without the program. With `machine: "auto"` and for moved subagents, a host that lacks a need is left out, and nobody is asked; those lookups are kept for 10 minutes, also after an installation. A continued job goes on where it was.
 
 #### Subagents on other hosts
 

@@ -263,6 +263,9 @@ test("a host that lacks a program is asked about, and only a yes installs it the
     expect(res.details).toMatchObject({ installing: ["rg"], jobId: "sub_install" });
     expect(res.content[0].text).toContain("spawn the job again once the installation has ended");
   }
+  // While it is being installed there is nothing to ask.
+  expect((await spawn(h)).details.jobId).toBe("sub_install");
+  expect([ui.asked.length, launches.filter(args => !args.sync).length]).toEqual([1, 1]);
 });
 
 test("starting anyway sends the same launch once more and is not asked about again", async () => {
@@ -281,7 +284,7 @@ test("without a yes, or without a user, nothing starts on a host that lacks a ne
     const launches = [], h = await harness(lackingHub(launches), { context: dialogs(async () => answer).context });
     const res = await spawn(h);
     expect(res.isError).toBe(true);
-    expect(res.content[0].text).toContain("nothing was started");
+    expect(res.content[0].text).toContain(answer ? "wants it neither installed nor left out, so nothing was started" : "did not answer, so nothing was started");
     expect(launches).toHaveLength(1);
   }
   const launches = [], ui = dialogs(async () => "Start anyway");
@@ -295,4 +298,26 @@ test("a missing system or tag is no program to install", async () => {
   const h = await harness(lackingHub([], { machine: "box", programs: ["rg"], other: ["linux"] }), { context: ui.context });
   await spawn(h);
   expect(ui.asked.map(q => [q.title, q.options])).toEqual([["box has no rg, linux, which this repository needs. What now?", ["Start anyway", "Cancel"]]]);
+});
+
+test("an abort ends the wait for the answer, and the question closes with the last spawn that waits for it", async () => {
+  const launches = [], asked = [];
+  const select = (_title, _options, settings) => new Promise(done => {
+    asked.push(settings.signal);
+    settings.signal.addEventListener("abort", () => done("Start anyway"));
+  });
+  const h = await harness(lackingHub(launches), { context: { ui: { notify() {}, setWidget() {}, select } } });
+  const calls = [new AbortController(), new AbortController()];
+  const runs = calls.map(call => h.run({ op: "spawn", message: "task", sync: true }, call.signal));
+  await settled();
+  calls[0].abort();
+  expect((await runs[0]).content[0].text).toContain("the call was aborted");
+  expect(asked.map(signal => signal.aborted)).toEqual([false]);
+  calls[1].abort();
+  await runs[1];
+  expect(asked.map(signal => signal.aborted)).toEqual([true]);
+  // What closed the question is no consent.
+  void h.run({ op: "spawn", message: "task", sync: true });
+  await settled();
+  expect([asked.length, launches.every(args => !args.sync?.allow_missing)]).toEqual([2, true]);
 });
