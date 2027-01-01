@@ -619,7 +619,7 @@ async function callSupervisorTool(endpoint, name, args, { signal, timeoutMs = 30
     if (!payload || typeof payload !== "object") return { ok: false, error: "empty MCP response" };
     if (payload.error) return { ok: false, error: typeof payload.error.message === "string" ? payload.error.message : "MCP error" };
     const result = payload.result;
-    if (result?.isError) return { ok: false, error: mcpResultText(result).trim() || `${name} rejected`, details: result.structuredContent };
+    if (result?.isError) return { ok: false, error: mcpResultText(result).trim() || `${name} rejected`, refused: true, details: result.structuredContent };
     return { ok: true, result, text: mcpResultText(result) };
 }
 
@@ -2047,7 +2047,8 @@ function createRemoteTool(pi, tracker, identity, hostQuestions, askedTasks) {
     const installKey = (sessionId, lacks) => JSON.stringify([sessionId, lacks.machine, lacks.programs]);
     const installRuns = (sessionId, lacks) => {
         const run = installs.get(installKey(sessionId, lacks));
-        return Boolean(run) && !run.over && (!run.jobId || tracker.owns(run.jobId));
+        // An installation brings no tag and no operating system.
+        return !lacks.other?.length && Boolean(run) && !run.over && (!run.jobId || tracker.owns(run.jobId));
     };
     // Without the signal of the call that began it: others wait for it too.
     const startInstall = async ({ machine, programs }, { ctx, toolCallId, parentSessionId, params }) => {
@@ -2058,7 +2059,7 @@ function createRemoteTool(pi, tracker, identity, hostQuestions, askedTasks) {
         ].filter(([, value]) => value !== undefined)), { timeoutMs: 60000 });
         const receipt = res.ok ? parseRecord(res.text) : undefined;
         if (!String(receipt?.job_id || "").startsWith("sub_")) {
-            return { error: res.ok ? res.text : res.error, unanswered: !res.ok && res.error.endsWith("timed out") };
+            return { error: res.ok ? res.text : res.error, refused: res.refused === true };
         }
         return tracker.adopt({ jobId: receipt.job_id, name, machine: receipt.machine || machine, model: receipt.model_resolved || receipt.model || params.model, thinking: receipt.thinking || params.thinking, startedAt: Date.now(), task }, ctx);
     };
@@ -2067,18 +2068,22 @@ function createRemoteTool(pi, tracker, identity, hostQuestions, askedTasks) {
         const list = lacks.programs.join(", ");
         if (!installRuns(launch.parentSessionId, lacks)) {
             const run = {};
-            run.started = startInstall(lacks, launch).then(job => {
+            run.started = startInstall(lacks, launch).catch(error => ({ error: String(error?.message ?? error) })).then(job => {
                 run.jobId = job.jobId;
                 run.over = Boolean(job.error);
                 return job;
             });
             installs.set(key, run);
         }
-        const job = await installs.get(key).started;
+        const mayStart = "It may still start: find it with op jobs before you try again.";
+        const { promise, resolve } = Promise.withResolvers();
+        const aborted = () => resolve({ error: "the call was aborted" });
+        launch.signal?.addEventListener("abort", aborted, { once: true });
+        const job = await Promise.race([installs.get(key).started, promise]);
+        launch.signal?.removeEventListener("abort", aborted);
         const details = { op: "spawn", installing: lacks.programs, ...(job.error ? {} : { jobId: job.jobId }) };
         if (job.error) {
-            const state = job.unanswered ? "The hub goes on without this call, so it may still start: find it with op jobs before you try again." : "Nothing was started.";
-            return { isError: true, content: [{ type: "text", text: `The user agreed to install ${list} on ${lacks.machine}, but that job gave no receipt: ${job.error}. ${state}` }], details };
+            return { isError: true, content: [{ type: "text", text: `The user agreed to install ${list} on ${lacks.machine}, but that job gave no receipt: ${job.error}. ${job.refused ? "Nothing was started." : mayStart}` }], details };
         }
         return { content: [{ type: "text", text: `${lacks.machine} has no ${list}, which this repository needs. The user agreed to install it, which ${job.name} does now (${job.jobId}, at most ${INSTALL_MAX_TIME} and ${INSTALL_MAX_COST} USD). Its result arrives on its own. Nothing else was started: spawn the job again once the installation has ended. If a program is still missing then, the user is asked again.` }], details };
     };
@@ -2166,7 +2171,7 @@ function createRemoteTool(pi, tracker, identity, hostQuestions, askedTasks) {
                 if (lacks) {
                     const answer = installRuns(parentSessionId, lacks) ? "install" : await needQuestions.ask(ctx, parentSessionId, lacks, signal);
                     if (signal?.aborted) return fail("Nothing was started: the call was aborted.", { op });
-                    if (answer === "install") return installPrograms(lacks, { ctx, toolCallId, parentSessionId, params });
+                    if (answer === "install") return installPrograms(lacks, { ctx, toolCallId, parentSessionId, params, signal });
                     if (answer === "anyway") {
                         args.sync = { ...args.sync, allow_missing: true };
                         res = await launchJob();

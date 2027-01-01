@@ -321,3 +321,29 @@ test("an abort ends the wait for the answer, and the question closes with the la
   await settled();
   expect([asked.length, launches.every(args => !args.sync?.allow_missing)]).toEqual([2, true]);
 });
+
+test("an install whose launch stays unanswered holds no aborted spawn, and is not called unstarted", async () => {
+  for (const [reply, said] of [["hang", "may still start"], ["drop", "may still start"], ["refuse", "Nothing was started"]]) {
+    const launches = [], base = lackingHub(launches);
+    const h = await harness((name, args) => name === "run" && !args.sync
+      ? reply === "hang" ? new Promise(() => {}) : reply === "drop" ? Promise.reject(new Error("socket closed")) : toolError("the policy forbids it")
+      : base(name, args), { context: dialogs(async () => "Install it on box").context });
+    const call = new AbortController();
+    const run = h.run({ op: "spawn", message: "task", sync: true }, call.signal);
+    await settled();
+    if (reply === "hang") call.abort();
+    const res = await run;
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toContain(said);
+  }
+});
+
+test("a running install does not answer for a gap it cannot close", async () => {
+  const launches = [], ui = dialogs(async () => "Install it on box");
+  let lacks: object = { machine: "box", programs: ["rg"] };
+  const h = await harness((name, args) => lackingHub(launches, lacks as any)(name, args), { context: ui.context });
+  await spawn(h);
+  lacks = { machine: "box", programs: ["rg"], other: ["gpu"] };
+  await spawn(h);
+  expect(ui.asked.map(q => q.options)).toEqual([["Install it on box", "Start anyway", "Cancel"], ["Start anyway", "Cancel"]]);
+});
