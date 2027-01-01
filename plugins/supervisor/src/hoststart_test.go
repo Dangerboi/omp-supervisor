@@ -258,12 +258,44 @@ func TestAutoGoesOnToTheNextHostThatIsOff(t *testing.T) {
 	if refused || receipt["machine"] != "z-good" || runs() != 1 {
 		t.Fatalf("%d runs, %v", runs(), receipt)
 	}
+	if listed := receipt["placement"].(map[string]any)["left_out"].([]any); len(listed) != 2 {
+		t.Fatalf("left out: %v", listed)
+	}
 	_, left := leftOutOf(t, receipt)
 	if !strings.Contains(left["a-dead"], "Its start command failed (exit status 7)") || !strings.Contains(left[e.host.Alias], "too little disk space") {
 		t.Fatalf("left out: %v", left)
 	}
-	if result := e.final(e.job(receipt)); result["status"] != "done" {
+	result := e.final(e.job(receipt))
+	if warnings, _ := json.Marshal(syncOf(t, result)["warnings"]); result["status"] != "done" || !strings.Contains(string(warnings), "z-good did not answer, so its start command was run") {
 		t.Fatalf("result: %v", result)
+	}
+}
+
+func TestAfterAStartAutoTakesNoHostItTurnedDownBefore(t *testing.T) {
+	e := newHoldEnv(t)
+	fastHostStart(t)
+	gate := filepath.Join(e.bin, "gate")
+	runs := e.startCommand("while [ ! -e "+shellQuote(gate)+" ]; do sleep 0.02; done; exit 1", nil)
+	e.addHost("plain", map[string]any{"limits": map[string]any{"agents": 1}})
+	args := e.args("[hold]")
+	args["machine"] = "plain"
+	_, receipt := callTool(t, handleRun, args)
+	busy := e.job(receipt)
+	e.down()
+	done := make(chan map[string]any, 1)
+	go func() {
+		_, out := e.ask("auto", "", "", "x", nil)
+		done <- out
+	}()
+	e.until("the start", func() bool { return runs() == 1 })
+	callTool(t, handleCancel, map[string]any{"job_id": busy.ID})
+	e.final(busy)
+	if err := os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	text, _ := (<-done)["__error_text"].(string)
+	if !strings.Contains(text, "plain: full: agent limit reached (1 of 1 in use)") || !strings.Contains(text, "Its start command failed (exit status 1)") {
+		t.Fatalf("auto: %q", text)
 	}
 }
 
@@ -287,12 +319,12 @@ func TestAutoNeitherAsksAboutNorSkipsAHostItWouldStart(t *testing.T) {
 func TestAutoDoesNotSkipAHostThatIsStillBeingStarted(t *testing.T) {
 	e := newHoldEnv(t)
 	fastHostStart(t)
-	hostStartLimit = 2 * time.Second
+	hostStartLimit = 4 * time.Second
 	gate := filepath.Join(e.bin, "gate")
 	e.startCommand("while [ ! -e "+shellQuote(gate)+" ]; do sleep 0.02; done; "+e.brings(), nil)
 	e.addHost("a-dead", nil)
 	e.write(filepath.Join(e.bin, "a-dead"), "echo 'a-dead: refused' >&2\nexit 255\n")
-	e.write(filepath.Join(e.bin, "slow-fail"), "sleep 1.5\nexit 7\n")
+	e.write(filepath.Join(e.bin, "slow-fail"), "sleep 2\nexit 7\n")
 	e.machines["a-dead"]["start"] = []string{filepath.Join(e.bin, "slow-fail")}
 	e.save()
 	e.down()
@@ -327,6 +359,9 @@ func TestASkipDuringALaunchKeepsItsHostOff(t *testing.T) {
 func TestAStartThatWorkedCountsForAQuestionAskedBefore(t *testing.T) {
 	ended := time.Now()
 	run := &hostStart{of: "box", done: make(chan struct{}), ended: ended}
+	if !run.answersFor("changed", ended) {
+		t.Fatal("a second run beside one that is under way")
+	}
 	close(run.done)
 	if !run.answersFor("box", ended.Add(-time.Minute)) || run.answersFor("box", ended.Add(time.Second)) || run.answersFor("changed", ended.Add(-time.Minute)) {
 		t.Fatal("a start that worked counts for the jobs that asked before it ended, and only for the same entry")

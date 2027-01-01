@@ -37,13 +37,14 @@ type hostStart struct {
 
 // answersFor says that a job that found the host silent at asked needs no run of its own.
 func (r *hostStart) answersFor(of string, asked time.Time) bool {
-	if r.of != of {
-		return false
-	}
 	select {
 	case <-r.done:
 	default:
+		// Never two at once, whatever was changed meanwhile.
 		return true
+	}
+	if r.of != of {
+		return false
 	}
 	if r.failure != "" {
 		return !r.forgotten && time.Since(r.ended) < hostStartAgain
@@ -146,7 +147,7 @@ func (p *placer) forgetStart(alias string) {
 
 const (
 	startNotRun     = "Its start command could not be run; the Supervisor's log says why."
-	startUnfinished = "It is still being started."
+	startUnfinished = "The launch did not wait any longer for its start."
 )
 
 // runHostStart returns "" once the host answers. What the command printed goes to the log only: the reason is shown to
