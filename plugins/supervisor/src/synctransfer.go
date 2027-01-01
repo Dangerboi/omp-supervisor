@@ -42,12 +42,17 @@ func sendCommit(ctx context.Context, target *remoteMachine, root, repoKey, refID
 	}
 	var bundle func(io.Writer) error
 	if needed {
-		// git makes a bundle with the gap in it, and the host could not read its history.
+		// git makes a bundle with the gap in it, and the host could not read its history. A gap behind what the host
+		// has does no harm.
 		commonDir, err := repoCommonDir(ctx, root)
 		if err != nil {
 			return err
 		}
-		if cut, err := shallowHistory(ctx, root, commonDir, commit); err != nil {
+		local, err := localCommits(ctx, root, have)
+		if err != nil {
+			return err
+		}
+		if cut, err := shallowHistory(ctx, root, commonDir, commit, local); err != nil {
 			return err
 		} else if cut {
 			return sendRefused{fmt.Errorf("%s: %w", root, errCutOff)}

@@ -189,9 +189,9 @@ func repoCommonDir(ctx context.Context, cwd string) (string, error) {
 
 var errCutOff = errors.New("its history is cut off, as in a shallow clone, and cannot be copied; run `git fetch --unshallow <remote>` first, with the remote the shortened branch came from")
 
-// shallowHistory says whether the history of commit has a gap. A branch that was fetched with --depth beside it leaves it
+// shallowHistory says whether the history of commit has a gap, leaving out what the commits in without reach. A branch that was fetched with --depth beside it leaves it
 // whole, though git then calls the whole repository shallow.
-func shallowHistory(ctx context.Context, root, commonDir, commit string) (bool, error) {
+func shallowHistory(ctx context.Context, root, commonDir, commit string, without []string) (bool, error) {
 	data, err := os.ReadFile(filepath.Join(commonDir, "shallow"))
 	if errors.Is(err, os.ErrNotExist) || err == nil && len(data) == 0 || commit == "" {
 		return false, nil
@@ -204,11 +204,11 @@ func shallowHistory(ctx context.Context, root, commonDir, commit string) (bool, 
 		cut[id] = true
 	}
 	// A bundle holds the real parents, whatever a replace ref shows.
-	history, err := gitOutput(ctx, root, []string{"GIT_NO_REPLACE_OBJECTS=1"}, "rev-list", commit)
-	if err != nil {
+	var history strings.Builder
+	if err := runGit(ctx, root, []string{"GIT_NO_REPLACE_OBJECTS=1"}, strings.NewReader(commit+"\n"+excludeRevs(without)), &history, "rev-list", "--stdin"); err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(strings.Fields(history), func(id string) bool { return cut[id] }), nil
+	return slices.ContainsFunc(strings.Fields(history.String()), func(id string) bool { return cut[id] }), nil
 }
 
 // The repository is not changed: new objects go to a temporary folder until keep, and no ref is written before it.
@@ -240,7 +240,7 @@ func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (_ *r
 	if snap.Head, err = gitCommit(ctx, snap.Root, "HEAD"); err != nil {
 		return nil, err
 	}
-	if cut, err := shallowHistory(ctx, snap.Root, commonDir, snap.Head); err != nil {
+	if cut, err := shallowHistory(ctx, snap.Root, commonDir, snap.Head, nil); err != nil {
 		return nil, err
 	} else if cut {
 		return nil, fmt.Errorf("cannot sync from %q: %w", cwd, errCutOff)

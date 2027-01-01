@@ -712,7 +712,7 @@ A host only lets the hub that made a checkout touch it. The hub knows itself by 
 - `schedule` and `cron` do not support `sync`, and `schedule` cannot follow a synced job.
 - `sync` cannot be combined with `continue` or `sessionId`.
 - A merge, rebase, cherry-pick, revert or unresolved conflict in your repo refuses the launch, unless you use `from: "commit"`.
-- Bare repositories are refused, and so are shallow clones. A branch fetched with `--depth` beside your own does not matter, unless it is part of your branch's history or you merge it: then sends are refused until that history is whole again.
+- Bare repositories are refused, and so are shallow clones. A branch fetched with `--depth` beside your own does not matter, unless the point where it is cut off is in your branch's history, for example because you merged it. Then launches are refused until that history is whole again, and so are landing checks and repairs that would have to send that part.
 
 For errors and their fixes, see [`TROUBLESHOOTING.md`](plugins/supervisor/src/client/TROUBLESHOOTING.md#synced-jobs).
 

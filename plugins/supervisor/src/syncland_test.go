@@ -129,6 +129,38 @@ func TestAJobDoesNotSendAHistoryCutOffSinceItsLaunch(t *testing.T) {
 	}
 }
 
+func TestACutBehindWhatTheHostHasDoesNotStopALanding(t *testing.T) {
+	e := newLandEnv(t)
+	writeRepoFile(t, e.repo, "old.txt", "old\n")
+	commitAll(t, e.repo, "an old release")
+	// A tag's worth of history, then more on top, all of it on a remote.
+	e.git("branch", "old")
+	writeRepoFile(t, e.repo, "now.txt", "now\n")
+	commitAll(t, e.repo, "now")
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	syncRepoGit(t, e.repo, "clone", "-q", "--bare", e.repo, remote)
+	url := filepath.ToSlash(remote)
+	if !strings.HasPrefix(url, "/") {
+		url = "/" + url
+	}
+	e.configure(map[string]any{"check": "test -e new.txt && git log --oneline > /dev/null"})
+	job := e.heldJob("[write new.txt]")
+	count := e.git("rev-list", "--count", "HEAD")
+	e.git("fetch", "-q", "--depth=1", "file://"+url, "+old:refs/remotes/origin/old")
+	if after := e.git("rev-list", "--count", "HEAD"); after == count {
+		t.Fatalf("the branch's own history was not cut: %s commits", after)
+	}
+	e.release(job)
+	if view := landView(t, e.lands(job)); view["verified"] != true || view["commit"] != e.git("rev-parse", "main") {
+		t.Fatalf("landing: %v", view)
+	}
+	// A new job has to send that history itself, or finds it cut at its launch.
+	args := e.args("x")
+	if res, out := callTool(t, handleRun, args); !res.IsError || !strings.Contains(out["__error_text"].(string), "git fetch --unshallow <remote>") {
+		t.Fatalf("a launch from the cut branch: %v", out)
+	}
+}
+
 func TestSyncedJobLandsItsChangeAsOneCommit(t *testing.T) {
 	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, "mine.txt", "one\n")
