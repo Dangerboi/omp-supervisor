@@ -305,7 +305,7 @@ function forward() {
     const port = 40000 + read("args.jsonl").split("\n").length;
     // In two writes, as ssh may: the line is read whole.
     process.stderr.write("Allocated po");
-    process.stderr.write("rt " + port + " for remote forward to " + args[at + 1].slice(2) + "\r\n");
+    process.stderr.write("rt " + port + " for remote forward to " + args[at + 1].replace(/^127\.0\.0\.1:0:/, "") + "\r\n");
   }
   let buffered = Buffer.alloc(0);
   process.stdin.on("data", function first(chunk) {

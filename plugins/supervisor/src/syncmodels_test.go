@@ -198,7 +198,7 @@ func TestSyncedJobReachesItsModelThroughTheGateway(t *testing.T) {
 		t.Fatalf("launches: %+v", launches)
 	}
 	forwards := e.forwards()
-	if len(forwards) != 1 || !strings.HasPrefix(forwards[0], "0:127.0.0.1:") {
+	if len(forwards) != 1 || !strings.HasPrefix(forwards[0], "127.0.0.1:0:127.0.0.1:") {
 		t.Fatalf("forwards: %v", forwards)
 	}
 	for _, provider := range []string{"anthropic", "openai"} {

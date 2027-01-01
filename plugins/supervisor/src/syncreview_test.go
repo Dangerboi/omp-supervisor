@@ -201,7 +201,7 @@ func TestAGatewayPortGivenUpSendsTheJobThroughOneReconnect(t *testing.T) {
 		return job.rpc != nil && job.Sync.Unsent == "" && job.SessionID != ""
 	})
 	held := e.forwards()[0]
-	addr := strings.TrimPrefix(held, "0:")
+	addr := strings.TrimPrefix(held, "127.0.0.1:0:")
 	m := globalModelGateway
 	m.procMu.Lock()
 	m.stop(m.gateway, 5*time.Second)

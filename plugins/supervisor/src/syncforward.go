@@ -19,7 +19,9 @@ func forwardArgs(addr string) []string {
 	return []string{
 		// A shared connection would own the forward, and a quiet config would hide the port.
 		"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "LogLevel=INFO",
-		"-o", "ExitOnForwardFailure=yes", "-R", "0:" + addr,
+		// The address omp connects to. Without one, sshd takes a port that is free on ::1 and calls it a success when
+		// another program has the same port on 127.0.0.1, which omp would then send its token to.
+		"-o", "ExitOnForwardFailure=yes", "-R", "127.0.0.1:0:" + addr,
 	}
 }
 
