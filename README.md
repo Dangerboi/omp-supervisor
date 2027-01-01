@@ -441,9 +441,9 @@ With `start` in a host's entry in `machines.json`, the Supervisor starts a host 
 
 The list is a program and its arguments. It runs on the Supervisor's machine as the user the Supervisor runs as, without a shell, so name the program with its full path. Only `machines.json` can set it, never a file of a repo.
 
-- **The launch waits** until the host answers, for at most 2 minutes together with the command. Jobs that need the same host meanwhile share one start, and a job whose launch started its host has a warning that says so.
+- **The launch waits** until the host answers, for at most 2 minutes together with the command. Jobs that need the same host meanwhile share one start, and a job whose launch waited until its host was up has a warning that says so.
 - **When it fails**, the launch goes on as without `start`, and the reason says what happened. What the command printed is in the Supervisor's log only.
-- **It is tried again** after 10 minutes at the earliest, or at once when you choose **Retry** or change the host's entry. A command that was running when the Supervisor was restarted may be run a second time.
+- **It is tried again** after 10 minutes at the earliest, or at once when you choose **Retry** or change the host's entry. A start that is under way is never doubled: a launch meanwhile takes its result, also after such a change. A command that was running when the Supervisor was restarted may be run a second time.
 - **`auto`** starts a host only when no host that answers can take the job, and only one that could. Several are tried one after the other within the same 2 minutes, and a host that was full before is not looked at again in that launch. A host it does not need is neither started nor asked about.
 - **A continued synced job** starts its host too. Jobs without `sync`, moved subagents, jobs that lost their connection and jobs that go on after a quota pause do not.
 - **A host you skipped**, and one that answers with an error, is not started.

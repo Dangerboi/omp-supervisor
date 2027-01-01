@@ -284,7 +284,8 @@ func TestAfterAStartAutoTakesNoHostItTurnedDownBefore(t *testing.T) {
 	e.down()
 	done := make(chan map[string]any, 1)
 	go func() {
-		_, out := e.ask("auto", "", "", "x", nil)
+		// A caller that can wait, too, is refused: the full host may have room sooner than the other comes back.
+		_, out := e.ask("auto", "ask", "s1", "x", nil)
 		done <- out
 	}()
 	e.until("the start", func() bool { return runs() == 1 })
