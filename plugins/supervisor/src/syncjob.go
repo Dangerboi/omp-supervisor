@@ -50,6 +50,8 @@ func goSync(task func()) {
 type syncSpec struct {
 	From       string
 	AllowLarge bool
+	// AllowMissing starts the job on a named host that lacks some of Needs or of the repository's.
+	AllowMissing bool
 	// Land is "branch" when the call asks the work to wait, "apply" for the change to reach the
 	// folder as uncommitted edits, else empty.
 	Land string

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -330,6 +331,64 @@ func TestAutoPlacementLooksUpTheReposNeedsOnEachHost(t *testing.T) {
 	chosen, out := leftOutOf(t, receipt)
 	if chosen != e.host.Alias || out["bare"] != "lacks the needs: my-tool" || out["abare"] != "lacks the needs: my-tool" {
 		t.Fatalf("chose %s: %v", chosen, out)
+	}
+}
+
+func TestNamedHostThatLacksANeedStartsNothing(t *testing.T) {
+	e := newPlaceEnv(t)
+	bin := filepath.Join(e.host.Home, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	e.write(filepath.Join(bin, "my-tool"), "exit 0\n")
+	e.setMachine(e.host.Alias, e.host.Home, map[string]any{"tags": []string{"gpu"}})
+	other := "win32"
+	if runtime.GOOS == "windows" {
+		other = "linux"
+	}
+	named := func(config string, sync map[string]any) (bool, map[string]any, string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(e.repo, ".omp-supervisor.json"), []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args := e.args("[hold]")
+		args["sync"] = sync
+		res, out := callTool(t, handleRun, args)
+		lacks, _ := json.Marshal(res.StructuredContent)
+		return res.IsError, out, string(lacks)
+	}
+	jobs := func() int {
+		globalStore.mu.RLock()
+		defer globalStore.mu.RUnlock()
+		return len(globalStore.jobs)
+	}
+	before := jobs()
+	for _, c := range []struct {
+		config string
+		sync   map[string]any
+		lacks  string
+	}{
+		{`{"needs":["my-tool","zz-none","gpu"]}`, map[string]any{}, `{"lacks":{"machine":"` + e.host.Alias + `","programs":["zz-none"]}}`},
+		{`{}`, map[string]any{"needs": []any{"zz-none", "zz-none", other}}, `{"lacks":{"machine":"` + e.host.Alias + `","programs":["zz-none"],"other":["` + other + `"]}}`},
+	} {
+		refused, out, lacks := named(c.config, c.sync)
+		if !refused || lacks != c.lacks || !strings.Contains(out["__error_text"].(string), "Nothing was started") {
+			t.Errorf("%s %v: refused %v, %s, %v", c.config, c.sync, refused, lacks, out)
+		}
+	}
+	if now := jobs(); now != before {
+		t.Fatalf("%d jobs were kept", now-before)
+	}
+	for _, c := range []struct {
+		config string
+		sync   map[string]any
+	}{
+		{`{"needs":["my-tool","gpu"]}`, map[string]any{}},
+		{`{"needs":["zz-none"]}`, map[string]any{"allow_missing": true}},
+	} {
+		if refused, out, _ := named(c.config, c.sync); refused {
+			t.Errorf("%s %v: %v", c.config, c.sync, out["__error_text"])
+		}
 	}
 }
 

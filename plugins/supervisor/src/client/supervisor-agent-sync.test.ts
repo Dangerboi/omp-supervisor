@@ -12,7 +12,7 @@ const events = (status, extra = {}) => ({ job_id: "sub_s", status, stream_closed
 
 async function harness(hub, { hook = false, context = {} } = {}) {
   const jobs = [];
-  const { calls, sent } = stubHub(name => hub(name) ?? toolError(`unknown tool ${name}`));
+  const { calls, sent } = stubHub((name, args) => hub(name, args) ?? toolError(`unknown tool ${name}`));
   const omp = load({
     sessionId: "sess-sync",
     context: { ...(hook ? { asyncJobs: { register: (_label, run) => jobs.push(run) } } : {}), ...context },
@@ -236,4 +236,63 @@ test.each([
   } finally {
     if (before.OMP_SUPERVISOR_CHILD === undefined) delete process.env.OMP_SUPERVISOR_CHILD;
   }
+});
+
+// A hub that refuses a launch on a host without rg, until the launch says that it may be missing.
+const lackingHub = (launches, lacks = { machine: "box", programs: ["rg"] }) => (name, args) => {
+  if (name === "capabilities") return synced;
+  if (name === "events") return events("running");
+  if (name !== "run") return undefined;
+  launches.push(args);
+  if (args.sync && !args.sync.allow_missing) return { rpc: { result: { isError: true, content: [{ type: "text", text: "box lacks what this repository needs: rg. Nothing was started. Ask the user." }], structuredContent: { lacks } } } };
+  return { job_id: args.sync ? "sub_s" : "sub_install", machine: "box", status: "running", ...(args.sync ? { sync: { phase: "preparing" } } : {}) };
+};
+
+test("a host that lacks a program is asked about, and only a yes installs it there", async () => {
+  const launches = [], ui = dialogs(async () => "Install it on box");
+  const h = await harness(lackingHub(launches), { context: ui.context });
+  const results = await Promise.all([spawn(h), spawn(h)]);
+  expect(ui.asked.map(q => [q.title, q.options])).toEqual([["box has no rg, which this repository needs. What now?", ["Install it on box", "Start anyway", "Cancel"]]]);
+  const installs = launches.filter(args => !args.sync);
+  expect(installs).toHaveLength(1);
+  expect(installs[0]).toMatchObject({ machine: "box", max_cost: "1", max_time: "20m" });
+  expect(installs[0].prompt).toContain("rg");
+  expect(installs[0].cwd).toBeUndefined();
+  for (const res of results) {
+    expect(res.isError).toBeUndefined();
+    expect(res.details).toMatchObject({ installing: ["rg"], jobId: "sub_install" });
+    expect(res.content[0].text).toContain("spawn the job again once the installation has ended");
+  }
+});
+
+test("starting anyway sends the same launch once more and is not asked about again", async () => {
+  const launches = [], ui = dialogs(async () => "Start anyway");
+  const h = await harness(lackingHub(launches), { context: ui.context });
+  expect((await h.run({ op: "spawn", message: "task", sync: { from: "commit" } })).content[0].text).toContain("sub_s");
+  expect(launches.map(args => args.sync)).toEqual([{ from: "commit" }, { from: "commit", allow_missing: true }]);
+  const { sync: _first, ...before } = launches[0], { sync: _second, ...after } = launches[1];
+  expect(after).toEqual(before);
+  await spawn(h);
+  expect(ui.asked).toHaveLength(1);
+});
+
+test("without a yes, or without a user, nothing starts on a host that lacks a need", async () => {
+  for (const answer of ["Cancel", undefined]) {
+    const launches = [], h = await harness(lackingHub(launches), { context: dialogs(async () => answer).context });
+    const res = await spawn(h);
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toContain("nothing was started");
+    expect(launches).toHaveLength(1);
+  }
+  const launches = [], ui = dialogs(async () => "Start anyway");
+  const sub = await harness(lackingHub(launches), { context: { ...ui.context, agent: { kind: "sub", id: "Sub" } } });
+  expect((await spawn(sub)).content[0].text).toContain("Ask the user");
+  expect([ui.asked.length, launches.length]).toEqual([0, 1]);
+});
+
+test("a missing system or tag is no program to install", async () => {
+  const ui = dialogs(async () => "Cancel");
+  const h = await harness(lackingHub([], { machine: "box", programs: ["rg"], other: ["linux"] }), { context: ui.context });
+  await spawn(h);
+  expect(ui.asked.map(q => [q.title, q.options])).toEqual([["box has no rg, linux, which this repository needs. What now?", ["Start anyway", "Cancel"]]]);
 });

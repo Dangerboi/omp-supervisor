@@ -237,7 +237,8 @@ Its work waits on supervisor/<job id> because <reason>; see it with `git diff <b
 | `{"land": "branch"}` | Never lands; the work waits on its branch. The default is `"auto"`. |
 | `{"land": "apply"}` | Writes the change into the folder at `cwd` as [uncommitted edits](#how-the-work-comes-back-into-the-folder) instead of committing it, while the folder is on the branch the job started from. |
 | `{"allow_large": true}` | Skips the [size limit](#secret-scan-and-size-limit) for this launch. |
-| `{"needs": ["gpu"]}` | With `machine: "auto"` only: what the [chosen host](#let-the-hub-choose-the-host) must have, besides the repo's `needs`. |
+| `{"needs": ["gpu"]}` | What the host must have, besides the repo's `needs`. With `machine: "auto"` the hub [chooses by it](#let-the-hub-choose-the-host); a named machine [that lacks something](#when-a-host-lacks-a-program) is refused. |
+| `{"allow_missing": true}` | Start on a named machine although it lacks a need. Only after the user agreed. |
 
 While the job is `running`, `sync.phase` in `status` shows what it is doing. `/supervisor jobs` shows it too, except for `working`.
 
@@ -306,7 +307,7 @@ A **need** is a tag of the host, an operating system (`linux`, `darwin`, `win32`
 
 **CPU** counts only once it has been measured for 30 seconds. After a launch with `auto`, the hub measures every host every 10 seconds for 10 minutes. The first launch or moved `task` call after a quiet time goes by memory and agent count alone, however busy the CPU is.
 
-The host is chosen once. A repeated launch with the same `idempotencyKey`, a continued job, a quota resume and a reconnect stay on it. If the launch fails after the choice, for example in the secret scan, no other host is tried. A named `machine` is used even when it is full or lacks a need.
+The host is chosen once. A repeated launch with the same `idempotencyKey`, a continued job, a quota resume and a reconnect stay on it. If the launch fails after the choice, for example in the secret scan, no other host is tried. A named `machine` is used even when it is full.
 
 To change the limits, add to a host's entry in `machines.json`:
 
@@ -324,6 +325,18 @@ To change the limits, add to a host's entry in `machines.json`:
 ```
 
 A mistake in these settings refuses launches with `auto` only. `remote` op `machines` shows a `placement` row per machine once any of them is set or `auto` has been used: agents in use, the limit, the group, the tags, why it is full, and the latest load while the hub is measuring.
+
+#### When a host lacks a program
+
+A synced job on a named `machine` that lacks one of the `needs` is refused before files are sent, and the error names what is missing. Repos without `needs` are never checked. Only the presence of a program is looked up, not its version.
+
+In a session with a user, the plugin asks instead:
+
+- **Install:** a plain job (`InstallTools`, at most 20 minutes and 1 USD) installs the programs on that host with the spawn's model, and its result says how it went. The spawn itself starts nothing: spawn the job again afterwards. What needs administrator rights is left to you, with the command to run. This choice is missing when an operating system or something that cannot be a program is among the gaps.
+- **Start anyway:** the job starts, and this session does not ask about the same gap again.
+- **Cancel,** or no answer within 10 minutes: nothing starts.
+
+Subagents and sessions without a user get the refusal. With `machine: "auto"` and for moved subagents, a host that lacks a need is left out, and nobody is asked. A continued job goes on where it was.
 
 #### Subagents on other hosts
 
@@ -453,7 +466,7 @@ Settings come from two files. Both are read again at every launch.
 | `land` | Yes | `branch` only | `auto` | `branch` keeps the work from landing. A private `auto` overrides a committed `branch`; `sync.land: "branch"` in the call always applies. |
 | `protected` | Yes | No | None | List of branches, such as `["main"]`. Jobs started on one of them are treated as if `land` were `branch`, whatever the case of the name; work of every other branch lands. In an `ovnfs` checkout the name of the checkout's own branch counts. |
 | `repair_tries` | Yes | No | `2` | How often the job's agent may [repair](#repair) a failed landing, from `0` to `10`. |
-| `needs` | Yes | Yes | None | What a host must have when [the hub chooses it](#let-the-hub-choose-the-host). Ignored for a named `machine`. |
+| `needs` | Yes | Yes | None | What a host must have: [the hub chooses by it](#let-the-hub-choose-the-host), and a named `machine` [that lacks something](#when-a-host-lacks-a-program) is refused. |
 | `proposed`, `proposals` | Yes | No | None | Written by the hub with the [commands it worked out](#proposed-commands). |
 
 Example for `repos.json`:

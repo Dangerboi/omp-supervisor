@@ -619,7 +619,7 @@ async function callSupervisorTool(endpoint, name, args, { signal, timeoutMs = 30
     if (!payload || typeof payload !== "object") return { ok: false, error: "empty MCP response" };
     if (payload.error) return { ok: false, error: typeof payload.error.message === "string" ? payload.error.message : "MCP error" };
     const result = payload.result;
-    if (result?.isError) return { ok: false, error: mcpResultText(result).trim() || `${name} rejected` };
+    if (result?.isError) return { ok: false, error: mcpResultText(result).trim() || `${name} rejected`, details: result.structuredContent };
     return { ok: true, result, text: mcpResultText(result) };
 }
 
@@ -929,10 +929,11 @@ const HOST_SKIP = "Skip for this session";
 const hostName = host => `${host.machine}${Array.isArray(host.via) && host.via.length ? ` (reached through ${host.via.join(", ")})` : ""}`;
 
 // A subagent, a Supervisor job's session and a session without a user never ask: the hub skips the host for them.
+const attended = ctx => Boolean(ctx?.hasUI) && ctx.agent?.kind !== "sub" && !process.env.OMP_SUPERVISOR_CHILD && typeof ctx.ui?.select === "function";
+
 function createHostQuestions(pi) {
     const asked = new Set();
     let queue = Promise.resolve();
-    const attended = ctx => Boolean(ctx?.hasUI) && ctx.agent?.kind !== "sub" && !process.env.OMP_SUPERVISOR_CHILD && typeof ctx.ui?.select === "function";
     const ask = async (ctx, sessionId, host, jobId) => {
         const choice = await ctx.ui.select(`${hostName(host)} is not answering. What now?`, [HOST_RETRY, HOST_SKIP], { timeout: HOST_QUESTION_TIMEOUT_MS });
         if (choice !== HOST_RETRY && choice !== HOST_SKIP) return;
@@ -963,6 +964,45 @@ function createHostQuestions(pi) {
 
 const hashed = text => createHash("sha256").update(text).digest("hex");
 const spawnKey = (agent, task) => hashed(`${agent || "task"}\0${task}`);
+
+const NEED_ANYWAY = "Start anyway";
+const NEED_CANCEL = "Cancel";
+
+// The hub starts nothing on a named host that lacks what the repository needs: its user says how to go on.
+const INSTALL_MAX_TIME = "20m";
+const INSTALL_MAX_COST = "1";
+
+function createNeedQuestions() {
+    const open = new Map();
+    const accepted = new Set();
+    return {
+        /** "install", "anyway" or "" for neither. Spawns that meet the same gap at once share one question. */
+        ask(ctx, sessionId, lacks) {
+            const programs = lacks.programs ?? [], other = lacks.other ?? [];
+            const key = JSON.stringify([sessionId, lacks.machine, programs, other]);
+            if (accepted.has(key)) return Promise.resolve("anyway");
+            if (!attended(ctx)) return Promise.resolve("");
+            const many = programs.length + other.length > 1;
+            const install = `Install ${many ? "them" : "it"} on ${lacks.machine}`;
+            const question = open.get(key) ?? Promise.resolve(ctx.ui.select(
+                `${lacks.machine} has no ${[...programs, ...other].join(", ")}, which this repository needs. What now?`,
+                [...(other.length === 0 ? [install] : []), NEED_ANYWAY, NEED_CANCEL], { timeout: HOST_QUESTION_TIMEOUT_MS },
+            )).then(choice => {
+                if (choice === NEED_ANYWAY) accepted.add(key);
+                return choice === install ? "install" : choice === NEED_ANYWAY ? "anyway" : "";
+            }, () => "").finally(() => open.delete(key));
+            open.set(key, question);
+            return question;
+        },
+    };
+}
+
+const installTask = (machine, programs) => `The user asked you to install these command-line programs on this machine (${machine}): ${programs.join(", ")}.
+
+- Use the package manager this machine already has, and install for the current user only where it can do that.
+- Install nothing else, and change no project files and no settings beyond what the installation needs.
+- If an installation needs administrator rights, a password or a choice, stop and report the exact command the user has to run.
+- Each program has to be found by a new non-login SSH session, since later jobs run in one. Afterwards look each up in a fresh shell, and report its path and version. If it is only found in a login shell, say which folder is missing on PATH.`;
 
 const JOB_EVENT = "supervisor:job";
 const taskOf = job => job.offload?.assignment ?? job.task;
@@ -1911,7 +1951,7 @@ function createRemoteTool(pi, tracker, identity, hostQuestions, askedTasks) {
         query: str("models: substring of provider, id or selector; list/sessions: substring match"),
         machine: str("spawn/models/session/machines: exact id from machines; omitted means the default launch target. spawn with sync: \"auto\" lets the hub pick an SSH host by load and needs"),
         cwd: str("spawn/schedule: working directory on the destination (spawn with sync: a directory of your repo on the hub's machine, default this session's); sessions: working-directory substring"),
-        sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])), land: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("branch"), Type.Literal("apply")])), allow_large: bool("only for after the user agreed to send large files"), needs: Type.Optional(Type.Array(Type.String(), { description: "with machine auto: tags, linux/darwin/win32, or programs the host must have, on top of the repo's needs" })) })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>. When the job ends done it is also put on the branch it started from as one commit, after a clean merge and the repo's check command; otherwise, or with {land: \"branch\"}, it only waits on supervisor/<job id>. Uncommitted work is never overwritten." })),
+        sync: Type.Optional(Type.Union([Type.Boolean(), Type.Object({ from: Type.Optional(Type.Union([Type.Literal("working"), Type.Literal("commit")])), land: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("branch"), Type.Literal("apply")])), allow_large: bool("only for after the user agreed to send large files"), allow_missing: bool("only for after the user agreed to start on a host that lacks a need"), needs: Type.Optional(Type.Array(Type.String(), { description: "tags, linux/darwin/win32, or programs the host must have, on top of the repo's needs" })) })], { description: "spawn on an SSH omp host: true sends a snapshot of the repo at cwd with uncommitted and untracked files, without ignored ones, and {from: \"commit\"} sends only HEAD. The work comes back to that repo as the branch supervisor/<job id>. When the job ends done it is also put on the branch it started from as one commit, after a clean merge and the repo's check command; otherwise, or with {land: \"branch\"}, it only waits on supervisor/<job id>. Uncommitted work is never overwritten." })),
         agent: str("spawn with sync: run the job as this `task` agent, sending the hub its name, system prompt, tools, model, thinking level, spawns and your omp version."),
         model: str("spawn/schedule: model override, interpreted on the destination"),
         thinking: str("spawn/schedule: reasoning effort"),
@@ -1982,6 +2022,37 @@ function createRemoteTool(pi, tracker, identity, hostQuestions, askedTasks) {
         return { from, source: { kind: "agent", from, route: "omp" } };
     };
 
+    const needQuestions = createNeedQuestions();
+    // The installations this session started, by host and programs: spawns that meet one gap at once share one.
+    const installs = new Map();
+    const startInstall = async ({ machine, programs }, { ctx, toolCallId, parentSessionId, params, signal }) => {
+        const name = "InstallTools", task = installTask(machine, programs);
+        const res = await callSupervisorTool(resolveEndpoint(), "run", Object.fromEntries([
+            ...Object.entries(launchArgs(ctx, toolCallId, parentSessionId, { prompt: task, title: name, machine, maxTime: INSTALL_MAX_TIME })),
+            ["model", params.model], ["thinking", params.thinking], ["fallback", params.fallback], ["max_cost", INSTALL_MAX_COST],
+        ].filter(([, value]) => value !== undefined)), { signal, timeoutMs: 60000 });
+        const receipt = res.ok ? parseRecord(res.text) : undefined;
+        if (!String(receipt?.job_id || "").startsWith("sub_")) return { error: res.ok ? res.text : res.error };
+        return tracker.adopt({ jobId: receipt.job_id, name, machine: receipt.machine || machine, model: receipt.model_resolved || receipt.model || params.model, thinking: receipt.thinking || params.thinking, startedAt: Date.now(), task }, ctx);
+    };
+    const installPrograms = async (lacks, launch) => {
+        const key = JSON.stringify([launch.parentSessionId, lacks.machine, lacks.programs]);
+        const list = lacks.programs.join(", ");
+        const running = installs.get(key);
+        if (!running || running.over || running.jobId && !tracker.owns(running.jobId)) {
+            const entry = {};
+            entry.started = startInstall(lacks, launch).then(job => {
+                entry.jobId = job.jobId;
+                entry.over = Boolean(job.error);
+                return job;
+            });
+            installs.set(key, entry);
+        }
+        const job = await installs.get(key).started;
+        const details = { op: "spawn", installing: lacks.programs, ...(job.error ? {} : { jobId: job.jobId }) };
+        if (job.error) return { isError: true, content: [{ type: "text", text: `The user agreed to install ${list} on ${lacks.machine}, but that job did not start: ${job.error}. Nothing was started.` }], details };
+        return { content: [{ type: "text", text: `${lacks.machine} has no ${list}, which this repository needs. The user agreed to install it, which ${job.name} does now (${job.jobId}, at most ${INSTALL_MAX_TIME} and ${INSTALL_MAX_COST} USD). Its result arrives on its own. Nothing else was started: spawn the job again once the installation has ended. If a program is still missing then, the user is asked again.` }], details };
+    };
     return {
         name: "remote",
         label: "Remote",
@@ -2060,7 +2131,18 @@ function createRemoteTool(pi, tracker, identity, hostQuestions, askedTasks) {
                 ]);
                 // With sync the hub scans the files and may start a model gateway before it answers.
                 if (sync) onUpdate?.({ content: [{ type: "text", text: `Starting ${name}${args.machine ? ` on ${args.machine === "auto" ? "a host the hub picks" : args.machine}` : ""}: the hub is taking and checking a snapshot of your repo, which can take several minutes.` }], details: { op } });
-                const res = await callSupervisorTool(resolveEndpoint(), "run", args, { signal, timeoutMs: sync ? SYNC_SPAWN_TIMEOUT_MS : 60000 });
+                const launchJob = () => callSupervisorTool(resolveEndpoint(), "run", args, { signal, timeoutMs: sync ? SYNC_SPAWN_TIMEOUT_MS : 60000 });
+                let res = await launchJob();
+                const lacks = res.ok ? undefined : res.details?.lacks;
+                if (lacks) {
+                    const answer = await needQuestions.ask(ctx, parentSessionId, lacks);
+                    if (signal?.aborted) return fail("Nothing was started: the call was aborted.", { op });
+                    if (answer === "install") return installPrograms(lacks, { ctx, toolCallId, parentSessionId, params, signal });
+                    if (answer === "anyway") {
+                        args.sync = { ...args.sync, allow_missing: true };
+                        res = await launchJob();
+                    } else if (attended(ctx)) return fail(`${lacks.machine} has no ${[...lacks.programs ?? [], ...lacks.other ?? []].join(", ")}, which this repository needs. The user was asked and chose neither to install it nor to start without it, so nothing was started.`, { op });
+                }
                 if (!res.ok) {
                     const unanswered = sync && (res.error === "aborted" || res.error.endsWith("timed out")) ? "The hub goes on without this call, so the job may still start: find it with op jobs before spawning again. " : "";
                     return fail(`Supervisor run failed: ${res.error}. ${unanswered}${params.idempotencyKey !== undefined ? "A retry with the same idempotencyKey and arguments returns the job if this call launched one." : "Inspect the roster (op jobs) before retrying a spawn."}`, { op });

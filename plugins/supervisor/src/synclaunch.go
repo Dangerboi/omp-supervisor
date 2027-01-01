@@ -22,12 +22,16 @@ func syncArg(args map[string]any) (*syncSpec, error) {
 	}
 	spec := &syncSpec{From: "working"}
 	for key, value := range options {
-		if key == "allow_large" {
+		if key == "allow_large" || key == "allow_missing" {
 			allow, ok := value.(bool)
 			if !ok {
-				return nil, fmt.Errorf("sync.allow_large must be true or false")
+				return nil, fmt.Errorf("sync.%s must be true or false", key)
 			}
-			spec.AllowLarge = allow
+			if key == "allow_large" {
+				spec.AllowLarge = allow
+			} else {
+				spec.AllowMissing = allow
+			}
 			continue
 		}
 		if key == "agent" {
@@ -83,7 +87,7 @@ func syncArg(args map[string]any) (*syncSpec, error) {
 			continue
 		}
 		if key != "from" {
-			return nil, fmt.Errorf(`sync has no option %q; it takes from: "working" (the default) or "commit", land, allow_large, needs and agent`, key)
+			return nil, fmt.Errorf(`sync has no option %q; it takes from: "working" (the default) or "commit", land, allow_large, needs, allow_missing and agent`, key)
 		}
 		from, _ := value.(string)
 		if from != "working" && from != "commit" {
@@ -286,6 +290,9 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Jo
 	}
 	snap, hello := l.snap, l.hello
 	config, err := loadRepoConfig(l.ctx, snap, hello.Platform)
+	if err == nil {
+		err = l.checkNeeds(spec, remote, config)
+	}
 	if err == nil {
 		err = checkSnapshotSafe(l.ctx, snap, config, spec.Sync.AllowLarge)
 		var large *tooLargeError
