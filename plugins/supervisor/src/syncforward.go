@@ -110,7 +110,7 @@ func startForward(ctx context.Context, cmd *exec.Cmd, log *os.File, machine stri
 	}
 	text := hostText(said.String())
 	if strings.Contains(text, "remote port forwarding failed") {
-		return 0, wait, fmt.Errorf("the sshd on %s refused the port forward the model gateway needs: set `AllowTcpForwarding yes` (or `remote`) in its sshd_config, then launch again. ssh said: %s", machine, text)
+		return 0, wait, fmt.Errorf("the sshd on %s refused the port forward the model gateway needs: its sshd_config needs `AllowTcpForwarding yes` (or `remote`), a `PermitListen` that allows 127.0.0.1 if it has one, and an `AddressFamily` with IPv4. Then launch again. ssh said: %s", machine, text)
 	}
 	if text != "" {
 		cause += ": " + text

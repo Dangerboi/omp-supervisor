@@ -34,9 +34,12 @@ func ownSSHD(t *testing.T) []string {
 		}
 	}
 	config := filepath.Join(dir, "sshd_config")
-	lines := []string{"HostKey " + filepath.Join(dir, "host"), "AuthorizedKeysFile " + filepath.Join(dir, "user.pub"), "StrictModes no", "UsePAM no", "PidFile none"}
+	lines := []string{"HostKey " + filepath.Join(dir, "host"), "AuthorizedKeysFile " + filepath.Join(dir, "user.pub"), "StrictModes no", "UsePAM no", "PidFile none", "PermitUserRC no"}
 	if err := os.WriteFile(config, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if out, err := exec.Command(sshd, "-t", "-f", config).CombinedOutput(); err != nil {
+		t.Skipf("sshd cannot run here: %v: %s", err, out)
 	}
 	return []string{"-F", "none", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + os.DevNull,
 		"-o", "IdentitiesOnly=yes", "-i", filepath.Join(dir, "user"), "-o", "ProxyCommand=" + sshd + " -i -f " + config, "-l", me.Username}
@@ -91,6 +94,9 @@ func TestTheGatewayForwardListensWhereOmpConnects(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	if got, _ := io.ReadAll(conn); string(got) != "ours" {
 		t.Fatalf("read %q", got)
 	}

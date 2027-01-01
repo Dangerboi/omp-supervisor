@@ -144,7 +144,7 @@ The result says why. Its work is on `supervisor/<job id>`; see it with `git diff
 - **`The synced job could not start on <host>`**: the rest of the message has the cause.
   - `is not a folder in the snapshot`: a file has the name of the folder the job should start in. Use another `cwd`.
   - `invalid path`: the repo has a file name that Windows does not allow. Rename it, or use another host.
-  - `refused the port forward the model gateway needs`: set `AllowTcpForwarding yes` in the host's `sshd_config` and reload `sshd`, or log in to the provider on the host.
+  - `refused the port forward the model gateway needs`: set `AllowTcpForwarding yes` in the host's `sshd_config` and reload `sshd`. A `PermitListen` there, or `permitlisten` in `authorized_keys`, must allow `127.0.0.1:*` (`localhost:*` does not cover it), and `AddressFamily inet6` leaves no address for the port. Or log in to the provider on the host.
 - **`Setup on <host> could not run`**, **`failed with exit code <n>`** or **`did not finish within 30m0s`**: the report ends with the last output. If a tool is not found, use its full path: the command does not run in a login shell. Fix the cause, then start a new run. Two causes of `could not run` come from `env_file`:
   - `The env file ... does not exist on this host`: create it on the host, or fix `env_file`.
   - `Line <n> of the env file ... is not KEY=VALUE`: fix that line on the host.
