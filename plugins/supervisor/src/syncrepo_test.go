@@ -343,6 +343,24 @@ func TestSnapshotOfARepoWithAShallowSideBranch(t *testing.T) {
 	}
 }
 
+func TestAReplaceRefDoesNotHideACutHistory(t *testing.T) {
+	source := newTestRepo(t)
+	for _, text := range []string{"two", "three", "four"} {
+		writeRepoFile(t, source, "README", text)
+		commitAll(t, source, text)
+	}
+	url := filepath.ToSlash(source)
+	if !strings.HasPrefix(url, "/") {
+		url = "/" + url
+	}
+	repo := filepath.Join(t.TempDir(), "shallow")
+	syncRepoGit(t, source, "clone", "-q", "--depth", "2", "file://"+url, repo)
+	syncRepoGit(t, repo, "replace", "--graft", "HEAD")
+	if _, err := takeSnapshot(context.Background(), repo, "job1", true); err == nil || !strings.Contains(err.Error(), "git fetch --unshallow") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
 func TestSnapshotRefusesUnfinishedOperations(t *testing.T) {
 	// main and side change README differently, so applying side's commits stops.
 	conflicting := func(t *testing.T, repo string) {

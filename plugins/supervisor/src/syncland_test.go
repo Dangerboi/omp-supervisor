@@ -111,6 +111,24 @@ func TestAJobLandsInARepoWithAShallowSideBranch(t *testing.T) {
 	}
 }
 
+func TestAJobDoesNotSendAHistoryCutOffSinceItsLaunch(t *testing.T) {
+	e := newLandEnv(t)
+	shallowSideBranch(t, e.repo)
+	e.configure(map[string]any{"check": "git log --oneline > /dev/null"})
+	job := e.heldJob("[write new.txt]")
+	e.git("merge", "-q", "--allow-unrelated-histories", "-m", "take the images", "refs/remotes/upstream/docs-assets")
+	before, sent := e.git("rev-parse", "main"), e.ops("sync_receive")
+	e.release(job)
+	result := e.final(job)
+	view := landView(t, result)
+	if reason, _ := view["reason"].(string); view["state"] != "waiting" || !strings.Contains(reason, "git fetch --unshallow <remote>") {
+		t.Fatalf("landing: %v", view)
+	}
+	if e.git("rev-parse", "main") != before || e.ops("sync_receive") != sent || e.branchFile(job, "new.txt") != "new.txt" {
+		t.Fatalf("main moved, the gap was sent, or the work is not on its branch: %v", result)
+	}
+}
+
 func TestSyncedJobLandsItsChangeAsOneCommit(t *testing.T) {
 	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, "mine.txt", "one\n")

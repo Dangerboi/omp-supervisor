@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sync"
 )
@@ -41,6 +42,16 @@ func sendCommit(ctx context.Context, target *remoteMachine, root, repoKey, refID
 	}
 	var bundle func(io.Writer) error
 	if needed {
+		// git makes a bundle with the gap in it, and the host could not read its history.
+		commonDir, err := repoCommonDir(ctx, root)
+		if err != nil {
+			return err
+		}
+		if cut, err := shallowHistory(ctx, root, commonDir, commit); err != nil {
+			return err
+		} else if cut {
+			return sendRefused{fmt.Errorf("%s: %w", root, errCutOff)}
+		}
 		bundle = func(w io.Writer) error { return writeBundle(ctx, root, refID, commit, have, w) }
 	}
 	return deliver(bundle)

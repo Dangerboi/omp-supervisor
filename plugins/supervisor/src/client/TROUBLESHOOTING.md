@@ -83,7 +83,7 @@ To run on a host regardless, name it as `machine`.
 - **`cannot be set by a committed file`**: move `enabled`, `secret_scan` or `host_copies` to the private `repos.json`.
 - **`both name <folder>; keep one`**: `repos.json` has two entries for the same repo. Delete one.
 - **`it must be inside a git repository`**, **`it is a bare repository`** or **`it is not inside a working tree`**: set `cwd` to a folder of a normal checkout.
-- **`its history is cut off, as in a shallow clone`**: run `git fetch --unshallow`.
+- **`its history is cut off, as in a shallow clone`**: run `git fetch --unshallow <remote>`, with the remote the shortened branch came from. Without a name git asks only the default remote, and may succeed without changing anything.
 - **`cannot snapshot: ... is in progress`** or **`the index has unresolved conflicts`**: finish or abort the merge, rebase, cherry-pick or revert. Or use `"sync": {"from": "commit"}`, which sends only your current commit.
 - **`snapshot of "<folder>" failed`**: git could not read a file. The message names it; make it readable, or ignore it.
 

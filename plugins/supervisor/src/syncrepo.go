@@ -187,6 +187,8 @@ func repoCommonDir(ctx context.Context, cwd string) (string, error) {
 	return gitOutput(ctx, cwd, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
 }
 
+var errCutOff = errors.New("its history is cut off, as in a shallow clone, and cannot be copied; run `git fetch --unshallow <remote>` first, with the remote the shortened branch came from")
+
 // shallowHistory says whether the history of commit has a gap. A branch that was fetched with --depth beside it leaves it
 // whole, though git then calls the whole repository shallow.
 func shallowHistory(ctx context.Context, root, commonDir, commit string) (bool, error) {
@@ -201,7 +203,8 @@ func shallowHistory(ctx context.Context, root, commonDir, commit string) (bool, 
 	for _, id := range strings.Fields(string(data)) {
 		cut[id] = true
 	}
-	history, err := gitOutput(ctx, root, nil, "rev-list", commit)
+	// A bundle holds the real parents, whatever a replace ref shows.
+	history, err := gitOutput(ctx, root, []string{"GIT_NO_REPLACE_OBJECTS=1"}, "rev-list", commit)
 	if err != nil {
 		return false, err
 	}
@@ -240,7 +243,7 @@ func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (_ *r
 	if cut, err := shallowHistory(ctx, snap.Root, commonDir, snap.Head); err != nil {
 		return nil, err
 	} else if cut {
-		return nil, fmt.Errorf("cannot sync from %q: its history is cut off, as in a shallow clone, and cannot be copied; run `git fetch --unshallow` first", cwd)
+		return nil, fmt.Errorf("cannot sync from %q: %w", cwd, errCutOff)
 	}
 
 	var indexEnv []string
