@@ -290,6 +290,59 @@ func TestSnapshotRefusesAShallowClone(t *testing.T) {
 	}
 }
 
+// shallowSideBranch gives repo a branch of another history, fetched without what lies behind its last commit.
+func shallowSideBranch(t *testing.T, repo string) {
+	t.Helper()
+	source := initTestRepo(t)
+	writeRepoFile(t, source, "image.txt", "one")
+	commitAll(t, source, "images one")
+	writeRepoFile(t, source, "image.txt", "two")
+	commitAll(t, source, "images two")
+	url := filepath.ToSlash(source)
+	if !strings.HasPrefix(url, "/") {
+		url = "/" + url
+	}
+	syncRepoGit(t, repo, "fetch", "-q", "--depth=1", "file://"+url, "+HEAD:refs/remotes/upstream/docs-assets")
+	if got := syncRepoGit(t, repo, "rev-parse", "--is-shallow-repository"); got != "true" {
+		t.Fatalf("not shallow: %q", got)
+	}
+}
+
+func TestSnapshotOfARepoWithAShallowSideBranch(t *testing.T) {
+	repo := newTestRepo(t)
+	shallowSideBranch(t, repo)
+	linked := filepath.Join(t.TempDir(), "linked")
+	syncRepoGit(t, repo, "worktree", "add", "-q", "-b", "linked", linked)
+	for _, dir := range []string{repo, linked} {
+		for _, fromCommit := range []bool{false, true} {
+			snap, err := takeSnapshot(context.Background(), dir, "job1", fromCommit)
+			if err != nil {
+				t.Fatalf("%s, from commit %v: %v", dir, fromCommit, err)
+			}
+			snap.discard()
+		}
+	}
+
+	// With the branch merged, what the host would get has a gap.
+	syncRepoGit(t, repo, "merge", "-q", "--allow-unrelated-histories", "-m", "take the images", "refs/remotes/upstream/docs-assets")
+	if _, err := takeSnapshot(context.Background(), repo, "job2", false); err == nil || !strings.Contains(err.Error(), "git fetch --unshallow") {
+		t.Fatalf("with the shallow branch merged: %v", err)
+	}
+	if snap, err := takeSnapshot(context.Background(), linked, "job3", false); err != nil {
+		t.Fatalf("a worktree of the whole branch: %v", err)
+	} else {
+		snap.discard()
+	}
+
+	unborn := initTestRepo(t)
+	shallowSideBranch(t, unborn)
+	if snap, err := takeSnapshot(context.Background(), unborn, "job4", false); err != nil {
+		t.Fatalf("no commit yet: %v", err)
+	} else {
+		snap.discard()
+	}
+}
+
 func TestSnapshotRefusesUnfinishedOperations(t *testing.T) {
 	// main and side change README differently, so applying side's commits stops.
 	conflicting := func(t *testing.T, repo string) {

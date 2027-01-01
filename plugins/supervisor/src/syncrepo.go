@@ -187,19 +187,32 @@ func repoCommonDir(ctx context.Context, cwd string) (string, error) {
 	return gitOutput(ctx, cwd, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
 }
 
+// shallowHistory says whether the history of commit has a gap. A branch that was fetched with --depth beside it leaves it
+// whole, though git then calls the whole repository shallow.
+func shallowHistory(ctx context.Context, root, commonDir, commit string) (bool, error) {
+	data, err := os.ReadFile(filepath.Join(commonDir, "shallow"))
+	if errors.Is(err, os.ErrNotExist) || err == nil && len(data) == 0 || commit == "" {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	cut := map[string]bool{}
+	for _, id := range strings.Fields(string(data)) {
+		cut[id] = true
+	}
+	history, err := gitOutput(ctx, root, nil, "rev-list", commit)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(strings.Fields(history), func(id string) bool { return cut[id] }), nil
+}
+
 // The repository is not changed: new objects go to a temporary folder until keep, and no ref is written before it.
 func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (_ *repoSnapshot, err error) {
 	commonDir, err := repoCommonDir(ctx, cwd)
 	if err != nil {
 		return nil, err
-	}
-
-	shallow, err := gitOutput(ctx, cwd, nil, "rev-parse", "--is-shallow-repository")
-	if err != nil {
-		return nil, err
-	}
-	if shallow == "true" {
-		return nil, fmt.Errorf("cannot sync from %q: this repo is a shallow clone, whose history cannot be copied; run `git fetch --unshallow` first", cwd)
 	}
 
 	snap := &repoSnapshot{CommonDir: commonDir, jobID: jobID}
@@ -223,6 +236,11 @@ func takeSnapshot(ctx context.Context, cwd, jobID string, fromCommit bool) (_ *r
 	snap.Branch = strings.TrimPrefix(ref, "refs/heads/")
 	if snap.Head, err = gitCommit(ctx, snap.Root, "HEAD"); err != nil {
 		return nil, err
+	}
+	if cut, err := shallowHistory(ctx, snap.Root, commonDir, snap.Head); err != nil {
+		return nil, err
+	} else if cut {
+		return nil, fmt.Errorf("cannot sync from %q: its history is cut off, as in a shallow clone, and cannot be copied; run `git fetch --unshallow` first", cwd)
 	}
 
 	var indexEnv []string

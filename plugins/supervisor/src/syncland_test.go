@@ -89,6 +89,28 @@ func (e *syncEnv) heldJob(prompt string) *Job {
 	return job
 }
 
+func TestAJobLandsInARepoWithAShallowSideBranch(t *testing.T) {
+	e := newLandEnv(t)
+	shallowSideBranch(t, e.repo)
+	e.configure(map[string]any{"check": "test -e new.txt && test -e theirs.txt"})
+	job := e.heldJob("[write new.txt]")
+	// The branch moves, so the landing merges; and the side branch is cut off again meanwhile.
+	writeRepoFile(t, e.repo, "theirs.txt", "theirs\n")
+	commitAll(t, e.repo, "theirs")
+	shallowSideBranch(t, e.repo)
+	before := e.git("rev-parse", "main")
+	e.release(job)
+	view := landView(t, e.lands(job))
+	tip := e.git("rev-parse", "main")
+	if view["commit"] != tip || view["verified"] != true || e.git("rev-parse", tip+"^") != before {
+		t.Fatalf("landing %v, main is %s on %s", view, tip, before)
+	}
+	second := e.run("[write second.txt]")
+	if view := landView(t, e.lands(second)); view["commit"] != e.git("rev-parse", "main") {
+		t.Fatalf("the next job: %v", view)
+	}
+}
+
 func TestSyncedJobLandsItsChangeAsOneCommit(t *testing.T) {
 	e := newLandEnv(t)
 	writeRepoFile(t, e.repo, "mine.txt", "one\n")
