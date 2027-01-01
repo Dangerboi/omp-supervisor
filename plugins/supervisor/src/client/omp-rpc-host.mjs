@@ -1264,6 +1264,12 @@ function cpuTimes() {
     return { busy, total };
 }
 const readsStdin = op => Object.assign(op, { readsStdin: true });
+const DISK_LIMIT_MS = 3000;
+function orTooSlow(ms, promise) {
+    let timer;
+    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("too slow")), ms); });
+    return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
 // The drive with the least free space among those a checkout fills. Under WSL the distro's disk is a file on a Windows
 // drive, and the space the distro reports for itself is what that file may grow to, not what the drive has.
 export async function freeDisk(folder, release = os.release(), statfs = fs.promises.statfs) {
@@ -1276,11 +1282,11 @@ export async function freeDisk(folder, release = os.release(), statfs = fs.promi
     let least = {};
     for (const disk of /microsoft/i.test(release) ? [folder, "/mnt/c"] : [folder]) {
         try {
-            const { bavail, bsize } = await statfs(disk), mb = Math.floor(bavail * bsize / (1 << 20));
+            const { bavail, bsize } = await orTooSlow(DISK_LIMIT_MS, statfs(disk)), mb = Math.floor(bavail * bsize / (1 << 20));
             if (least.disk === undefined || mb < least.disk_free_mb)
                 least = { disk_free_mb: mb, disk };
         }
-        catch { /* a drive that is not there, or cannot say, sets no limit */ }
+        catch { /* a drive that is not there, hangs, or cannot say sets no limit */ }
     }
     return least;
 }

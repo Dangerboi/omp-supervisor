@@ -188,9 +188,10 @@ func (s *JobStore) probeNamed(l *preparedLaunch, spec jobSpec, remote *remoteMac
 		}
 		return fmt.Errorf("%s is skipped for this session, since it did not answer earlier; nothing was started", spec.Machine)
 	}
+	asked := time.Now()
 	l.hello, err = probeHost(l.ctx, spec.Machine, remote)
 	if err != nil && hostAway(err) {
-		answers, why, wrong := s.placing().wakeHost(l.ctx, spec.Machine, remote)
+		answers, why, wrong := s.wakeHost(l.ctx, spec, spec.Machine, remote, asked)
 		switch {
 		case wrong != nil:
 			return wrong
@@ -217,7 +218,7 @@ func (s *JobStore) probeNamed(l *preparedLaunch, spec jobSpec, remote *remoteMac
 // checkDisk is for new work on a host the caller named: "auto" chose by it, and a continuation goes on where its
 // checkout is.
 func (l *preparedLaunch) checkDisk(spec jobSpec, remote *remoteMachine) error {
-	if l.hello.DiskFreeMB == nil || spec.Sync.Slot != "" || spec.Sync.prior != nil || spec.Sync.propose != nil {
+	if spec.Sync.Slot != "" || spec.Sync.prior != nil || spec.Sync.propose != nil {
 		return nil
 	}
 	where, err := machineEntry(spec.Machine)
@@ -367,7 +368,7 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Jo
 		warnings = append(warnings, hostNote{Text: text})
 	}
 	if l.woken {
-		warnings = append(warnings, hostNote{spec.Machine, spec.Machine + " did not answer, so its start command was run and it was started for this job."})
+		warnings = append(warnings, hostNote{spec.Machine, wokenWarning(spec.Machine)})
 	}
 	for _, text := range l.modelWarnings {
 		warnings = append(warnings, hostNote{spec.Machine, text})
@@ -483,7 +484,7 @@ func continueSyncLater(spec jobSpec, job *Job, remote *remoteMachine, limit time
 	spec.ctx = ctx
 	goSync(func() {
 		defer done()
-		err := store.wakeForContinuation(ctx, spec, remote)
+		err := store.wakeForContinuation(ctx, job, spec, remote)
 		if err == nil {
 			err = store.startPrepared(ctx, job, spec)
 		}
@@ -492,21 +493,32 @@ func continueSyncLater(spec jobSpec, job *Job, remote *remoteMachine, limit time
 	return job, nil
 }
 
-// wakeForContinuation asks only a host that has a start command, so no other continuation waits for a second connection.
-func (s *JobStore) wakeForContinuation(ctx context.Context, spec jobSpec, remote *remoteMachine) error {
-	if remote.Start == nil || s.skips().has(sessionKey(spec.Caller, spec.RootSessionID), spec.Machine) {
+func wokenWarning(machine string) string {
+	return machine + " did not answer, so its start command was run and it was started for this job."
+}
+
+// wakeForContinuation asks only a host that has a start command, so that no other continuation waits for a second
+// connection. The launch that follows goes on also when the host could not be started, and deals with what is wrong.
+func (s *JobStore) wakeForContinuation(ctx context.Context, j *Job, spec jobSpec, remote *remoteMachine) error {
+	if remote.Start == nil {
 		return nil
 	}
-	_, err := probeHost(ctx, spec.Machine, remote)
-	if err == nil || !hostAway(err) {
-		// The start that follows says what is wrong with a host that answers.
+	asked := time.Now()
+	if _, err := probeHost(ctx, spec.Machine, remote); err == nil || !hostAway(err) {
 		return nil
 	}
-	answers, why, wrong := s.placing().wakeHost(ctx, spec.Machine, remote)
-	if wrong != nil || answers {
-		return wrong
+	answers, why, err := s.wakeHost(ctx, spec, spec.Machine, remote, asked)
+	if answers {
+		why = wokenWarning(spec.Machine)
+	} else if why != "" {
+		why = spec.Machine + " did not answer. " + why
 	}
-	return fmt.Errorf("%w. %s", err, why)
+	if why != "" {
+		j.mu.Lock()
+		j.Sync.addWarningsLocked(spec.Machine, why)
+		j.mu.Unlock()
+	}
+	return err
 }
 
 // Called right before a launch line is written, to record what a restart needs to know of it.

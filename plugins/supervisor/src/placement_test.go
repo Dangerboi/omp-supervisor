@@ -228,6 +228,14 @@ func TestParsePlacementConfig(t *testing.T) {
 	}
 }
 
+func TestTheLocalMachineHasNoDiskLimit(t *testing.T) {
+	for _, limit := range []string{"1", "10240"} {
+		if _, err := parseLocal(json.RawMessage(`{"limits":{"min_free_disk_mb":`+limit+`}}`), "repos.json", nil); err == nil || !strings.Contains(err.Error(), "for SSH omp hosts only") {
+			t.Errorf("%s: %v", limit, err)
+		}
+	}
+}
+
 func TestPlacementConfigRefusesBadValues(t *testing.T) {
 	t.Setenv("SUPERVISOR_REMOTE_MACHINES_FILE", "/cfg/machines.json")
 	// load reads repos.json with these entries, and one machine of machines.json.

@@ -223,7 +223,8 @@ func parseLocal(raw json.RawMessage, where string, groups map[string]int) (machi
 		return local, err
 	}
 	// This machine's own disk is not measured.
-	if local.Limits.MinFreeDiskMB != defaultHostLimits.MinFreeDiskMB {
+	var limits map[string]json.RawMessage
+	if json.Unmarshal(fields["limits"], &limits) == nil && limits["min_free_disk_mb"] != nil {
 		return local, fmt.Errorf(`%s: "limits": "min_free_disk_mb" is read for SSH omp hosts only`, where)
 	}
 	if local.Group, err = parseGroup(fields["group"], where, groups); err != nil {

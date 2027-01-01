@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -75,20 +76,21 @@ func TestAContinuedJobStartsItsHost(t *testing.T) {
 	e.final(first)
 	e.down()
 	second := e.job(e.steer(first, "[write second.txt]"))
-	if result := e.final(second); result["status"] != "done" || runs() != 1 || e.branchFile(second, "second.txt") != "second.txt" {
+	result := e.final(second)
+	if result["status"] != "done" || runs() != 1 || e.branchFile(second, "second.txt") != "second.txt" {
 		t.Fatalf("%d runs, %v", runs(), result)
+	}
+	if warnings, _ := json.Marshal(syncOf(t, result)["warnings"]); !strings.Contains(string(warnings), "its start command was run") {
+		t.Fatalf("warnings: %s", warnings)
 	}
 
 	e.startCommand("exit 4", nil)
 	delete(globalStore.placing().starts, e.host.Alias)
 	e.down()
-	failed := e.final(e.job(e.steer(second, "x")))
-	if report, _ := failed["report"].(string); failed["status"] != "error" || !strings.Contains(report, "Its start command failed (exit status 4)") {
-		t.Fatalf("a failed start: %v", failed)
-	}
-	e.up()
-	if result := e.final(e.job(e.steer(second, "[write third.txt]"))); result["status"] != "done" {
-		t.Fatalf("continued once the host is back: %v", result)
+	// Only the question is cut off: the host is back when omp is launched, as after a slow boot.
+	third := e.final(e.job(e.steer(second, "[write third.txt]")))
+	if warnings, _ := json.Marshal(syncOf(t, third)["warnings"]); third["status"] != "done" || !strings.Contains(string(warnings), "Its start command failed (exit status 4)") {
+		t.Fatalf("after a failed start: %v", third)
 	}
 }
 
@@ -132,10 +134,10 @@ func TestAFailedStartIsTriedAgainLater(t *testing.T) {
 func TestAStartCommandHasATimeLimit(t *testing.T) {
 	e := newHoldEnv(t)
 	fastHostStart(t)
-	hostStartLimit = 500 * time.Millisecond
+	hostStartLimit = 2 * time.Second
 	for name, tc := range map[string]struct{ script, want string }{
-		"hangs":   {"sleep 300", "did not finish within 500ms"},
-		"no host": {"true", "still did not answer within 500ms"},
+		"hangs":   {"sleep 300", "did not finish within 2s"},
+		"no host": {"true", "still did not answer within 2s"},
 	} {
 		delete(globalStore.placing().starts, e.host.Alias)
 		e.startCommand(tc.script, nil)
@@ -228,6 +230,134 @@ func TestAutoStartsAHostOnlyWhenNoOtherCanTakeTheJob(t *testing.T) {
 	if refused, out := e.ask("auto", "", "", "x", map[string]any{"sync": map[string]any{"needs": []any{"gpu"}}}); !refused || !strings.Contains(out["__error_text"].(string), "Its start command failed (exit status 1)") {
 		t.Fatalf("a failed start: %v", out)
 	}
+}
+
+func TestAutoGoesOnToTheNextHostThatIsOff(t *testing.T) {
+	e := newHoldEnv(t)
+	fastHostStart(t)
+	runs := e.startCommand(e.brings(), map[string]any{"limits": map[string]any{"min_free_disk_mb": 1 << 40}})
+	start := e.machines[e.host.Alias]["start"]
+	for _, alias := range []string{"a-dead", "z-good"} {
+		e.addHost(alias, nil)
+	}
+	up := filepath.Join(e.bin, "z-up")
+	script, err := os.ReadFile(filepath.Join(e.bin, "z-good"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.write(filepath.Join(e.bin, "z-good"), "[ -e "+shellQuote(up)+" ] || { echo 'z-good: refused' >&2; exit 255; }\n"+string(script))
+	e.write(filepath.Join(e.bin, "a-dead"), "echo 'a-dead: refused' >&2\nexit 255\n")
+	e.write(filepath.Join(e.bin, "fail"), "exit 7\n")
+	e.write(filepath.Join(e.bin, "z-start"), ": > "+shellQuote(up)+"\n")
+	e.machines["a-dead"]["start"] = []string{filepath.Join(e.bin, "fail")}
+	e.machines["z-good"]["start"] = []string{filepath.Join(e.bin, "z-start")}
+	e.machines[e.host.Alias]["start"] = start
+	e.save()
+	e.down()
+	refused, receipt := e.ask("auto", "skip", "s1", "[write z.txt]", nil)
+	if refused || receipt["machine"] != "z-good" || runs() != 1 {
+		t.Fatalf("%d runs, %v", runs(), receipt)
+	}
+	_, left := leftOutOf(t, receipt)
+	if !strings.Contains(left["a-dead"], "Its start command failed (exit status 7)") || !strings.Contains(left[e.host.Alias], "too little disk space") {
+		t.Fatalf("left out: %v", left)
+	}
+	if result := e.final(e.job(receipt)); result["status"] != "done" {
+		t.Fatalf("result: %v", result)
+	}
+}
+
+func TestAutoNeitherAsksAboutNorSkipsAHostItWouldStart(t *testing.T) {
+	e := newHoldEnv(t)
+	fastHostStart(t)
+	runs := e.startCommand(e.brings(), nil)
+	e.addHost("plain", nil)
+	e.down()
+	for _, mode := range []string{"ask", "skip"} {
+		if refused, receipt := e.ask("auto", mode, "s1", "x", nil); refused || receipt["machine"] != "plain" || receipt["host_down"] != nil || runs() != 0 {
+			t.Fatalf("%s: %d runs, %v", mode, runs(), receipt)
+		}
+	}
+	refused, receipt := e.ask(e.host.Alias, "skip", "s1", "[write n.txt]", nil)
+	if refused || runs() != 1 {
+		t.Fatalf("the same session names it: %d runs, %v", runs(), receipt)
+	}
+}
+
+func TestACanceledJobStartsNoHost(t *testing.T) {
+	e := newHoldEnv(t)
+	fastHostStart(t)
+	runs := e.startCommand("exit 1", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	target := remoteMachine{SSHHost: e.host.Alias, Command: "x", Home: e.host.Home, Start: json.RawMessage(`["` + filepath.Join(e.bin, "start-host") + `"]`)}
+	spec := jobSpec{Sync: &syncSpec{}}
+	if answers, why, err := globalStore.wakeHost(ctx, spec, e.host.Alias, &target, time.Now()); answers || why != "" || err != nil {
+		t.Fatalf("canceled: %v %q %v", answers, why, err)
+	}
+	spec.Sync.Slot = "slot"
+	if answers, why, err := globalStore.wakeHost(context.Background(), spec, e.host.Alias, &target, time.Now()); answers || why != "" || err != nil {
+		t.Fatalf("a moved subagent: %v %q %v", answers, why, err)
+	}
+	globalStore.placing().wg.Wait()
+	if runs() != 0 {
+		t.Fatalf("%d runs", runs())
+	}
+}
+
+func TestACorrectedStartCommandRunsAtOnce(t *testing.T) {
+	e := newHoldEnv(t)
+	fastHostStart(t)
+	e.startCommand("exit 1", nil)
+	e.down()
+	if refused, out := e.ask(e.host.Alias, "", "", "x", nil); !refused {
+		t.Fatalf("a failing start: %v", out)
+	}
+	fixed := filepath.Join(e.bin, "fixed")
+	e.write(fixed, e.brings()+"\n")
+	e.setMachine(e.host.Alias, e.host.Home, map[string]any{"start": []string{fixed}})
+	if refused, out := e.ask(e.host.Alias, "", "", "x", nil); refused {
+		t.Fatalf("after the correction: %v", out)
+	}
+}
+
+func TestRetryDuringAStartThatFailsRunsItAgain(t *testing.T) {
+	e := newHoldEnv(t)
+	fastHostStart(t)
+	gate := filepath.Join(e.bin, "gate")
+	// The first run waits for the gate and fails; a second one works.
+	runs := e.startCommand("[ $(wc -l < "+shellQuote(filepath.Join(e.bin, "starts"))+") -gt 1 ] && { "+e.brings()+"; exit 0; }\nwhile [ ! -e "+shellQuote(gate)+" ]; do sleep 0.02; done; exit 1", nil)
+	e.down()
+	done := make(chan map[string]any, 1)
+	args := e.args("[write r.txt]")
+	args["machine"], args["host_down"], args["root_session_id"] = e.host.Alias, "ask", "s1"
+	go func() {
+		_, out := callTool(t, handleRun, args)
+		done <- out
+	}()
+	e.until("the first run", func() bool { return runs() == 1 })
+	e.hosts("retry", e.host.Alias, "s1")
+	if err := os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if result := e.final(e.job(<-done)); result["status"] != "done" || runs() != 2 {
+		t.Fatalf("%d runs, %v", runs(), result)
+	}
+}
+
+func TestWhatAStartCommandLeavesRunningGoesOn(t *testing.T) {
+	e := newHoldEnv(t)
+	fastHostStart(t)
+	alive, gate := filepath.Join(e.bin, "alive"), filepath.Join(e.bin, "gate")
+	e.startCommand("(while [ ! -e "+shellQuote(gate)+" ]; do sleep 0.02; done; echo still here; echo on stderr >&2; : > "+shellQuote(alive)+") &\n"+e.brings(), nil)
+	e.down()
+	if refused, out := e.ask(e.host.Alias, "", "", "x", nil); refused {
+		t.Fatalf("run: %v", out)
+	}
+	if err := os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.until("the background process to print and go on", func() bool { _, err := os.Stat(alive); return err == nil })
 }
 
 func TestAStartCommandIsAList(t *testing.T) {

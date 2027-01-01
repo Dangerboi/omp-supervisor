@@ -179,6 +179,10 @@ test("the free disk space is that of the fullest drive, the Windows one under WS
 	expect(await freeDisk(folder, wsl, statfs)).toEqual({ disk_free_mb: 3, disk: "/" });
 	delete free["/"];
 	expect(await freeDisk(folder, wsl, statfs)).toEqual({});
+	// A drive that hangs must not make the host look off.
+	const hangs = (at: string) => (at === "/" ? statfs(at) : new Promise<never>(() => {}));
+	free["/"] = 7;
+	expect(await freeDisk(folder, wsl, hangs)).toEqual({ disk_free_mb: 7, disk: "/" });
 });
 
 async function collectExtras(host: Host, source: Source) {

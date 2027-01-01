@@ -325,7 +325,7 @@ To change the limits, add to a host's entry in `machines.json`:
 }
 ```
 
-**Disk space** counts for new jobs on a named `machine` too: one on a host with less than `min_free_disk_mb` is refused before files are sent. The host reports the drive its checkouts are on. Under WSL it also looks at the Windows drive `C:`, where the distro's disk file usually grows, and reports the one with less room. A continued job goes on whatever is free, and a launcher from an older version reports nothing and is not checked; update it with `/supervisor target add`.
+**Disk space** counts for new jobs on a named `machine` too: one on a host with less than `min_free_disk_mb` is refused before files are sent. The host reports the drive of `~/.omp/supervisor-host`, where the checkouts are. Under WSL it also looks at the Windows drive `C:`, where the distro's disk file usually grows, and reports the one with less room. A continued job goes on whatever is free, and a launcher from an older version reports nothing and is not checked; update it with `/supervisor target add`.
 
 A mistake in these settings refuses launches with `auto`, one in a host's own `tags` also launches that name the host and have `needs`, and one in its `limits` every new synced job that names it. `remote` op `machines` shows a `placement` row per machine once any of them is set or `auto` has been used: agents in use, the limit, the group, the tags, why it is full, and the latest load and free disk space while the hub is measuring.
 
@@ -441,12 +441,14 @@ With `start` in a host's entry in `machines.json`, the Supervisor starts a host 
 
 The list is a program and its arguments. It runs on the Supervisor's machine as the user the Supervisor runs as, without a shell, so name the program with its full path. Only `machines.json` can set it, never a file of a repo.
 
-- **The launch waits** until the host answers, for at most 2 minutes together with the command. Jobs that need the same host meanwhile share one start, and a warning on each job started this way says so.
+- **The launch waits** until the host answers, for at most 2 minutes together with the command. Jobs that need the same host meanwhile share one start, and a warning on each of them says so.
 - **When it fails**, the launch goes on as without `start`, and the reason says what happened. What the command printed is in the Supervisor's log only.
-- **It is tried again** after 10 minutes at the earliest while a job waits for the host, or at once when you choose **Retry**.
-- **`auto`** starts a host only when no host that answers can take the job, and only one that could.
-- **A continued synced job** starts its host too. Jobs without `sync`, moved subagents, and jobs that lost their connection do not.
+- **It is tried again** after 10 minutes at the earliest, or at once when you choose **Retry** or change the command. A command that was running when the Supervisor was restarted may be run a second time.
+- **`auto`** starts a host only when no host that answers can take the job, and only one that could. Several are tried one after the other within the same 2 minutes. A host it does not need is neither started nor asked about.
+- **A continued synced job** starts its host too. Jobs without `sync`, moved subagents, jobs that lost their connection and jobs that go on after a quota pause do not.
 - **A host you skipped**, and one that answers with an error, is not started.
+
+A WSL distro started over ssh shows no windows of Linux programs on the Windows desktop until `wsl --shutdown` and a normal start.
 
 `/supervisor target add` keeps the setting when you add the host again.
 

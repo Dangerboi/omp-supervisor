@@ -246,17 +246,22 @@ func (p *placer) probeAll(ctx context.Context, ask placementAsk, pool hostPool) 
 	hellos := make([]*hostHello, len(pool.aliases))
 	var probes sync.WaitGroup
 	for i, alias := range pool.aliases {
-		host, target := pool.config.machines[alias], *pool.hosts[alias]
-		candidates[i] = hostCandidate{Machine: alias, Platform: canonicalPlatform(target.Platform), Tags: host.Tags, Limits: host.Limits}
 		probes.Add(1)
 		go func() {
 			defer probes.Done()
-			hellos[i], errs[i] = p.probe(ctx, ask, &target, &candidates[i])
-			candidates[i].History = p.loads.of(alias)
+			candidates[i], hellos[i], errs[i] = p.probeOne(ctx, ask, pool, alias)
 		}()
 	}
 	probes.Wait()
 	return candidates, hellos, cmp.Or(errs...)
+}
+
+func (p *placer) probeOne(ctx context.Context, ask placementAsk, pool hostPool, alias string) (hostCandidate, *hostHello, error) {
+	host, target := pool.config.machines[alias], *pool.hosts[alias]
+	c := hostCandidate{Machine: alias, Platform: canonicalPlatform(target.Platform), Tags: host.Tags, Limits: host.Limits}
+	hello, err := p.probe(ctx, ask, &target, &c)
+	c.History = p.loads.of(alias)
+	return c, hello, err
 }
 
 func (p *placer) couldMeet(c hostCandidate, target *remoteMachine, needs []string) bool {
@@ -329,6 +334,7 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *preparedLaunch, err error) {
 	}
 	p := s.placing()
 	ask := s.placementAsk(ctx, spec, needs, syncRepoKey(hub, placed.snap.CommonDir))
+	asked := time.Now()
 	candidates, hellos, err := p.probeAll(ctx, ask, pool)
 	p.sample(pool.all)
 	if err != nil {
@@ -339,18 +345,35 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *preparedLaunch, err error) {
 		return p.slots.reserve(ctx, placementRequest{Needs: needs}, candidates, pool.config.groups, s.runningAgents, time.Now())
 	}
 	chosen, slot := choose()
-	if slot == nil {
-		woken, tried, err := p.wakeForPlacement(ctx, needs, candidates, pool, s.runningAgents().counts())
-		if err == nil && woken != "" {
-			candidates, hellos, err = p.probeAll(ctx, ask, pool)
+	// Hosts that are off are started one after the other, and all of them share one limit.
+	startCtx, endStarts := context.WithTimeout(ctx, hostStartLimit)
+	defer endStarts()
+	tried := map[string]bool{}
+	for i := 0; slot == nil && i < len(candidates) && startCtx.Err() == nil; i++ {
+		c := &candidates[i]
+		target := pool.hosts[c.Machine]
+		// What it last said of its memory was before it went off.
+		off := hostCandidate{Machine: c.Machine, Limits: c.Limits}
+		if c.Unreachable == "" || !p.couldMeet(*c, target, needs) || off.full(s.runningAgents().counts(), pool.config.groups, time.Now()) != "" {
+			continue
 		}
+		answers, why, err := s.wakeHost(startCtx, spec, c.Machine, target, asked)
 		if err != nil {
 			return nil, err
 		}
-		if tried {
-			chosen, slot = choose()
+		if why != "" {
+			tried[c.Machine] = true
+			c.Unreachable = withWhy(c.Unreachable, why)
 		}
-		placed.woken = woken != "" && chosen.Machine == woken
+		if answers {
+			if *c, hellos[i], err = p.probeOne(ctx, ask, pool, c.Machine); err != nil {
+				return nil, err
+			}
+		}
+		if answers || why != "" {
+			chosen, slot = choose()
+			placed.woken = answers && chosen.Machine == c.Machine
+		}
 	}
 	placed.placement, placed.slot = &chosen, slot
 	var could []string
@@ -359,8 +382,14 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *preparedLaunch, err error) {
 			if c.Unreachable == "" {
 				continue
 			}
-			placed.down = append(placed.down, s.noteHostDown(ctx, spec, c.Machine, c.Unreachable, pool.hosts[c.Machine]))
-			if p.couldMeet(candidates[i], pool.hosts[c.Machine], needs) {
+			target := pool.hosts[c.Machine]
+			fits := p.couldMeet(candidates[i], target, needs)
+			if target.Start != nil && !tried[c.Machine] && (slot != nil || !fits || spec.HostDown == hostDownSkip) {
+				// A job that needs it starts it, so there is nothing to ask, and no reason to skip it.
+				continue
+			}
+			placed.down = append(placed.down, s.noteHostDown(ctx, spec, c.Machine, c.Unreachable, target))
+			if fits {
 				could = append(could, c.Machine)
 			}
 		}
