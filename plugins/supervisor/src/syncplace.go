@@ -580,9 +580,14 @@ func (p *placer) hello(ctx context.Context, alias string, target *remoteMachine,
 func hostLoadOf(ctx context.Context, target *remoteMachine) (hostLoad, error) {
 	const op = "host_load"
 	var load hostLoad
-	err := hostCall(ctx, target, op, map[string]string{"op": op}, nil, func(line []byte, _ io.Reader) error {
+	host, request := helloKey("", target), map[string]any{"op": op}
+	if skip := hungDisks.of(host, time.Now()); len(skip) > 0 {
+		request["skip_disks"] = skip
+	}
+	err := hostCall(ctx, target, op, request, nil, func(line []byte, _ io.Reader) error {
 		return hostReply(op, line, &load, func() bool { return load.MemTotalMB > 0 })
 	})
+	hungDisks.note(host, load.Hangs, time.Now())
 	return load, err
 }
 

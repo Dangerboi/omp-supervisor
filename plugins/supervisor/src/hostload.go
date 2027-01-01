@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +25,39 @@ type hostLoad struct {
 type hostDisk struct {
 	DiskFreeMB *int   `json:"disk_free_mb,omitempty"`
 	Disk       string `json:"disk,omitempty"`
+	// Hangs are the drives that gave no answer.
+	Hangs []string `json:"disk_hangs,omitempty"`
+}
+
+const hungDiskRest = 10 * time.Minute
+
+// hungDisks are the drives a host is not asked about for now: each question to one leaves a process behind there.
+var hungDisks = hungDiskList{until: map[string]map[string]time.Time{}}
+
+type hungDiskList struct {
+	mu    sync.Mutex
+	until map[string]map[string]time.Time
+}
+
+func (h *hungDiskList) note(host string, disks []string, now time.Time) {
+	if len(disks) == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.until[host] == nil {
+		h.until[host] = map[string]time.Time{}
+	}
+	for _, disk := range disks {
+		h.until[host][disk] = now.Add(hungDiskRest)
+	}
+}
+
+func (h *hungDiskList) of(host string, now time.Time) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	maps.DeleteFunc(h.until[host], func(_ string, until time.Time) bool { return !now.Before(until) })
+	return slices.Sorted(maps.Keys(h.until[host]))
 }
 
 func (d hostDisk) tooFull(limits hostLimits) string {

@@ -1264,15 +1264,18 @@ function cpuTimes() {
     return { busy, total };
 }
 const readsStdin = op => Object.assign(op, { readsStdin: true });
+class TooSlow extends Error {}
 const DISK_LIMIT_MS = 3000;
 function orTooSlow(ms, promise) {
     let timer;
-    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("too slow")), ms); });
+    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new TooSlow()), ms); });
     return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 // The drive with the least free space among those a checkout fills. Under WSL the distro's disk is a file on a Windows
 // drive, and the space the distro reports for itself is what that file may grow to, not what the drive has.
-export async function freeDisk(folder, release = os.release(), statfs = fs.promises.statfs) {
+// A question that hangs keeps this process from ending, so the hub passes the drives that did not answer as skip for a
+// while.
+export async function freeDisk(folder, skip, release = os.release(), statfs = fs.promises.statfs) {
     // Node before 18.15 has none.
     if (!statfs)
         return {};
@@ -1280,18 +1283,25 @@ export async function freeDisk(folder, release = os.release(), statfs = fs.promi
     while (!fs.existsSync(folder) && path.dirname(folder) !== folder)
         folder = path.dirname(folder);
     let least = {};
+    const hangs = [];
     for (const disk of /microsoft/i.test(release) ? [folder, "/mnt/c"] : [folder]) {
+        if (Array.isArray(skip) && skip.includes(disk))
+            continue;
         try {
             const { bavail, bsize } = await orTooSlow(DISK_LIMIT_MS, statfs(disk)), mb = Math.floor(bavail * bsize / (1 << 20));
             if (least.disk === undefined || mb < least.disk_free_mb)
                 least = { disk_free_mb: mb, disk };
         }
-        catch { /* a drive that is not there, hangs, or cannot say sets no limit */ }
+        catch (error) {
+            // A drive that is not there, hangs, or cannot say sets no limit.
+            if (error instanceof TooSlow)
+                hangs.push(disk);
+        }
     }
-    return least;
+    return hangs.length ? { ...least, disk_hangs: hangs } : least;
 }
 const SYNC_OPS = {
-    async host_load(_request, { paths }) {
+    async host_load(request, { paths }) {
         const before = cpuTimes();
         await new Promise(resolve => setTimeout(resolve, Number(process.env.OMP_SUPERVISOR_LOAD_MS) || 1000));
         const after = cpuTimes(), total = after.total - before.total;
@@ -1301,7 +1311,7 @@ const SYNC_OPS = {
         await sendReply({
             type: "host_load", mem_available_mb: available, mem_total_mb: installed,
             cpu_percent: total > 0 ? Math.min(100, Math.max(0, (after.busy - before.busy) / total * 100)) : 0,
-            ...await freeDisk(paths.root),
+            ...await freeDisk(paths.root, request.skip_disks),
         });
     },
     async hello(request, { binary, paths }) {
@@ -1314,7 +1324,7 @@ const SYNC_OPS = {
         await sendReply({
             type: "hello", protocol: HOST_PROTOCOL, platform: process.platform, tools, omp,
             takes_session_id: versionAtLeast(omp, SESSION_ID_SINCE) === true,
-            ...await freeDisk(paths.root),
+            ...await freeDisk(paths.root, request.skip_disks),
         });
     },
     async sync_have(request, { paths }) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -467,9 +468,9 @@ func TestAHostWithTooLittleDiskSpaceTakesNoNewJob(t *testing.T) {
 		disk hostDisk
 		want string
 	}{
-		"enough":       {hostDisk{megabytes(10240), "/srv"}, ""},
-		"too little":   {hostDisk{megabytes(10239), "/mnt/c"}, "too little disk space: 10239 MB free on the drive of /mnt/c, under the minimum of 10240 MB"},
-		"none left":    {hostDisk{megabytes(0), "/srv"}, "too little disk space: 0 MB free on the drive of /srv, under the minimum of 10240 MB"},
+		"enough":       {hostDisk{DiskFreeMB: megabytes(10240), Disk: "/srv"}, ""},
+		"too little":   {hostDisk{DiskFreeMB: megabytes(10239), Disk: "/mnt/c"}, "too little disk space: 10239 MB free on the drive of /mnt/c, under the minimum of 10240 MB"},
+		"none left":    {hostDisk{DiskFreeMB: megabytes(0), Disk: "/srv"}, "too little disk space: 0 MB free on the drive of /srv, under the minimum of 10240 MB"},
 		"old launcher": {hostDisk{}, ""},
 	} {
 		c := hostCandidate{Machine: "box", Limits: defaultHostLimits, History: loadHistory{{now, hostLoad{MemAvailableMB: 1 << 20, hostDisk: tc.disk}}}}
@@ -504,5 +505,48 @@ func TestAHostWithTooLittleDiskSpaceTakesNoNewJob(t *testing.T) {
 	e.up()
 	if result := e.final(job); result["status"] != "error" || !strings.Contains(result["report"].(string), "too little disk space") {
 		t.Fatalf("held: %v", result)
+	}
+}
+
+func TestADriveThatHangsIsNotAskedAboutAgainForAWhile(t *testing.T) {
+	e := newHoldEnv(t)
+	log := filepath.Join(e.bin, "asked")
+	e.addHost("slow", nil)
+	e.write(filepath.Join(e.bin, "slow"), `read -r line
+echo "$line" >> `+shellQuote(log)+`
+case $line in
+*host_load*) echo '{"type":"host_load","mem_available_mb":9000,"mem_total_mb":9000,"cpu_percent":1,"disk_free_mb":50000,"disk":"/home"}' ;;
+*) echo '{"type":"hello","protocol":`+strconv.Itoa(hostProtocol)+`,"platform":"linux","disk_free_mb":50000,"disk":"/home","disk_hangs":["/mnt/c"]}' ;;
+esac
+`)
+	target, err := resolveRemoteMachine("slow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hungDisks.until = map[string]map[string]time.Time{} })
+	ask := func() {
+		t.Helper()
+		if _, err := probeHost(context.Background(), "slow", target); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hostLoadOf(context.Background(), target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask()
+	ask()
+	data, _ := os.ReadFile(log)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 4 || strings.Contains(lines[0], "skip_disks") {
+		t.Fatalf("asked: %q", lines)
+	}
+	for _, line := range lines[1:] {
+		if !strings.Contains(line, `"skip_disks":["/mnt/c"]`) {
+			t.Fatalf("asked again about a drive that hangs: %q", lines)
+		}
+	}
+	host := helloKey("", target)
+	if left := hungDisks.of(host, time.Now().Add(hungDiskRest+time.Minute)); len(left) != 0 {
+		t.Fatalf("never asked about again: %q", left)
 	}
 }

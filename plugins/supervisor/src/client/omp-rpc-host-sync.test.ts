@@ -171,18 +171,23 @@ test("the free disk space is that of the fullest drive, the Windows one under WS
 		return { bavail: free[at], bsize: 1 << 20 };
 	};
 	const wsl = "6.6.87.2-microsoft-standard-WSL2", folder = "/no-such-folder/of/checkouts";
-	expect(await freeDisk(folder, "7.0.0-generic", statfs)).toEqual({ disk_free_mb: 900, disk: "/" });
-	expect(await freeDisk(folder, wsl, statfs)).toEqual({ disk_free_mb: 5, disk: "/mnt/c" });
+	expect(await freeDisk(folder, undefined, "7.0.0-generic", statfs)).toEqual({ disk_free_mb: 900, disk: "/" });
+	expect(await freeDisk(folder, undefined, wsl, statfs)).toEqual({ disk_free_mb: 5, disk: "/mnt/c" });
 	free["/"] = 3;
-	expect(await freeDisk(folder, wsl, statfs)).toEqual({ disk_free_mb: 3, disk: "/" });
+	expect(await freeDisk(folder, undefined, wsl, statfs)).toEqual({ disk_free_mb: 3, disk: "/" });
 	delete free["/mnt/c"];
-	expect(await freeDisk(folder, wsl, statfs)).toEqual({ disk_free_mb: 3, disk: "/" });
+	expect(await freeDisk(folder, undefined, wsl, statfs)).toEqual({ disk_free_mb: 3, disk: "/" });
 	delete free["/"];
-	expect(await freeDisk(folder, wsl, statfs)).toEqual({});
+	expect(await freeDisk(folder, undefined, wsl, statfs)).toEqual({});
 	// A drive that hangs must not make the host look off.
 	const hangs = (at: string) => (at === "/" ? statfs(at) : new Promise<never>(() => {}));
 	free["/"] = 7;
-	expect(await freeDisk(folder, wsl, hangs)).toEqual({ disk_free_mb: 7, disk: "/" });
+	expect(await freeDisk(folder, undefined, wsl, hangs)).toEqual({ disk_free_mb: 7, disk: "/", disk_hangs: ["/mnt/c"] });
+	// Once the hub knows, that drive is not touched again, and the other still counts.
+	const asked: string[] = [];
+	const counted = (at: string) => (asked.push(at), hangs(at));
+	expect(await freeDisk(folder, ["/mnt/c"], wsl, counted)).toEqual({ disk_free_mb: 7, disk: "/" });
+	expect(asked).toEqual(["/"]);
 });
 
 async function collectExtras(host: Host, source: Source) {
