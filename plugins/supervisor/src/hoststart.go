@@ -26,7 +26,7 @@ var (
 // hostStart is one run of a host's start command, shared by every job that needs the host. failure and ended are
 // written before done is closed.
 type hostStart struct {
-	// of is the command and the host it was for, as machines.json had them.
+	// of is the host's entry in machines.json as it was.
 	of      string
 	done    chan struct{}
 	ended   time.Time
@@ -99,14 +99,18 @@ func (s *JobStore) wakeHost(ctx context.Context, spec jobSpec, alias string, tar
 	}
 	select {
 	case <-ctx.Done():
-		return false, "Its start command has not finished yet.", nil
+		return false, startUnfinished, nil
 	case <-run.done:
 	}
 	return run.failure == "", run.failure, nil
 }
 
 func (p *placer) startOf(alias string, target *remoteMachine, command []string, asked time.Time) *hostStart {
-	of := helloKey(alias, target) + "\x00" + strings.Join(command, "\x00")
+	entry, err := json.Marshal(target)
+	if err != nil {
+		return nil
+	}
+	of := string(entry)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if run := p.starts[alias]; run != nil && run.answersFor(of, asked) {
@@ -140,7 +144,10 @@ func (p *placer) forgetStart(alias string) {
 	}
 }
 
-const startNotRun = "Its start command could not be run; the Supervisor's log says why."
+const (
+	startNotRun     = "Its start command could not be run; the Supervisor's log says why."
+	startUnfinished = "It is still being started."
+)
 
 // runHostStart returns "" once the host answers. What the command printed goes to the log only: the reason is shown to
 // every caller that may use the host.
@@ -150,20 +157,23 @@ func runHostStart(ctx context.Context, alias string, target *remoteMachine, comm
 	// A file and no pipe: what the command leaves running in the background may go on printing.
 	output, err := os.CreateTemp("", "supervisor-start-*.log")
 	if err != nil {
-		log.Printf("the start command of %s could not be run: %v", alias, err)
-		return startNotRun
+		log.Printf("what the start command of %s prints cannot be kept: %v", alias, err)
+	} else {
+		defer func() {
+			output.Close()
+			os.Remove(output.Name())
+		}()
 	}
-	defer func() {
-		output.Close()
-		os.Remove(output.Name())
-	}()
 	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
 	configureChildProcess(cmd)
 	cmd.Cancel = func() error {
 		killProcessGroup(cmd.Process.Pid)
 		return cmd.Process.Kill()
 	}
-	cmd.Dir, cmd.Stdout, cmd.Stderr = homeDir(), output, output
+	cmd.Dir = homeDir()
+	if output != nil {
+		cmd.Stdout, cmd.Stderr = output, output
+	}
 	log.Printf("%s does not answer; running its start command", alias)
 	if err := cmd.Run(); err != nil {
 		log.Printf("the start command of %s failed: %v\n%s", alias, err, sanitizeSecretString(endOf(output, 4096)))
@@ -184,7 +194,7 @@ func runHostStart(ctx context.Context, alias string, target *remoteMachine, comm
 		}
 		select {
 		case <-ctx.Done():
-			log.Printf("%s does not answer after its start command: %v", alias, err)
+			log.Printf("%s does not answer after its start command: %v\n%s", alias, err, sanitizeSecretString(endOf(output, 4096)))
 			return fmt.Sprintf("Its start command ran, and it still did not answer within %s.", hostStartLimit)
 		case <-time.After(hostStartProbe):
 		}
@@ -192,6 +202,9 @@ func runHostStart(ctx context.Context, alias string, target *remoteMachine, comm
 }
 
 func endOf(file *os.File, limit int64) string {
+	if file == nil {
+		return ""
+	}
 	info, err := file.Stat()
 	if err != nil {
 		return ""

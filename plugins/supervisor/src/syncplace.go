@@ -341,12 +341,13 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *preparedLaunch, err error) {
 		return nil, err
 	}
 
-	choose := func() (placement, *reservation) {
-		return p.slots.reserve(ctx, placementRequest{Needs: needs}, candidates, pool.config.groups, s.runningAgents, time.Now())
+	choose := func(among []hostCandidate) (placement, *reservation) {
+		return p.slots.reserve(ctx, placementRequest{Needs: needs}, among, pool.config.groups, s.runningAgents, time.Now())
 	}
-	chosen, slot := choose()
-	// Hosts that are off are started one after the other, and all of them share one limit.
-	startCtx, endStarts := context.WithTimeout(ctx, hostStartLimit)
+	chosen, slot := choose(candidates)
+	// Hosts that are off are started one after the other, and all of them share one limit: that of a single start, and a
+	// little more, so that the first one ends by its own and can say what happened.
+	startCtx, endStarts := context.WithTimeout(ctx, hostStartLimit+hostStartProbe)
 	defer endStarts()
 	tried := map[string]bool{}
 	for i := 0; slot == nil && i < len(candidates) && startCtx.Err() == nil; i++ {
@@ -362,7 +363,7 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *preparedLaunch, err error) {
 			return nil, err
 		}
 		if why != "" {
-			tried[c.Machine] = true
+			tried[c.Machine] = why != startUnfinished
 			c.Unreachable = withWhy(c.Unreachable, why)
 		}
 		if answers {
@@ -371,8 +372,11 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *preparedLaunch, err error) {
 			}
 		}
 		if answers || why != "" {
-			chosen, slot = choose()
-			placed.woken = answers && chosen.Machine == c.Machine
+			// The others were turned down by what they said before the start, which is no reason to take one now.
+			again, got := choose(candidates[i : i+1])
+			others := slices.DeleteFunc(chosen.LeftOut, func(host leftOutHost) bool { return host.Machine == c.Machine })
+			again.LeftOut = append(others, again.LeftOut...)
+			chosen, slot, placed.woken = again, got, got != nil
 		}
 	}
 	placed.placement, placed.slot = &chosen, slot

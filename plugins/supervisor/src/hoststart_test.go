@@ -284,6 +284,55 @@ func TestAutoNeitherAsksAboutNorSkipsAHostItWouldStart(t *testing.T) {
 	}
 }
 
+func TestAutoDoesNotSkipAHostThatIsStillBeingStarted(t *testing.T) {
+	e := newHoldEnv(t)
+	fastHostStart(t)
+	hostStartLimit = 2 * time.Second
+	gate := filepath.Join(e.bin, "gate")
+	e.startCommand("while [ ! -e "+shellQuote(gate)+" ]; do sleep 0.02; done; "+e.brings(), nil)
+	e.addHost("a-dead", nil)
+	e.write(filepath.Join(e.bin, "a-dead"), "echo 'a-dead: refused' >&2\nexit 255\n")
+	e.write(filepath.Join(e.bin, "slow-fail"), "sleep 1.5\nexit 7\n")
+	e.machines["a-dead"]["start"] = []string{filepath.Join(e.bin, "slow-fail")}
+	e.save()
+	e.down()
+	refused, out := e.ask("auto", "skip", "s1", "x", nil)
+	text, _ := out["__error_text"].(string)
+	if !refused || !strings.Contains(text, "Its start command failed (exit status 7)") || !strings.Contains(text, startUnfinished) || strings.Contains(text, "from now on: a-dead, "+e.host.Alias) {
+		t.Fatalf("auto: %v", out)
+	}
+	if err := os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if refused, out := e.ask(e.host.Alias, "skip", "s1", "x", nil); refused {
+		t.Fatalf("the same session, once it is up: %v", out)
+	}
+}
+
+func TestASkipDuringALaunchKeepsItsHostOff(t *testing.T) {
+	e := newHoldEnv(t)
+	runs := e.startCommand("exit 1", nil)
+	if refused, out := e.hosts("skip", e.host.Alias, "s1"); refused {
+		t.Fatal(out)
+	}
+	target := remoteMachine{Start: json.RawMessage(`["` + filepath.Join(e.bin, "start-host") + `"]`)}
+	// Also for a caller that says nothing about hosts that are down.
+	answers, why, err := globalStore.wakeHost(context.Background(), jobSpec{RootSessionID: "s1", Sync: &syncSpec{}}, e.host.Alias, &target, time.Now())
+	globalStore.placing().wg.Wait()
+	if answers || why != "" || err != nil || runs() != 0 {
+		t.Fatalf("%v %q %v, %d runs", answers, why, err, runs())
+	}
+}
+
+func TestAStartThatWorkedCountsForAQuestionAskedBefore(t *testing.T) {
+	ended := time.Now()
+	run := &hostStart{of: "box", done: make(chan struct{}), ended: ended}
+	close(run.done)
+	if !run.answersFor("box", ended.Add(-time.Minute)) || run.answersFor("box", ended.Add(time.Second)) || run.answersFor("changed", ended.Add(-time.Minute)) {
+		t.Fatal("a start that worked counts for the jobs that asked before it ended, and only for the same entry")
+	}
+}
+
 func TestACanceledJobStartsNoHost(t *testing.T) {
 	e := newHoldEnv(t)
 	fastHostStart(t)
