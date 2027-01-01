@@ -16,6 +16,21 @@ type hostLoad struct {
 	MemAvailableMB int     `json:"mem_available_mb"`
 	MemTotalMB     int     `json:"mem_total_mb"`
 	CPUPercent     float64 `json:"cpu_percent"`
+	hostDisk
+}
+
+// hostDisk is the drive with the least free space among those a checkout fills. A launcher from before it was
+// reported leaves it out, and so does a host that cannot say.
+type hostDisk struct {
+	DiskFreeMB *int   `json:"disk_free_mb,omitempty"`
+	Disk       string `json:"disk,omitempty"`
+}
+
+func (d hostDisk) tooFull(limits hostLimits) string {
+	if d.DiskFreeMB == nil || *d.DiskFreeMB >= limits.MinFreeDiskMB {
+		return ""
+	}
+	return fmt.Sprintf("%d MB free on the drive of %s, under the minimum of %d MB", *d.DiskFreeMB, hostText(d.Disk), limits.MinFreeDiskMB)
 }
 
 const (

@@ -117,6 +117,8 @@ type preparedLaunch struct {
 	access         *modelAccess
 	lease          *gatewayLease
 	modelWarnings  []string
+	// woken says that the host gave no answer and its start command started it.
+	woken bool
 	// started says that the job exists, or a held one has been taken up: the launch limit is over,
 	// and the lease is the job's.
 	started bool
@@ -186,7 +188,20 @@ func (s *JobStore) probeNamed(l *preparedLaunch, spec jobSpec, remote *remoteMac
 		}
 		return fmt.Errorf("%s is skipped for this session, since it did not answer earlier; nothing was started", spec.Machine)
 	}
-	if l.hello, err = probeHost(l.ctx, spec.Machine, remote); err != nil {
+	l.hello, err = probeHost(l.ctx, spec.Machine, remote)
+	if err != nil && hostAway(err) {
+		answers, why, wrong := s.placing().wakeHost(l.ctx, spec.Machine, remote)
+		switch {
+		case wrong != nil:
+			return wrong
+		case answers:
+			l.woken = true
+			l.hello, err = probeHost(l.ctx, spec.Machine, remote)
+		case why != "":
+			err = fmt.Errorf("%w. %s", err, why)
+		}
+	}
+	if err != nil {
 		if spec.release != nil || !spec.canAnswer() || !hostAway(err) {
 			return err
 		}
@@ -194,6 +209,27 @@ func (s *JobStore) probeNamed(l *preparedLaunch, spec jobSpec, remote *remoteMac
 		if l.held, err = heldOrRefused(spec, false, []string{spec.Machine}, l.down, err); err != nil {
 			return err
 		}
+		return nil
+	}
+	return l.checkDisk(spec, remote)
+}
+
+// checkDisk is for new work on a host the caller named: "auto" chose by it, and a continuation goes on where its
+// checkout is.
+func (l *preparedLaunch) checkDisk(spec jobSpec, remote *remoteMachine) error {
+	if l.hello.DiskFreeMB == nil || spec.Sync.Slot != "" || spec.Sync.prior != nil || spec.Sync.propose != nil {
+		return nil
+	}
+	where, err := machineEntry(spec.Machine)
+	if err != nil {
+		return err
+	}
+	limits, err := parseLimits(remote.Limits, where)
+	if err != nil {
+		return unreadable(err)
+	}
+	if reason := l.hello.tooFull(limits); reason != "" {
+		return fmt.Errorf("%s has too little disk space for a new job: %s. Nothing was started. Free some there, name another machine, or ask the user to lower limits.min_free_disk_mb of %s in machines.json", spec.Machine, reason, spec.Machine)
 	}
 	return nil
 }
@@ -330,6 +366,9 @@ func startSyncJob(spec jobSpec, remote *remoteMachine, job *Job, decide func(*Jo
 	for _, text := range snap.Warnings {
 		warnings = append(warnings, hostNote{Text: text})
 	}
+	if l.woken {
+		warnings = append(warnings, hostNote{spec.Machine, spec.Machine + " did not answer, so its start command was run and it was started for this job."})
+	}
 	for _, text := range l.modelWarnings {
 		warnings = append(warnings, hostNote{spec.Machine, text})
 	}
@@ -419,7 +458,7 @@ func (j *Job) reportAccessModel(access *modelAccess) {
 	}
 }
 
-func continueSyncLater(spec jobSpec, job *Job, limit time.Duration) (*Job, error) {
+func continueSyncLater(spec jobSpec, job *Job, remote *remoteMachine, limit time.Duration) (*Job, error) {
 	store := globalStore
 	logFile, err := os.OpenFile(job.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
@@ -444,9 +483,30 @@ func continueSyncLater(spec jobSpec, job *Job, limit time.Duration) (*Job, error
 	spec.ctx = ctx
 	goSync(func() {
 		defer done()
-		store.settlePrepare(job, store.startPrepared(ctx, job, spec))
+		err := store.wakeForContinuation(ctx, spec, remote)
+		if err == nil {
+			err = store.startPrepared(ctx, job, spec)
+		}
+		store.settlePrepare(job, err)
 	})
 	return job, nil
+}
+
+// wakeForContinuation asks only a host that has a start command, so no other continuation waits for a second connection.
+func (s *JobStore) wakeForContinuation(ctx context.Context, spec jobSpec, remote *remoteMachine) error {
+	if remote.Start == nil || s.skips().has(sessionKey(spec.Caller, spec.RootSessionID), spec.Machine) {
+		return nil
+	}
+	_, err := probeHost(ctx, spec.Machine, remote)
+	if err == nil || !hostAway(err) {
+		// The start that follows says what is wrong with a host that answers.
+		return nil
+	}
+	answers, why, wrong := s.placing().wakeHost(ctx, spec.Machine, remote)
+	if wrong != nil || answers {
+		return wrong
+	}
+	return fmt.Errorf("%w. %s", err, why)
 }
 
 // Called right before a launch line is written, to record what a restart needs to know of it.

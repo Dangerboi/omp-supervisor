@@ -111,7 +111,7 @@ func parseLimits(raw json.RawMessage, where string) (hostLimits, error) {
 		return limits, nil
 	}
 	where += `: "limits"`
-	fields, err := configObject(raw, where, "agents", "min_free_mb", "max_cpu_percent")
+	fields, err := configObject(raw, where, "agents", "min_free_mb", "min_free_disk_mb", "max_cpu_percent")
 	if err != nil {
 		return limits, err
 	}
@@ -123,6 +123,11 @@ func parseLimits(raw json.RawMessage, where string) (hostLimits, error) {
 	if value, ok := fields["min_free_mb"]; ok {
 		if err := wholeNumber(value, &limits.MinFreeMB, 0); err != nil {
 			return limits, fmt.Errorf(`%s: "min_free_mb" %w`, where, err)
+		}
+	}
+	if value, ok := fields["min_free_disk_mb"]; ok {
+		if err := wholeNumber(value, &limits.MinFreeDiskMB, 0); err != nil {
+			return limits, fmt.Errorf(`%s: "min_free_disk_mb" %w`, where, err)
 		}
 	}
 	if value, ok := fields["max_cpu_percent"]; ok {
@@ -216,6 +221,10 @@ func parseLocal(raw json.RawMessage, where string, groups map[string]int) (machi
 	}
 	if local.Limits, err = parseLimits(fields["limits"], where); err != nil {
 		return local, err
+	}
+	// This machine's own disk is not measured.
+	if local.Limits.MinFreeDiskMB != defaultHostLimits.MinFreeDiskMB {
+		return local, fmt.Errorf(`%s: "limits": "min_free_disk_mb" is read for SSH omp hosts only`, where)
 	}
 	if local.Group, err = parseGroup(fields["group"], where, groups); err != nil {
 		return local, err

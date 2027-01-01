@@ -111,7 +111,7 @@ func (e *placeEnv) write(path, script string) {
 func (e *placeEnv) setMachine(alias, home string, extra map[string]any) {
 	e.t.Helper()
 	entry := map[string]any{"sshHost": alias, "command": "omp-rpc-host", "home": home,
-		"limits": map[string]any{"min_free_mb": 0, "max_cpu_percent": 100}}
+		"limits": map[string]any{"min_free_mb": 0, "min_free_disk_mb": 0, "max_cpu_percent": 100}}
 	for key, value := range extra {
 		if key == "limits" {
 			limits := entry["limits"].(map[string]any)
@@ -724,7 +724,7 @@ func TestMachinesShowsTheHostsPlaces(t *testing.T) {
 	}
 	e.launched("[hold]", nil)
 	state := row(e.host.Alias)
-	if state["agents"] != 1.0 || state["full"] != "agent limit reached (1 of 1 in use)" || state["mem_available_mb"] == nil || !slices.Equal(state["tags"].([]any), []any{"gpu"}) {
+	if state["agents"] != 1.0 || state["full"] != "agent limit reached (1 of 1 in use)" || state["mem_available_mb"] == nil || state["disk_free_mb"] == nil || !slices.Equal(state["tags"].([]any), []any{"gpu"}) {
 		t.Fatalf("after a launch: %v", state)
 	}
 	if local := row("hub-test"); local["agent_limit"] != 32.0 {

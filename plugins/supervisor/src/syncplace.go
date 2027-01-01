@@ -40,6 +40,7 @@ type placer struct {
 	busy     map[string]bool
 	offered  map[string]offeredSlot
 	facts    map[string]hostFact
+	starts   map[string]*hostStart
 	until    time.Time
 	sampling bool
 }
@@ -327,13 +328,30 @@ func (s *JobStore) placeSyncJob(spec jobSpec) (_ *preparedLaunch, err error) {
 		return nil, fmt.Errorf("cannot read this hub's id: %w", err)
 	}
 	p := s.placing()
-	candidates, hellos, err := p.probeAll(ctx, s.placementAsk(ctx, spec, needs, syncRepoKey(hub, placed.snap.CommonDir)), pool)
+	ask := s.placementAsk(ctx, spec, needs, syncRepoKey(hub, placed.snap.CommonDir))
+	candidates, hellos, err := p.probeAll(ctx, ask, pool)
 	p.sample(pool.all)
 	if err != nil {
 		return nil, err
 	}
 
-	chosen, slot := p.slots.reserve(ctx, placementRequest{Needs: needs}, candidates, pool.config.groups, s.runningAgents, time.Now())
+	choose := func() (placement, *reservation) {
+		return p.slots.reserve(ctx, placementRequest{Needs: needs}, candidates, pool.config.groups, s.runningAgents, time.Now())
+	}
+	chosen, slot := choose()
+	if slot == nil {
+		woken, tried, err := p.wakeForPlacement(ctx, needs, candidates, pool, s.runningAgents().counts())
+		if err == nil && woken != "" {
+			candidates, hellos, err = p.probeAll(ctx, ask, pool)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if tried {
+			chosen, slot = choose()
+		}
+		placed.woken = woken != "" && chosen.Machine == woken
+	}
 	placed.placement, placed.slot = &chosen, slot
 	var could []string
 	if spec.canAnswer() && release == nil {
@@ -599,6 +617,7 @@ type hostState struct {
 	Tags           []string `json:"tags,omitempty"`
 	MemAvailableMB *int     `json:"mem_available_mb,omitempty"`
 	CPUPercent     *float64 `json:"cpu_percent,omitempty"`
+	DiskFreeMB     *int     `json:"disk_free_mb,omitempty"`
 	Full           string   `json:"full,omitempty"`
 }
 
@@ -630,9 +649,9 @@ func (s *JobStore) describeHosts(views []machineView) error {
 		c := hostCandidate{Machine: views[i].ID, Limits: host.Limits, History: p.loads.of(views[i].ID)}
 		state := &hostState{Agents: counts[c.Machine], AgentLimit: host.Limits.Agents, Group: host.Group, GroupLimit: config.groups.limits[host.Group], Tags: host.Tags}
 		if load, ok := c.History.latest(now); ok {
-			state.MemAvailableMB, state.CPUPercent = &load.MemAvailableMB, &load.CPUPercent
+			state.MemAvailableMB, state.CPUPercent, state.DiskFreeMB = &load.MemAvailableMB, &load.CPUPercent, load.DiskFreeMB
 		}
-		state.Full = c.full(counts, config.groups, now)
+		state.Full = cmp.Or(c.full(counts, config.groups, now), c.diskTooFull(now))
 		views[i].Placement = state
 	}
 	return nil

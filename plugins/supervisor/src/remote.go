@@ -46,6 +46,9 @@ type remoteMachine struct {
 
 	// Via names the host this one is reached through, when ssh's own ProxyJump does not say.
 	Via string `json:"via,omitempty"`
+
+	// Start runs on this machine when the host gives no answer; parsed only then.
+	Start json.RawMessage `json:"start,omitempty"`
 }
 
 func remoteMachinesFile() (string, error) {

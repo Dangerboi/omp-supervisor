@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { PassThrough } from "node:stream";
-import { readHeader } from "./omp-rpc-host.mjs";
+import { freeDisk, readHeader } from "./omp-rpc-host.mjs";
 import { cleanup, gitIn, gitWith, newHost as newJobHost, newSource as harnessSource, type Source, tempDir } from "./omp-rpc-host-harness";
 import { hasOvnfs, type Kind, KINDS, ovnfs, ovnfsEnv } from "./omp-rpc-host-kinds";
 
@@ -157,6 +157,28 @@ test("host_load measures the machine without starting omp", async () => {
 	expect(reply.cpu_percent).toBeGreaterThanOrEqual(0);
 	expect(reply.cpu_percent).toBeLessThanOrEqual(100);
 	expect(fs.existsSync(path.join(host.home, "started"))).toBe(false);
+	const { bavail, bsize } = fs.statfsSync(host.home);
+	// Other programs write meanwhile.
+	expect(Math.abs(reply.disk_free_mb - bavail * bsize / (1 << 20))).toBeLessThan(2048);
+	const hello = await host.op({ op: "hello" });
+	expect(Math.abs(hello.reply.disk_free_mb - reply.disk_free_mb)).toBeLessThan(2048);
+});
+
+test("the free disk space is that of the fullest drive, the Windows one under WSL too", async () => {
+	const free: Record<string, number> = { "/": 900, "/mnt/c": 5 };
+	const statfs = async (at: string) => {
+		if (free[at] === undefined) throw new Error("not mounted");
+		return { bavail: free[at], bsize: 1 << 20 };
+	};
+	const wsl = "6.6.87.2-microsoft-standard-WSL2", folder = "/no-such-folder/of/checkouts";
+	expect(await freeDisk(folder, "7.0.0-generic", statfs)).toEqual({ disk_free_mb: 900, disk: "/" });
+	expect(await freeDisk(folder, wsl, statfs)).toEqual({ disk_free_mb: 5, disk: "/mnt/c" });
+	free["/"] = 3;
+	expect(await freeDisk(folder, wsl, statfs)).toEqual({ disk_free_mb: 3, disk: "/" });
+	delete free["/mnt/c"];
+	expect(await freeDisk(folder, wsl, statfs)).toEqual({ disk_free_mb: 3, disk: "/" });
+	delete free["/"];
+	expect(await freeDisk(folder, wsl, statfs)).toEqual({});
 });
 
 async function collectExtras(host: Host, source: Source) {

@@ -117,6 +117,7 @@ type hostHello struct {
 	TakesSessionID bool `json:"takes_session_id"`
 	// Tools are the asked ones found on the host's PATH.
 	Tools []string `json:"tools"`
+	hostDisk
 }
 
 type syncReceive struct {

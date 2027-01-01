@@ -1264,8 +1264,28 @@ function cpuTimes() {
     return { busy, total };
 }
 const readsStdin = op => Object.assign(op, { readsStdin: true });
+// The drive with the least free space among those a checkout fills. Under WSL the distro's disk is a file on a Windows
+// drive, and the space the distro reports for itself is what that file may grow to, not what the drive has.
+export async function freeDisk(folder, release = os.release(), statfs = fs.promises.statfs) {
+    // Node before 18.15 has none.
+    if (!statfs)
+        return {};
+    // The checkouts' folder appears with the first job.
+    while (!fs.existsSync(folder) && path.dirname(folder) !== folder)
+        folder = path.dirname(folder);
+    let least = {};
+    for (const disk of /microsoft/i.test(release) ? [folder, "/mnt/c"] : [folder]) {
+        try {
+            const { bavail, bsize } = await statfs(disk), mb = Math.floor(bavail * bsize / (1 << 20));
+            if (least.disk === undefined || mb < least.disk_free_mb)
+                least = { disk_free_mb: mb, disk };
+        }
+        catch { /* a drive that is not there, or cannot say, sets no limit */ }
+    }
+    return least;
+}
 const SYNC_OPS = {
-    async host_load() {
+    async host_load(_request, { paths }) {
         const before = cpuTimes();
         await new Promise(resolve => setTimeout(resolve, Number(process.env.OMP_SUPERVISOR_LOAD_MS) || 1000));
         const after = cpuTimes(), total = after.total - before.total;
@@ -1275,9 +1295,10 @@ const SYNC_OPS = {
         await sendReply({
             type: "host_load", mem_available_mb: available, mem_total_mb: installed,
             cpu_percent: total > 0 ? Math.min(100, Math.max(0, (after.busy - before.busy) / total * 100)) : 0,
+            ...await freeDisk(paths.root),
         });
     },
-    async hello(request, { binary }) {
+    async hello(request, { binary, paths }) {
         const tools = request.tools === undefined ? [] : toolsOnPath(request.tools);
         const version = (command, args) => {
             const run = spawnSync(command, args, { encoding: "utf8", timeout: 10000, windowsHide: true });
@@ -1287,6 +1308,7 @@ const SYNC_OPS = {
         await sendReply({
             type: "hello", protocol: HOST_PROTOCOL, platform: process.platform, tools, omp,
             takes_session_id: versionAtLeast(omp, SESSION_ID_SINCE) === true,
+            ...await freeDisk(paths.root),
         });
     },
     async sync_have(request, { paths }) {

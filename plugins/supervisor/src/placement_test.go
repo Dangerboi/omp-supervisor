@@ -207,14 +207,14 @@ func TestParsePlacementConfig(t *testing.T) {
 		t.Fatalf("groups %v, %v", groups, err)
 	}
 	local, err := parseLocal(json.RawMessage(`{"limits":{"agents":2,"min_free_mb":0,"max_cpu_percent":100},"group":"rack","tags":["gpu"]}`), "repos.json", groups)
-	want := machinePlacement{hostLimits{2, 0, 100}, "rack", []string{"gpu"}}
+	want := machinePlacement{hostLimits{2, 0, defaultHostLimits.MinFreeDiskMB, 100}, "rack", []string{"gpu"}}
 	if err != nil || !reflect.DeepEqual(local, want) {
 		t.Fatalf("local %+v, %v", local, err)
 	}
-	if local, err = parseLocal(nil, "repos.json", nil); err != nil || local.Limits != (hostLimits{32, 4096, 80}) {
+	if local, err = parseLocal(nil, "repos.json", nil); err != nil || local.Limits != (hostLimits{32, 4096, defaultHostLimits.MinFreeDiskMB, 80}) {
 		t.Fatalf("defaults %+v, %v", local, err)
 	}
-	if limits, err := parseLimits(json.RawMessage(`{"agents":3}`), "m"); err != nil || limits != (hostLimits{3, 4096, 80}) {
+	if limits, err := parseLimits(json.RawMessage(`{"agents":3}`), "m"); err != nil || limits != (hostLimits{3, 4096, defaultHostLimits.MinFreeDiskMB, 80}) {
 		t.Fatalf("one limit set: %+v, %v", limits, err)
 	}
 	for input, want := range map[string]string{"": "when_full", `"remote_first"`: "remote_first", `"on_request"`: "on_request"} {
@@ -270,6 +270,7 @@ func TestPlacementConfigRefusesBadValues(t *testing.T) {
 		{limits, `{"agents":0}`, `"limits": "agents" must be a whole number of at least 1`},
 		{limits, `{"agents":1.5}`, `"limits": "agents" must be a whole number of at least 1`},
 		{limits, `{"min_free_mb":-1}`, `"limits": "min_free_mb" must be a whole number of at least 0`},
+		{limits, `{"min_free_disk_mb":-1}`, `"limits": "min_free_disk_mb" must be a whole number of at least 0`},
 		{limits, `{"max_cpu_percent":0}`, `"limits": "max_cpu_percent" must be a number above 0 and at most 100`},
 		{limits, `{"max_cpu_percent":101}`, `"limits": "max_cpu_percent" must be a number above 0 and at most 100`},
 		{limits, `{"max_cpu_percent":"80"}`, `"limits": "max_cpu_percent" must be a number above 0 and at most 100`},

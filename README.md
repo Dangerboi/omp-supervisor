@@ -294,6 +294,7 @@ A host is left out when it:
 
 - does not answer in 30 seconds (a host behind a proxy gets 80 seconds more);
 - is full: its agent limit or its group's limit is reached, less than 4096 MB of memory is available, or its CPU was above 80% for the last 30 seconds;
+- has less than 10240 MB of free disk space for the checkouts;
 - is refused by the model, tool or option policy;
 - lacks a need;
 - has no login for the job's model while the hub machine has none it can pass on;
@@ -312,10 +313,10 @@ The host is chosen once. A repeated launch with the same `idempotencyKey`, a con
 To change the limits, add to a host's entry in `machines.json`:
 
 ```json
-{ "buildbox": { "limits": { "agents": 8, "min_free_mb": 8192, "max_cpu_percent": 90 }, "group": "rack", "tags": ["gpu"] } }
+{ "buildbox": { "limits": { "agents": 8, "min_free_mb": 8192, "min_free_disk_mb": 20480, "max_cpu_percent": 90 }, "group": "rack", "tags": ["gpu"] } }
 ```
 
-`group` shares one agent limit between machines. Define groups in the private `repos.json`, beside the repo entries. `local` there takes the same three keys for the hub's own machine, whose jobs then count toward its group:
+`group` shares one agent limit between machines. Define groups in the private `repos.json`, beside the repo entries. `local` there takes the same three keys for the hub's own machine, whose jobs then count toward its group (`min_free_disk_mb` is for SSH hosts only):
 
 ```json
 {
@@ -324,7 +325,9 @@ To change the limits, add to a host's entry in `machines.json`:
 }
 ```
 
-A mistake in these settings refuses launches with `auto`, and one in a host's own `tags` also launches that name the host and have `needs`. `remote` op `machines` shows a `placement` row per machine once any of them is set or `auto` has been used: agents in use, the limit, the group, the tags, why it is full, and the latest load while the hub is measuring.
+**Disk space** counts for new jobs on a named `machine` too: one on a host with less than `min_free_disk_mb` is refused before files are sent. The host reports the drive its checkouts are on. Under WSL it also looks at the Windows drive `C:`, where the distro's disk file usually grows, and reports the one with less room. A continued job goes on whatever is free, and a launcher from an older version reports nothing and is not checked; update it with `/supervisor target add`.
+
+A mistake in these settings refuses launches with `auto`, one in a host's own `tags` also launches that name the host and have `needs`, and one in its `limits` every new synced job that names it. `remote` op `machines` shows a `placement` row per machine once any of them is set or `auto` has been used: agents in use, the limit, the group, the tags, why it is full, and the latest load and free disk space while the hub is measuring.
 
 #### When a host lacks a program
 
@@ -426,7 +429,26 @@ A synced launch that cannot reach a host asks you once per host and session, wit
 
 Only a host that gives no answer counts as down. One that answers with an error is left out, or refuses the launch, with that error.
 
-A subagent, a session inside a Supervisor job and a session without a user (print or RPC mode) never ask: the host is skipped for that session and the result says so once. An older plugin gets the launch refused, as before. The Supervisor never starts a host. A job whose connection drops after it started [reconnects](#lost-connections) and does not ask.
+A subagent, a session inside a Supervisor job and a session without a user (print or RPC mode) never ask: the host is skipped for that session and the result says so once. An older plugin gets the launch refused, as before. A job whose connection drops after it started [reconnects](#lost-connections) and does not ask.
+
+##### Start a host that is off
+
+With `start` in a host's entry in `machines.json`, the Supervisor starts a host that gives no answer before it asks you, holds the job or refuses it:
+
+```json
+{ "buildbox": { "start": ["/home/me/bin/wake-buildbox"] } }
+```
+
+The list is a program and its arguments. It runs on the Supervisor's machine as the user the Supervisor runs as, without a shell, so name the program with its full path. Only `machines.json` can set it, never a file of a repo.
+
+- **The launch waits** until the host answers, for at most 2 minutes together with the command. Jobs that need the same host meanwhile share one start, and a warning on each job started this way says so.
+- **When it fails**, the launch goes on as without `start`, and the reason says what happened. What the command printed is in the Supervisor's log only.
+- **It is tried again** after 10 minutes at the earliest while a job waits for the host, or at once when you choose **Retry**.
+- **`auto`** starts a host only when no host that answers can take the job, and only one that could.
+- **A continued synced job** starts its host too. Jobs without `sync`, moved subagents, and jobs that lost their connection do not.
+- **A host you skipped**, and one that answers with an error, is not started.
+
+`/supervisor target add` keeps the setting when you add the host again.
 
 #### What is sent
 
@@ -1246,8 +1268,9 @@ Every key variable except `DEVIN_API_KEY` supports a `<VAR>_FILE` counterpart th
 | `description`, `hostname`, `platform`, `architecture` | Any | Optional metadata returned by `machines` (`platform`: `linux`, `darwin`, `win32`; `architecture`: `arm64`, `x64`). |
 | `proxyCommand`, `factoryComputer`, `sshOptions` | SSH `omp` host | Optional SSH relay settings (`proxyCommand` and `factoryComputer` are mutually exclusive). |
 | `maxCommands` | SSH `omp` host | How many [setup commands](#setup) of synced jobs may run there at once (default `2`). |
-| `limits`, `group`, `tags` | SSH `omp` host | What [`machine: "auto"`](#let-the-hub-choose-the-host) reads: `limits` is `{agents, min_free_mb, max_cpu_percent}` (default `32`, `4096`, `80`), `group` names a shared limit, `tags` is a list of strings. |
+| `limits`, `group`, `tags` | SSH `omp` host | What [`machine: "auto"`](#let-the-hub-choose-the-host) reads: `limits` is `{agents, min_free_mb, min_free_disk_mb, max_cpu_percent}` (default `32`, `4096`, `10240`, `80`; the [disk space](#let-the-hub-choose-the-host) also counts for a named host), `group` names a shared limit, `tags` is a list of strings. |
 | `via` | SSH `omp` host | The host this one is reached through, named when it [does not answer](#when-a-host-does-not-answer). Without it, the ssh config's `ProxyJump`. |
+| `start` | SSH `omp` host | The command that [starts the host](#start-a-host-that-is-off) when it gives no answer to a synced job, as a list of the program and its arguments. |
 | `policy` | Any (including local hub ID) | Machine access policy (`callers`, `models`, `tools`, `options`, `model_ids`). |
 
 ## Troubleshooting

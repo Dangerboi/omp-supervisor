@@ -331,6 +331,9 @@ func handleHosts(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 	if action == "skip" && globalStore.takenBy(getStringArg(args, "job_id", ""), machine, getStringArg(args, "caller_root_session_id", "")) {
 		return jsonToolResult(ctx, map[string]any{"machine": machine, "action": "ignored", "reason": "the job already runs there"})
 	}
+	if action == "retry" {
+		globalStore.placing().forgetStart(machine)
+	}
 	if err := globalStore.skips().set(session, machine, action == "skip"); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("the answer holds until the Supervisor restarts, since it could not be saved: %v", err)), nil
 	}

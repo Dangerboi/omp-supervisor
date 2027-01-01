@@ -10,11 +10,11 @@ import (
 )
 
 type hostLimits struct {
-	Agents, MinFreeMB int
-	MaxCPUPercent     float64
+	Agents, MinFreeMB, MinFreeDiskMB int
+	MaxCPUPercent                    float64
 }
 
-var defaultHostLimits = hostLimits{Agents: 32, MinFreeMB: 4096, MaxCPUPercent: 80}
+var defaultHostLimits = hostLimits{Agents: 32, MinFreeMB: 4096, MinFreeDiskMB: 10240, MaxCPUPercent: 80}
 
 type agentGroups struct {
 	limits map[string]int
@@ -94,6 +94,11 @@ func (c *hostCandidate) full(used map[string]int, groups agentGroups, now time.T
 	return ""
 }
 
+func (c *hostCandidate) diskTooFull(now time.Time) string {
+	load, _ := c.History.latest(now)
+	return load.tooFull(c.Limits)
+}
+
 func (c *hostCandidate) leftOut(req placementRequest, used map[string]int, groups agentGroups, now time.Time) (string, leftKind) {
 	if c.Unreachable != "" {
 		return "unreachable: " + c.Unreachable, leftUnreachable
@@ -103,6 +108,10 @@ func (c *hostCandidate) leftOut(req placementRequest, used map[string]int, group
 	}
 	if reason := c.full(used, groups, now); reason != "" {
 		return "full: " + reason, leftFull
+	}
+	// Not "full": a disk does not empty itself, so no job waits for it.
+	if reason := c.diskTooFull(now); reason != "" {
+		return "too little disk space: " + reason, leftOther
 	}
 	if c.Refused != "" {
 		return "refused by policy: " + c.Refused, leftOther

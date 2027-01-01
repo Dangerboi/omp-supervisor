@@ -1795,8 +1795,8 @@ func startJob(spec jobSpec) (*Job, error) {
 
 	access := kept.Access
 	// A continuation is launched under a lock every continuation waits for.
-	if spec.attach == nil && kept.slowStart() {
-		return continueSyncLater(spec, newJob(), limit)
+	if spec.attach == nil && (kept.slowStart() || spec.Sync != nil && remote.Start != nil) {
+		return continueSyncLater(spec, newJob(), remote, limit)
 	}
 	if access != nil {
 		name, level, _ := parseModelAndThinking(access.Model, thinking)
